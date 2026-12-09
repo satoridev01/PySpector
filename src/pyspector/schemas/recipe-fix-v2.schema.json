@@ -66,7 +66,8 @@
         "framework-password-hashing",
         "safe-deserialization",
         "import-allowlist",
-        "safe-format-values"
+        "safe-format-values",
+        "xml-entity-hardening"
       ]
     },
     "params": {
@@ -399,6 +400,31 @@
       "if": {
         "properties": {
           "operator": {
+            "const": "xml-entity-hardening"
+          }
+        },
+        "required": [
+          "operator"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "xxe"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operator": {
             "const": "dynamic-attribute-allowlist"
           }
         },
@@ -567,6 +593,7 @@
             "cookie-file",
             "ssrf",
             "open-redirect",
+            "xxe",
             "xss",
             "log-injection",
             "dynamic-attribute",

@@ -103,6 +103,10 @@ _FAMILY_HINTS = {
                        "format (json) or a safe loader.",
     "log-injection": "For log injection, neutralize carriage returns and line feeds (and other control "
                      "characters) in the value before it is logged; keep the message otherwise unchanged.",
+    "xxe": "For XML external entities, keep parsing the document but never resolve external entities or load a DTD: "
+           "with lxml pass XMLParser(resolve_entities=False, no_network=True, load_dtd=False); with xml.sax / "
+           "pulldom / minidom do not enable feature_external_ges (set it False). The XML the route documents must "
+           "still parse and give the same result.",
 }
 _FAMILY_HINTS["orm-injection"] = _FAMILY_HINTS["sql-injection"]
 

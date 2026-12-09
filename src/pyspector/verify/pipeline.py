@@ -391,7 +391,7 @@ class DockerCommandExecutor:
 #: many SQL candidates.  Creating a directory, formatting and log forging remain last.
 _IMPACT = {
     "command-injection": 0, "code-injection": 0, "deserialization": 0, "ssti": 0, "dynamic-import": 0,
-    "path-traversal": 1, "file-operation": 1, "ssrf": 1, "xss": 1,
+    "path-traversal": 1, "file-operation": 1, "ssrf": 1, "xss": 1, "xxe": 1,
     "open-redirect": 2,
     "sql-injection": 3, "orm-injection": 3, "dynamic-attribute": 3, "symlink": 3, "cookie-file": 3,
     "unsafe-format": 4, "log-injection": 4, "plaintext-password": 4,

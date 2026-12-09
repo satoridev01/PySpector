@@ -29,6 +29,7 @@ _TITLES = {
     "request forgery (SSRF)", "open-redirect": "Open redirect", "xss": "Cross-site scripting (XSS)",
     "log-injection": "Log injection", "dynamic-attribute": "Attacker-controlled attribute access",
     "unsafe-format": "Unsafe format string", "plaintext-password": "Plaintext password storage",
+    "xxe": "XML external entity (XXE)",
 }
 #: PySpector exploitation outcome -> the outcome Satori's parser understands.
 _OUTCOMES = {"verified": "verified", "not-reproduced": "not-reproduced"}

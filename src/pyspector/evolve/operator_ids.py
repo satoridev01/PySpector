@@ -107,6 +107,7 @@ FIX_OPERATORS: Tuple[str, ...] = (
     "safe-deserialization",
     "import-allowlist",
     "safe-format-values",
+    "xml-entity-hardening",
 )
 
 #: fix operator -> the vulnerability classes (``findings.model.CAUSAL_FAMILIES``) it can address.
@@ -121,6 +122,7 @@ FIX_OPERATOR_CLASSES: Dict[str, Tuple[str, ...]] = {
     "redirect-destination-policy": ("open-redirect",),
     "context-aware-escaping": ("xss",),
     "normalize-log-crlf": ("log-injection",),
+    "xml-entity-hardening": ("xxe",),
     "dynamic-attribute-allowlist": ("dynamic-attribute",),
     "framework-password-hashing": ("plaintext-password",),
     "safe-deserialization": ("deserialization",),

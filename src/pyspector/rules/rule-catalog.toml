@@ -131,6 +131,14 @@ verifier = "deserialization"
 reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
 
 [[entry]]
+id = "XXE002"
+family = "xxe"
+sink_family = "xml-parser"
+classification = "causal"
+verifier = "xxe"
+reason = "request XML whose external entity the parser resolves is observable through a sandbox system-file read or a callback to the isolated oracle"
+
+[[entry]]
 id = "PY303"
 family = "xxe"
 sink_family = "xml-parser"
@@ -1014,8 +1022,9 @@ reason = "needs a crafted archive upload and an archive-aware oracle; no determi
 id = "XXE001"
 family = "xxe"
 sink_family = "xml-parser"
-classification = "static-only"
-reason = "XXE needs attacker XML and an out-of-band/file-read oracle for the XML parser; no XXE oracle family exists"
+classification = "causal"
+verifier = "xxe"
+reason = "an lxml parse of request XML whose external entity the parser resolves is observable through a sandbox system-file read or a callback to the isolated oracle (without a request-driven source the finding stays static-only)"
 
 [[entry]]
 id = "ORM001"

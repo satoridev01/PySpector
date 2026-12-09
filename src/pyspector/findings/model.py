@@ -38,6 +38,7 @@ CAUSAL_FAMILIES = (
     "cookie-file",
     "ssrf",
     "open-redirect",
+    "xxe",
     "xss",
     "log-injection",
     "dynamic-attribute",

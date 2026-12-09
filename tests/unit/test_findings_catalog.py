@@ -49,7 +49,7 @@ def test_every_causal_verifier_is_in_the_allowed_list_and_serves_the_family():
 def test_allowed_verifiers_are_exactly_the_contract_set():
     assert set(cat.ALLOWED_VERIFIERS) == {
         "command", "code", "ssti", "deserialization", "dynamic_import", "sql", "orm", "path", "fileops",
-        "ssrf", "redirect", "xss", "log", "attribute", "fmt", "password",
+        "ssrf", "redirect", "xss", "log", "attribute", "fmt", "password", "xxe",
     }
     assert set(cat.FAMILY_VERIFIERS) == set(CAUSAL_FAMILIES)
 
@@ -102,7 +102,7 @@ def test_causal_mappings_required_by_the_plan(rule_id, family, verifier):
 @pytest.mark.parametrize("rule_id", [
     "G101", "G110", "G117", "AI404", "PY201", "PY202", "HASH807", "PY203", "TLS001", "G405", "DJANGO_DEBUG001",
     "G403", "CORS780", "DKR001", "K8S001", "AI101", "AI103", "AI503", "AI904", "RAND810", "ORD1014", "CHR1017",
-    "CENTER927", "LJUST930", "RJUST933", "BYTEARRAY1008", "REGEX870", "PY104", "XXE001", "ENV_URL001",
+    "CENTER927", "LJUST930", "RJUST933", "BYTEARRAY1008", "REGEX870", "PY104", "ENV_URL001",
     "SER522", "DESER723",
 ])
 def test_known_static_only_rules(rule_id):

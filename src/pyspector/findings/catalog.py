@@ -57,6 +57,7 @@ FAMILY_VERIFIERS: Dict[str, str] = {
     "dynamic-attribute": "attribute",
     "unsafe-format": "fmt",
     "plaintext-password": "password",
+    "xxe": "xxe",
 }
 
 #: Every verifier id a causal catalog entry may name.

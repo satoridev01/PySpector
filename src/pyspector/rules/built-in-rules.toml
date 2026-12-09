@@ -225,6 +225,94 @@ vulnerable_parameter_index = 0
 triggers_on = "shell_injectable"
 
 [[taint_sink]]
+id = "SK_XXE001"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by lxml etree.fromstring() (external entities may be resolved)."
+function_call = "etree.fromstring"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE002"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by lxml etree.XML() (external entities may be resolved)."
+function_call = "etree.XML"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE003"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by lxml etree.parse() (external entities may be resolved)."
+function_call = "etree.parse"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE004"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by lxml objectify.fromstring() (external entities may be resolved)."
+function_call = "objectify.fromstring"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE005"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by xml.dom.pulldom.parseString() (external entities may be resolved)."
+function_call = "pulldom.parseString"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE006"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by xml.dom.pulldom.parse() (external entities may be resolved)."
+function_call = "pulldom.parse"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE007"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by xml.dom.minidom.parseString() (external entities may be resolved)."
+function_call = "minidom.parseString"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE008"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by xml.dom.minidom.parse() (external entities may be resolved)."
+function_call = "minidom.parse"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE009"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by xml.sax.parseString() (external entities may be resolved)."
+function_call = "sax.parseString"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE010"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by xml.sax.parse() (external entities may be resolved)."
+function_call = "sax.parse"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
+id = "SK_XXE011"
+vulnerability_id = "XXE002"
+description = "Request data parsed as XML by parseString() imported from xml.dom.pulldom / minidom (external entities may be resolved)."
+function_call = "parseString"
+vulnerable_parameter_index = 0
+is_method = false
+
+[[taint_sink]]
 id = "SK001B"
 vulnerability_id = "PY102"
 description = "User-controlled command string passed to asyncio create_subprocess_shell()."
@@ -2513,6 +2601,15 @@ file_pattern = "*.py"
 exclude_pattern = "^\\s*#|filter\\s*=|str\\.extractall|strings.*extractall|accessor.*extractall|\\.str\\."
 # Low confidence: legitimate uses exist when archives are trusted/developer-controlled.
 cwe = "CWE-22"
+
+[[rule]]
+id = "XXE002"
+description = "Request data parsed as XML by a parser that can resolve external entities — XML External Entity (XXE)."
+severity = "Critical"
+remediation = "Never resolve external entities for untrusted XML: use defusedxml, or disable them (lxml: XMLParser(resolve_entities=False, no_network=True, load_dtd=False); xml.sax / pulldom / minidom: do not enable feature_external_ges)."
+# No pattern - triggered by the taint engine (XML parser sinks SK_XXE*); severity above XXE001 so the taint finding
+# keeps its identity when both describe the same line (CWE-611).
+cwe = "CWE-611"
 
 [[rule]]
 id = "XXE001"

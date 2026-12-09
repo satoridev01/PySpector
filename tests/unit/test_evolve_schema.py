@@ -77,7 +77,7 @@ def test_fix_operator_must_fit_the_class():
 def test_every_operator_has_category_and_class_mapping():
     assert set(ids.EXPLOIT_OPERATOR_CATEGORIES) == set(ids.EXPLOIT_OPERATORS)
     assert set(ids.FIX_OPERATOR_CLASSES) == set(ids.FIX_OPERATORS)
-    assert len(set(ids.EXPLOIT_OPERATORS)) == 15 and len(set(ids.FIX_OPERATORS)) == 15
+    assert len(set(ids.EXPLOIT_OPERATORS)) == 15 and len(set(ids.FIX_OPERATORS)) == 16
     assert ids.DETECTION_CAPABILITIES == ("source", "sink", "propagator", "sanitizer", "guard")
     for classes in ids.FIX_OPERATOR_CLASSES.values():
         assert set(classes) <= set(ids.RECIPE_CLASSES)
