@@ -1,5 +1,5 @@
-"""PY102 fires for every subprocess entry point that runs a tainted command (not only ``subprocess.run``):
-pygoat's command-injection lab calls ``subprocess.Popen(command, shell=True, ...)`` over several lines."""
+"""PY102 fires for every subprocess entry point that runs a tainted command (not only ``subprocess.run``),
+including a ``subprocess.Popen(command, shell=True, ...)`` call written over several lines."""
 from __future__ import annotations
 
 import pytest

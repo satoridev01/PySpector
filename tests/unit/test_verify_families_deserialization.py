@@ -246,9 +246,9 @@ from flask import Flask, request
 app = Flask(__name__)
 
 
-@app.route("/deserialize", methods=["POST"])
-def deserialize_data():
-    data = request.form.get("serialized_data", "")
+@app.route("/import", methods=["POST"])
+def import_state():
+    data = request.form.get("state", "")
     obj = pickle.loads(base64.b64decode(data))
     return str(obj)
 '''
@@ -265,10 +265,10 @@ def _pickle_plan(tmp_path):
     (tmp_path / "app.py").write_text(_PICKLE_APP)
     line = _PICKLE_APP.splitlines().index("    obj = pickle.loads(base64.b64decode(data))") + 1
     d = descriptor(source_name="data", line=line)
-    d.source = SourceInfo(expression="request.form.get('serialized_data', '')", kind="http-form",
-                          name="serialized_data")
-    d.required_inputs = [InputSpec(name="serialized_data", location="form", role="tainted", required=False)]
-    d.entry = EntryContext(framework="flask", route=RouteContext(path="/deserialize", methods=["POST"]))
+    d.source = SourceInfo(expression="request.form.get('state', '')", kind="http-form",
+                          name="state")
+    d.required_inputs = [InputSpec(name="state", location="form", role="tainted", required=False)]
+    d.entry = EntryContext(framework="flask", route=RouteContext(path="/import", methods=["POST"]))
     app = ADAPTER.discover(tmp_path, ADAPTER.detect_all(tmp_path)[0])
     route = ADAPTER.resolve_route(app, d)
     assert route is not None
@@ -295,7 +295,7 @@ def test_replay_rebuilds_the_base64_pickle_gadget_with_the_new_token_and_canary_
 
     plan = _pickle_plan(tmp_path)
     old_token = plan.oracle.params["tokens"][0]
-    old_wire = plan.request.form["serialized_data"][0]
+    old_wire = plan.request.form["state"][0]
     assert any(old_token in s for s in _gadget_strings(old_wire))
 
     running = SimpleNamespace(canary_dir="/replay/canary-xyz", oracle_url="http://10.0.0.2:8080")
@@ -304,7 +304,7 @@ def test_replay_rebuilds_the_base64_pickle_gadget_with_the_new_token_and_canary_
     new_token = rebound.oracle.params["tokens"][0]
     new_marker = rebound.oracle.params["marker_path"]
     assert new_token != old_token and new_marker.startswith("/replay/canary-xyz/") and new_token in new_marker
-    new_wire = rebound.request.form["serialized_data"][0]
+    new_wire = rebound.request.form["state"][0]
     assert new_wire != old_wire
     action = [s for s in _gadget_strings(new_wire) if s.startswith("echo ")]
     assert action == ["echo %s > %s" % (new_token, new_marker)]
