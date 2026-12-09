@@ -143,7 +143,6 @@ def prove_fix(
             result.reason = "%s: %s" % (name, exc.detail)
             emit("fix.proof.step.end", step=name, passed=False, detail=exc.detail)
             raise
-        check_cancelled()
         dur = time.monotonic() - t0
         result.steps.append(ProofStep(name=name, passed=True, detail=detail, data=data, duration_s=round(dur, 6)))
         result.timing[name] = round(dur, 6)

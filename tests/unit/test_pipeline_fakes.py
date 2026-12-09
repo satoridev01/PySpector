@@ -13,6 +13,7 @@ import pytest
 
 from pyspector.fix.engine import FixEngine
 from pyspector.fix.models import PROOF_SANDWICH_STEPS
+from pyspector.fix.proof import prove_fix
 from pyspector.fix.tests_runner import TestOutcome
 from pyspector.telemetry import EventLog
 from pyspector.verify import engine as engine_module
@@ -305,6 +306,36 @@ def test_verified_finding_gets_a_proven_fix_and_the_tree_is_untouched(cmdi_proje
     assert digests(cmdi_project) == before                          # fixes are diffs only
     assert len(engine.replays) == 3 and not any(p.exists() for p in engine.replays)
     assert result.meta["summary"]["fixes"] == {"proven": 1} and result.meta["summary"]["fixes_proven"] == 1
+
+
+def test_completed_final_replay_is_not_discarded_when_its_deadline_just_expired(cmdi_project):
+    descriptor, verification = cmdi_finding(cmdi_project)
+    proposal = FixEngine().propose(cmdi_project, descriptor, verification)
+    assert proposal is not None
+    expired = {"value": False}
+
+    class DeadlineEngine(FakeEngine):
+        def replay(self, tree, plan, finding):
+            outcome = super().replay(tree, plan, finding)
+            if len(self.replays) == 3:
+                expired["value"] = True
+            return outcome
+
+    engine = DeadlineEngine({descriptor.finding_id: verification})
+    cancelled = lambda: expired["value"]  # noqa: E731 - mutable test deadline
+    result = prove_fix(
+        cmdi_project,
+        descriptor,
+        verification,
+        proposal,
+        EngineExploitRunner(engine, cancelled=cancelled),
+        FakeTests(),
+        cancelled=cancelled,
+    )
+
+    assert result.outcome == "proven"
+    assert [step.name for step in result.steps] == list(PROOF_SANDWICH_STEPS)
+    assert all(step.passed for step in result.steps)
 
 
 def test_sibling_ssrf_sinks_are_fixed_as_one_strictly_proven_bundle(cmdi_project):

@@ -241,8 +241,6 @@ class EngineExploitRunner:
         finally:
             if engine_options is not None and self.cancelled is not None:
                 engine_options.cancelled = previous_cancelled
-        if self.cancelled is not None and self.cancelled():
-            raise VerificationCancelled("fix proof budget exhausted")
         if outcome.error:
             return ReplayOutcome(effect_observed=False, error="%s: %s" % (outcome.error, outcome.result.reason))
         controls = list(getattr(outcome, "controls", None) or outcome.result.controls)
