@@ -1350,10 +1350,12 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.timings["review_s"] = round(time.monotonic() - t0, 4)
             if reviewed is not None:
                 review_feedback = _peer_review_feedback(reviewed[0])
+            retry_feedback: Dict[str, Mapping[str, Any]] = {}
             retry_number = 0
             while (reviewed is not None and _has_retry_fix(review_feedback)
                    and pipeline_options.fix_ai is not None and retry_number < MAX_PEER_FIX_RETRIES):
                 retry_number += 1
+                retry_feedback = _accumulate_retry_feedback(retry_feedback, review_feedback)
                 check()
                 retry_acquired = False
                 if ctx.verification_slots is not None:
@@ -1363,7 +1365,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                         retry_acquired = ctx.verification_slots.acquire(True, 0.25)
                 try:
                     changed = _retry_peer_rejected_fixes(
-                        ctx, checkout, repo_dir, pr, pipeline_options, review_feedback)
+                        ctx, checkout, repo_dir, pr, pipeline_options, retry_feedback)
                 finally:
                     if retry_acquired:
                         ctx.verification_slots.release()
@@ -1466,6 +1468,28 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
 
 def _has_retry_fix(feedback: Optional[Mapping[str, Mapping[str, Any]]]) -> bool:
     return any(review.get("decision") == "retry_fix" for review in (feedback or {}).values())
+
+
+def _accumulate_retry_feedback(history: Mapping[str, Mapping[str, Any]],
+                               current: Mapping[str, Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
+    """Keep every distinct peer rejection, in a compact form that fits the fix advisor prompt."""
+    accumulated: Dict[str, Mapping[str, Any]] = dict(history)
+    for finding_id, review in current.items():
+        if review.get("decision") != "retry_fix":
+            continue
+        rejections = list((accumulated.get(finding_id) or {}).get("rejections") or [])
+        agents = review.get("agents") or []
+        conclusion = agents[0].get("conclusion", "") if agents and isinstance(agents[0], Mapping) else ""
+        fix = review.get("fix") if isinstance(review.get("fix"), Mapping) else {}
+        rejection = {
+            "conclusion": str(conclusion)[:900],
+            "bypasses_tested": [str(item)[:300] for item in (fix.get("bypasses_tested") or [])[:6]],
+            "legitimate_behavior_preserved": fix.get("legitimate_behavior_preserved"),
+        }
+        if rejection not in rejections:
+            rejections.append(rejection)
+        accumulated[finding_id] = {"decision": "retry_fix", "rejections": rejections[-3:]}
+    return accumulated
 
 
 def _retry_peer_rejected_fixes(ctx: RepoContext, checkout: Path, repo_dir: Path, pr: Any, options: Any,

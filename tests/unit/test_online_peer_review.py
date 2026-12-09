@@ -344,19 +344,20 @@ def test_peer_review_can_reject_two_fixes_before_approving_the_third(
 
     plain = tmp_path_factory.mktemp("review-two-retries")
     seen: List[Any] = []
-    retry_feedback: List[str] = []
+    retry_feedback: List[int] = []
 
     def reviewer(bundle):
         seen.append(bundle)
         if len(seen) < 3:
             raw = verdict(bundle, decision="retry_fix", fix__status="rejected", fix__exploit_blocked=False)
+            raw["agents"][0]["conclusion"] = "rejected fix %d" % len(seen)
         else:
             raw = verdict(bundle)
         raw = normalize_controller_fields(raw, bundle, PeerReviewConfig(), 1.0)
         return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
 
     def retry(_ctx, _checkout, _repo_dir, pipeline_result, _options, feedback):
-        retry_feedback.append(next(iter(feedback.values()))["decision"])
+        retry_feedback.append(len(next(iter(feedback.values()))["rejections"]))
         fix = next(iter(pipeline_result.fixes.values()))
         fix.diff += "# peer-review replacement %d\n" % len(retry_feedback)
         return 1
@@ -366,7 +367,7 @@ def test_peer_review_can_reject_two_fixes_before_approving_the_third(
     result = process_repo(row(), ctx)
 
     assert result.outcome == "done" and result.peer_review == {"publish_fixed": 1}
-    assert len(seen) == 3 and retry_feedback == ["retry_fix", "retry_fix"]
+    assert len(seen) == 3 and retry_feedback == [1, 2]
     assert len({bundle.artifact_sha256 for bundle in seen}) == 3
     repo_dir = ctx.run_dir.repo_dir("local/app-1")
     assert next((repo_dir / "peer-reviews" / "fix-retry-1").glob("*/evidence.json")).is_file()
