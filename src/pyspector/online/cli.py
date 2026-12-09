@@ -157,6 +157,9 @@ def _echo_err(message: str) -> None:
 @click.option("--verify-heavy-ml", "verify_heavy_ml", is_flag=True, default=False,
               help="Also build and verify projects that declare heavy ML dependencies (torch, tensorflow, "
                    "transformers...), which an online run skips by default.")
+@click.option("--verify-intentionally-vulnerable", "verify_intentionally_vulnerable", is_flag=True, default=False,
+              help="Also verify projects that declare themselves intentionally vulnerable (training apps, CTFs, "
+                   "vulnerable-by-design demos), which an online run records but skips by default.")
 @click.option("--verify-all-families", "verify_all_families", is_flag=True, default=False,
               help="Also exploit low-value families (file operations, dynamic attributes, ORM, logs...), which an "
                    "online run records but does not exploit by default.")
@@ -246,6 +249,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         peer_review_model=params.get("peer_review_model"), satori_sync=bool(params.get("satori_sync")),
         verify_all_families=bool(params.get("verify_all_families")),
         verify_heavy_ml=bool(params.get("verify_heavy_ml")),
+        verify_intentionally_vulnerable=bool(params.get("verify_intentionally_vulnerable")),
         parallel_ai=params.get("parallel_ai"), parallel_no_ai=params.get("parallel_no_ai"),
         satori_profile=params.get("satori_profile"))
 

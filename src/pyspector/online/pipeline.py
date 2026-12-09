@@ -143,6 +143,7 @@ class OnlineOptions:
     peer_review_model: Optional[str] = None
     verify_all_families: bool = False           # False: low-value families are recorded, not exploited
     verify_heavy_ml: bool = False               # False: projects with heavy ML dependencies are recorded, not built
+    verify_intentionally_vulnerable: bool = False  # False: training apps/CTFs (SECURITY.md, README...) are recorded only
     satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
     satori_cli: str = "satori-v2"
@@ -1306,7 +1307,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.outcome, result.retryable = "done", False
             result.reason = "heavy ML dependencies (%s): not verified in this run" % ", ".join(heavy[:3])
             return result
-        deliberate = intentionally_vulnerable(checkout)
+        # an operator who names such a project (a demo, a benchmark) opts in with --verify-intentionally-vulnerable
+        deliberate = None if opts.verify_intentionally_vulnerable else intentionally_vulnerable(checkout)
         if deliberate:
             # a training app, CTF or vulnerable-by-design demo: its findings are the point, nobody is to be warned
             result.outcome, result.retryable = "done", False

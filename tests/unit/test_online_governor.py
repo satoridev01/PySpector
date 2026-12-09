@@ -238,3 +238,13 @@ def test_heavy_ml_projects_are_recognised(tmp_path):
     other.mkdir()
     (other / "requirements.txt").write_text("flask\nrequests\n")
     assert heavy_ml_dependencies(other) == []
+
+
+def test_intentionally_vulnerable_projects_can_be_opted_in():
+    from pyspector.online.cli import online_command as online_cmd, options_from_params
+
+    assert "verify_intentionally_vulnerable" in {p.name for p in online_cmd.params}
+    params = online_cmd.make_context("online", ["--verify-intentionally-vulnerable"]).params
+    assert options_from_params(params).verify_intentionally_vulnerable is True
+    params = online_cmd.make_context("online", []).params
+    assert options_from_params(params).verify_intentionally_vulnerable is False
