@@ -398,7 +398,7 @@ def test_peer_review_fix_retries_are_bounded(tmp_path_factory, monkeypatch):
     result = process_repo(row(), ctx)
 
     assert result.peer_review == {"retry_fix": 1}
-    assert len(reviews) == 3 and len(retries) == 2
+    assert len(reviews) == 4 and len(retries) == 3
     assert json.loads((ctx.run_dir.repo_dir("local/app-1") / "approved.json").read_text())["findings"] == []
 
 

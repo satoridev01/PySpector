@@ -69,7 +69,7 @@ __all__ = [
 ]
 
 DEFAULT_STATE_DIR = "runs/pyspector-online"
-MAX_PEER_FIX_RETRIES = 2
+MAX_PEER_FIX_RETRIES = 3
 #: Families an online run records but does not exploit: in every online run so far they were most causal findings
 #: (file operations alone 40%) and none was ever exploitable over HTTP, while their builds held the job slots.
 LOW_VALUE_FAMILIES = frozenset({"file-operation", "dynamic-attribute", "orm-injection", "log-injection",
