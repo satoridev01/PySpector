@@ -133,16 +133,12 @@ def image_engine(image: str) -> Optional[str]:
 
 
 def _interpolate(value: str, env: Dict[str, str], depth: int = 0) -> str:
-    """Compose-style ``${NAME:-default}`` / ``${NAME}`` substitution, resolving references that are themselves
-    templates (``DB_USER=${DB_USER:-koel}`` in the .env template refers to itself: its default wins)."""
-    def sub(m: "re.Match[str]") -> str:
-        name = m.group(1) or m.group(3)
-        default = m.group(2)
-        found = env.get(name)
-        if found not in (None, "") and "$" in found:
-            found = _interpolate(found, {k: v for k, v in env.items() if k != name}, depth + 1) if depth < 3 else ""
-        return found if found not in (None, "") else _interpolate(default or "", env, depth + 1) if depth < 3 else ""
-    return _INTERP.sub(sub, value)
+    """Compose variable interpolation, the same the application's own settings get
+    (:func:`pyspector.verify.adapters.common.compose_interpolate`): a required variable the project leaves unset
+    resolves to the same stand-in in every service."""
+    from pyspector.verify.adapters.common import compose_interpolate
+
+    return compose_interpolate(value, env, depth)
 
 
 def _read_env_file(path: Path) -> Dict[str, str]:
@@ -293,7 +289,10 @@ def _sidecar(kind: str, image: str, aliases: Sequence[str], env: Dict[str, str],
 def _plan_from_compose(root: Path, app_root: Path, compose_dir: Path, doc: Dict[str, Any]) -> ServicePlan:
     plan = ServicePlan()
     services = doc.get("services") or {}
-    dotenv = _read_env_file(compose_dir / ".env") if _inside(root, compose_dir / ".env") else {}
+    # the variables Compose interpolates from - the same source the application's own settings use
+    from pyspector.verify.adapters.common import compose_variables
+
+    dotenv = compose_variables(compose_dir) if _inside(root, compose_dir) else {}
     app_real = os.path.realpath(str(app_root))
     app_service: Optional[Tuple[str, Dict[str, Any]]] = None
     for name, service in services.items():

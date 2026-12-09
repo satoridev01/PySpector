@@ -12,18 +12,19 @@ ISSUE = {
     "rule_id": "PY102", "cwe": "CWE-78", "severity": "Critical", "family": "command-injection",
     "description": "Command Injection detected via Taint Analysis.", "finding_id": "pys1-57050f70282d2fa6",
     "fingerprint": "d8b6e9c848721e2f525e80afab8c0044a39c7408",
-    "file_path": "/state/runs/acme__labs/checkout/labs/cmd/app.py", "line_number": 29,
+    "file_path": "/state/runs/acme__shop/checkout/services/api/app.py", "line_number": 29,
     "code": "process = subprocess.Popen(\n    command, shell=True)",
-    "entry": {"route": {"path": "/lab1", "methods": ["GET", "POST"]}},
+    "entry": {"route": {"path": "/lookup", "methods": ["GET", "POST"]}},
     "trace": [{"kind": "source", "expression": "request.form.get('domain')", "location": {"line": 19}},
               {"kind": "sink", "expression": "subprocess.Popen(command, shell=True)", "location": {"line": 29}}],
     "exploitation": {"outcome": "verified", "runtime": "docker", "how": "canary-file oracle observed the effect",
                      "controls": [{"name": "negative", "passed": True, "detail": "marker absent"}]},
-    "poc": {"command": "curl -sS -i -X POST --data-urlencode 'domain=localhost ; id' http://app:8000/lab1",
+    "poc": {"command": "curl -sS -i -X POST --data-urlencode 'domain=localhost ; id' http://app:8000/lookup",
             "stdout": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><h4>Output:</h4>"
                       "<pre>uid=10001(pyspector) gid=10001(pyspector)\n&lt;done&gt;</pre></body></html>",
-            "environment": {"runtime": "docker"}},
-    "fix": {"outcome": "proven", "diff": "--- a/labs/cmd/app.py\n+++ b/labs/cmd/app.py\n-    cmd = f'dig {d}'\n"
+            "environment": {"runtime": "docker", "base_image": "python:3.9-slim", "declared_by": "services/api/Dockerfile:1",
+                            "base_image_digest": "python@sha256:" + "ab" * 32}},
+    "fix": {"outcome": "proven", "diff": "--- a/services/api/app.py\n+++ b/services/api/app.py\n-    cmd = f'dig {d}'\n"
                                          "+    cmd = f'dig {shlex.quote(d)}'\n",
             "validation": {"steps": [{"name": "reproduce-original", "passed": True, "detail": "effect reproduced"},
                                      {"name": "exploit-blocked", "passed": True, "detail": "no effect"}]}},
@@ -34,26 +35,26 @@ ISSUE = {
 
 
 def _state(tmp_path: Path, synced: bool = True) -> Path:
-    repo = tmp_path / "runs" / "acme__labs"
+    repo = tmp_path / "runs" / "acme__shop"
     repo.mkdir(parents=True)
     unverified = dict(ISSUE, rule_id="PY001", exploitation={"outcome": "not-reproduced"})
     (repo / "report.json").write_text(json.dumps({"issues": [ISSUE, unverified]}))
     if synced:
         (tmp_path / "satori-sync.json").write_text(json.dumps({"pending": {}, "synced": {"k": {
-            "execution_id": "lKb4Kpnk0NZQL3zeOpfyU", "repository": "acme/labs", "confirmed_status": "TP",
+            "execution_id": "lKb4Kpnk0NZQL3zeOpfyU", "repository": "acme/shop", "confirmed_status": "TP",
             "synced_at": "2026-12-09T20:45:29Z", "fingerprints": [ISSUE["fingerprint"]]}}}))
     return tmp_path
 
 
 def test_only_verified_findings_are_listed(tmp_path):
     found = verified_findings(_state(tmp_path))
-    assert [(repo, issue["rule_id"]) for repo, issue in found] == [("acme/labs", "PY102")]
+    assert [(repo, issue["rule_id"]) for repo, issue in found] == [("acme/shop", "PY102")]
 
 
 def test_queries_match_rule_ids_prefixes_and_text():
     assert matches(ISSUE, "PY102") and matches(ISSUE, "all") and matches(ISSUE, "")
     assert matches(ISSUE, "57050f70") and matches(ISSUE, "pys1-5705") and matches(ISSUE, "d8b6e9c8")
-    assert matches(ISSUE, "labs/cmd") and matches(ISSUE, "command-injection")
+    assert matches(ISSUE, "services/api") and matches(ISSUE, "command-injection")
     assert not matches(ISSUE, "PY101") and not matches(ISSUE, "sql")
 
 
@@ -65,18 +66,19 @@ def test_response_excerpt_keeps_the_command_output():
 
 def test_card_carries_exploit_output_fix_proof_peer_review_and_satori(tmp_path):
     state = _state(tmp_path)
-    text = render("acme/labs", ISSUE, state_dir=state,
+    text = render("acme/shop", ISSUE, state_dir=state,
                   satori_issues=lambda eid: [{"id": "inyLEE0f", "status": "TP", "title": "OS command injection"}])
-    assert "labs/cmd/app.py:29  process = subprocess.Popen( command, shell=True)" in text
+    assert "services/api/app.py:29  process = subprocess.Popen( command, shell=True)" in text
     assert "/checkout/" not in text
     assert "uid=10001(pyspector)" in text and "$ curl -sS -i -X POST" in text
+    assert "built on python:3.9-slim (declared by services/api/Dockerfile:1)  python@sha256:abab" in text
     assert "+    cmd = f'dig {shlex.quote(d)}'" in text and "✔ 2. exploit-blocked" in text
     assert "publish_fixed" in text and "semicolon chaining" in text
     assert "execution lKb4Kpnk0NZQL3zeOpfyU" in text and "inyLEE0f" in text and "\033[" not in text
 
 
 def test_unsynced_finding_and_failing_satori_listing(tmp_path):
-    text = render("acme/labs", ISSUE, state_dir=_state(tmp_path, synced=False))
+    text = render("acme/shop", ISSUE, state_dir=_state(tmp_path, synced=False))
     assert "not synchronized" in text
 
     def boom(_eid):
@@ -84,7 +86,7 @@ def test_unsynced_finding_and_failing_satori_listing(tmp_path):
 
     state = tmp_path / "other"
     state.mkdir()
-    text = render("acme/labs", ISSUE, state_dir=_state(state), satori_issues=boom)
+    text = render("acme/shop", ISSUE, state_dir=_state(state), satori_issues=boom)
     assert "issues not listed: satori down" in text and "execution lKb4Kpnk0NZQL3zeOpfyU" in text
 
 
@@ -94,7 +96,7 @@ def test_show_exit_codes(tmp_path):
     code, text = show(state, "PY101", list_satori=False)
     assert code == 1 and "verified rules: PY102" in text
     code, text = show(state, "PY102", list_satori=False)
-    assert code == 0 and "FINDING  acme/labs" in text
+    assert code == 0 and "FINDING  acme/shop" in text
 
 
 def test_cli_show_starts_no_work(tmp_path, monkeypatch):
@@ -117,7 +119,7 @@ def test_show_all_lists_the_satori_issues_once(tmp_path, monkeypatch):
     from pyspector.online import satori
 
     state = _state(tmp_path)
-    report = state / "runs" / "acme__labs" / "report.json"
+    report = state / "runs" / "acme__shop" / "report.json"
     second = dict(ISSUE, rule_id="PY101", finding_id="pys1-ce1847d9d0a8bd94")
     report.write_text(json.dumps({"issues": [ISSUE, second]}))
     calls = []

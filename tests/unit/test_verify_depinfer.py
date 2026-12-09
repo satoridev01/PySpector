@@ -257,19 +257,33 @@ def test_inferred_install_failure_falls_back_to_the_uninferred_launch(tmp_path):
     assert running.launch.install_commands == []
 
 
-def test_undeclared_python_falls_back_to_older_series_when_dependencies_do_not_install(tmp_path):
+def test_a_failed_install_is_retried_only_on_the_runtimes_the_project_declares(tmp_path):
     engine, app, inst = _engine_and_app(tmp_path)
+    app.launch = LaunchSpec(command=["python", "app.py"], python_version="3.12", base_image="python:3.12-slim",
+                            runtime_source="Dockerfile:1", runtime_alternatives=[
+                                {"image": "python:3.10-slim", "python": "3.10", "kind": "ci", "source": "ci.yml:7"},
+                                {"image": "python:3.9-slim", "python": "3.9", "kind": "ci", "source": "ci.yml:7"}])
     sandbox = _FakeSandbox([StartError("dependency-install-failed", "pip: numpy==1.19.5 has no wheel for 3.12"),
-                            StartError("dependency-install-failed", "pip: still failing on 3.11"), "ok"])
+                            StartError("dependency-install-failed", "pip: still failing on 3.10"), "ok"])
     sandbox.kind = "docker"
     _prepared, running = _start(engine, sandbox, app, inst, tmp_path)
-    assert [l.python_version for l in sandbox.launches] == [None, "3.11", "3.10"]
-    assert app.launch.python_version == "3.10" and running.launch.python_version == "3.10"
-    assert [n for n in app.notes if n.startswith("python:")] == [
-        "python: the dependencies do not install on the default interpreter; retried on 3.10"]
+    assert [l.base_image for l in sandbox.launches] == ["python:3.12-slim", "python:3.10-slim", "python:3.9-slim"]
+    assert app.launch.base_image == "python:3.9-slim" and running.launch.runtime_source == "ci.yml:7"
+    assert [n for n in app.notes if n.startswith("runtime: the dependencies")] == [
+        "runtime: the dependencies do not install on python:3.10-slim; retried on python:3.9-slim (declared by ci.yml:7)"]
 
 
-def test_a_declared_python_or_the_local_runtime_never_switches_interpreter(tmp_path):
+def test_without_another_declared_runtime_the_install_failure_is_reported(tmp_path):
+    engine, app, inst = _engine_and_app(tmp_path)
+    sandbox = _FakeSandbox([StartError("dependency-install-failed", "pip: numpy==1.19.5 has no wheel for 3.12"),
+                            "ok"])
+    sandbox.kind = "docker"
+    with pytest.raises(StartError):
+        _start(engine, sandbox, app, inst, tmp_path)
+    assert len(sandbox.launches) == 1
+
+
+def test_the_local_runtime_never_switches_interpreter(tmp_path):
     engine, app, inst = _engine_and_app(tmp_path)
     app.launch = LaunchSpec(command=["python", "app.py"], python_version="3.12")
     sandbox = _FakeSandbox([StartError("dependency-install-failed", "pip: no matching distribution"), "ok"])

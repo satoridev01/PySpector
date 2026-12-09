@@ -303,9 +303,13 @@ class DockerCommandExecutor:
                 adapter, detection = detected
                 app = adapter.discover(tree, detection)
                 augment_app_dependencies(app, tree)
+                from pyspector.verify.adapters.environment import apply_declared_environment
+
+                apply_declared_environment(app, tree)       # the tests build on the runtime the project declares
                 launch = app.launch
                 # the test image needs the dependencies only; never start the app
                 return LaunchSpec(command=["python", "-c", "pass"], workdir=".", python_version=launch.python_version,
+                                  base_image=launch.base_image, runtime_source=launch.runtime_source,
                                   install_commands=[list(c) for c in launch.install_commands] + [list(_PYTEST_INSTALL)],
                                   requirements_files=list(launch.requirements_files),
                                   setup_commands=[list(c) for c in launch.setup_commands],

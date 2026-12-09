@@ -100,7 +100,7 @@ def test_include_cycles_terminate(tmp_path: Path):
     ("'linux' in sys_platform", True),
     ("platform_system not in 'Windows'", True),
     ("python_full_version >= '3.10.2'", True),
-    ("python_version == '3.11'", True),
+    ("python_version == '%s'" % C.DEFAULT_MARKER_ENV["python_version"], True),
     ("python_version ~= '3.9'", True),
     ("some_unknown_marker == 'x'", True),
     ("this is not a marker ((", True),
@@ -227,21 +227,19 @@ def test_requirement_file_install_set(tmp_path: Path):
 # --------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("spec,series", [
-    (">=3.8,<3.12", "3.11"),
-    (">=3.8", "3.11"),
-    ("<3.10", "3.9"),
-    (">=3.12", "3.12"),
-    ("~=3.9", "3.11"),
+    ("<3.10", "3.9"),                 # default outside an upper bound: the highest series below it
+    (">=3.13", "3.13"),               # default outside a lower bound: the bound itself
     ("==3.9.*", "3.9"),
     ("==3.10.4", "3.10"),
-    (">=3.8,!=3.11.*,<3.13", "3.12"),
-    ("^3.9", "3.11"),
-    ("~3.10", "3.10"),
-    (">=3.14", None),
+    (">=3.8,<3.12", "3.11"),          # nearest the default the range allows
+    (">=3.14", "3.14"),
     ("", None),
+    (">=4", None),
 ])
-def test_choose_python_series(spec, series):
-    assert C.choose_python_series(spec) == series
+def test_a_range_series_is_derived_from_its_own_bounds_nearest_the_default(spec, series):
+    from pyspector.verify.adapters.environment import series_from_range
+
+    assert series_from_range(spec, near="3.12") == series
 
 
 def test_detect_python_version_sources(tmp_path: Path):
@@ -254,7 +252,7 @@ def test_detect_python_version_sources(tmp_path: Path):
     assert C.detect_python_version(b) == "3.9"
     c = tmp_path / "c"
     write(c, "pyproject.toml", '[project]\nname="x"\nrequires-python = ">=3.12"\n')
-    assert C.detect_python_version(c) == "3.12"
+    assert C.detect_python_version(c) is None               # a range pins nothing: the default runtime
     d = tmp_path / "d"
     write(d, "Dockerfile", "FROM python:3.10-slim AS base\nCMD [\"python\", \"app.py\"]\n")
     assert C.detect_python_version(d) == "3.10"

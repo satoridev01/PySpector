@@ -113,6 +113,8 @@ class AppModel:
     alt_launches: List[LaunchSpec] = field(default_factory=list)
     #: Engines the Docker sandbox starts as backing services for this app (``verify.services``).
     services_provided: List[str] = field(default_factory=list)
+    #: The runtime the project declares for this app and its alternatives (``adapters.environment``).
+    environment: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)

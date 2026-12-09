@@ -160,6 +160,9 @@ class LaunchSpec:
     * ``seeded_dirs``: directories holding project files that must also be writable at runtime (a
       sqlite database beside the code); Docker mounts a per-container volume that starts as a copy of
       the directory and is removed with the container, local ignores them (its copy is writable).
+    * ``base_image`` / ``python_version``: the runtime the project declares (see
+      :mod:`pyspector.verify.adapters.environment`); ``runtime_alternatives`` are its other declared
+      runtimes, tried in order when the dependencies do not install on this one.
     """
 
     command: List[str] = field(default_factory=list)
@@ -178,6 +181,9 @@ class LaunchSpec:
     system_packages: List[str] = field(default_factory=list)   # from ALLOWED_SYSTEM_PACKAGES, before the deps
     services: List[Any] = field(default_factory=list)          # verify.services.ServiceSpec (Docker sidecars)
     scratch_dirs: List[str] = field(default_factory=list)      # absolute dirs outside /app the app writes (tmpfs)
+    base_image: Optional[str] = None                           # the declared runtime image (adapters.environment)
+    runtime_source: str = ""                                   # where it was declared ("path:line" or "default")
+    runtime_alternatives: List[Dict[str, str]] = field(default_factory=list)   # other declared runtimes, in order
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

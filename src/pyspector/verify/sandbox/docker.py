@@ -69,7 +69,8 @@ from pyspector.verify.sandbox.image import (
     ensure_project_image,
     image_exists,
     image_lock,
-    python_base_image,
+    runtime_base_image,
+    base_image_digest,
     remove_probe_image,
     seeded_dirs,
 )
@@ -306,6 +307,7 @@ class DockerPreparedApp(PreparedApp):
         self.timing: Dict[str, float] = {}
         self._running: List[DockerRunningApp] = []
         self._starts = 0
+        self._base_digest: Optional[str] = None
 
     # -- prepare -----------------------------------------------------------------------------
     def _build(self) -> None:
@@ -368,9 +370,15 @@ class DockerPreparedApp(PreparedApp):
         return tag
 
     def environment(self) -> Dict[str, str]:
-        env = {"runtime": "docker", "base_image": python_base_image(self.launch.python_version)}
+        env = {"runtime": "docker", "base_image": runtime_base_image(self.launch)}
+        if getattr(self.launch, "runtime_source", ""):
+            env["declared_by"] = self.launch.runtime_source
         if self.image is not None:
             env["image"] = self.image.tag
+            if self._base_digest is None:
+                self._base_digest = base_image_digest(self.cli, env["base_image"]) or ""
+            if self._base_digest:
+                env["base_image_digest"] = self._base_digest
         return env
 
     # -- start -------------------------------------------------------------------------------

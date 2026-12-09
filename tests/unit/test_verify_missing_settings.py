@@ -132,11 +132,18 @@ def test_an_absolute_directory_the_app_writes_gets_a_scratch_mount_never_a_syste
     assert "--tmpfs /data:" in joined and "/etc/x" not in joined
 
 
-def test_a_standard_library_name_from_a_newer_python_retries_with_the_newest():
+def test_a_standard_library_name_from_a_newer_python_retries_on_a_newer_declared_runtime():
     detail = ("ImportError: cannot import name 'translate' from 'glob' (/usr/local/lib/python3.12/glob.py)")
-    new, kind, note = remedy(launch(), detail)
-    assert kind == "newer-python" and new.python_version == "3.13"
-    assert remedy(new, detail) is None or remedy(new, detail)[1] != "newer-python"
+    # nothing newer is declared: no interpreter is guessed
+    out = remedy(launch(), detail)
+    assert out is None or out[1] != "newer-python"
+    declared = launch(runtime_alternatives=[
+        {"image": "python:3.11-slim", "python": "3.11", "kind": "ci", "source": ".github/workflows/ci.yml:9"},
+        {"image": "python:3.13-slim", "python": "3.13", "kind": "ci", "source": ".github/workflows/ci.yml:9"}])
+    new, kind, note = remedy(declared, detail)
+    assert kind == "newer-python" and new.base_image == "python:3.13-slim" and new.python_version == "3.13"
+    assert new.runtime_source == ".github/workflows/ci.yml:9" and "declared by .github/workflows/ci.yml:9" in note
+    assert [a["image"] for a in new.runtime_alternatives] == ["python:3.11-slim"]
     assert remedy(launch(), "ImportError: cannot import name 'x' from 'mypkg' (/app/mypkg/__init__.py)") is None
 
 

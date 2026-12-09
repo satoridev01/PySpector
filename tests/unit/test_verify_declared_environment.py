@@ -1,0 +1,304 @@
+"""The runtime a project declares is what the sandbox builds on (``pyspector.verify.adapters.environment``):
+read from the project's own files, with provenance, in a fixed precedence; ranges constrain but never choose;
+alternatives come only from the project's other declarations."""
+from __future__ import annotations
+
+import json
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pyspector.verify.adapters import environment as E
+from pyspector.verify.sandbox.base import LaunchSpec
+from pyspector.verify.sandbox.image import DEFAULT_PYTHON, runtime_base_image
+
+DIGEST = "sha256:" + "ab" * 32
+
+
+def write(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+
+
+def runtime(root: Path, app_dir: str = "."):
+    return E.declared_environment(root, app_dir).runtime
+
+
+def images(root: Path, app_dir: str = "."):
+    return [r.image for r in E.declared_environment(root, app_dir).runtimes]
+
+
+# --------------------------------------------------------------------------------------------
+# container definitions
+# --------------------------------------------------------------------------------------------
+
+def test_the_apps_own_dockerfile_base_image_is_used_verbatim_with_its_line(tmp_path):
+    write(tmp_path, "svc/Dockerfile", """
+        # build
+        FROM python:3.10-slim-bookworm
+        ENV APP_MODE=production
+        CMD ["python", "main.py"]
+        """)
+    rt = runtime(tmp_path, "svc")
+    assert (rt.image, rt.python, rt.declared.kind, rt.declared.source) == (
+        "python:3.10-slim-bookworm", "3.10", E.CONTAINER, "svc/Dockerfile:2")
+
+
+def test_multi_stage_aliases_arg_defaults_and_digests_are_resolved(tmp_path):
+    write(tmp_path, "a/Dockerfile", """
+        ARG PY=3.11
+        FROM python:${PY}-slim AS base
+        RUN pip install build
+        FROM base AS final
+        CMD ["gunicorn", "app:app"]
+        """)
+    write(tmp_path, "b/Dockerfile", "FROM --platform=linux/amd64 python:3.9-slim@%s\n" % DIGEST)
+    rt = runtime(tmp_path, "a")
+    assert (rt.image, rt.declared.source) == ("python:3.11-slim", "a/Dockerfile:2")
+    assert runtime(tmp_path, "b").image == "python:3.9-slim@%s" % DIGEST
+
+
+def test_a_variant_the_builder_cannot_extend_keeps_the_declared_python_version(tmp_path):
+    write(tmp_path, "Dockerfile", "FROM python:3.12-alpine3.20\n")
+    rt = runtime(tmp_path)
+    assert (rt.image, rt.python) == ("python:3.12-slim", "3.12")
+    assert "declared base image python:3.12-alpine3.20" in rt.note
+
+
+def test_unusable_declarations_are_skipped_with_the_reason(tmp_path):
+    write(tmp_path, "Dockerfile", "FROM ubuntu:24.04\n")
+    write(tmp_path, ".python-version", "3.6.15\n")
+    write(tmp_path, ".tool-versions", "nodejs 22.1.0\npython 3.11.9\n")
+    env = E.declared_environment(tmp_path)
+    assert env.runtime.image == "python:3.11-slim" and env.runtime.declared.source == ".tool-versions:2"
+    assert any("ubuntu:24.04" in s and "does not name a Python version" in s for s in env.skipped)
+    assert any("3.6" in s and "older than the sandbox probe supports" in s for s in env.skipped)
+
+
+def test_a_compose_service_that_builds_the_app_directory_declares_its_dockerfile(tmp_path):
+    write(tmp_path, "docker-compose.yml", """
+        services:
+          api:
+            build:
+              context: ./services/api
+              dockerfile: docker/Dockerfile.prod
+          worker:
+            build: ./services/worker
+        """)
+    write(tmp_path, "services/api/docker/Dockerfile.prod", "FROM python:3.11-slim\n")
+    write(tmp_path, "services/worker/Dockerfile", "FROM python:3.9-slim\n")
+    assert runtime(tmp_path, "services/api").declared.source == "services/api/docker/Dockerfile.prod:1"
+    assert runtime(tmp_path, "services/worker").image == "python:3.9-slim"
+
+
+# --------------------------------------------------------------------------------------------
+# version files and CI
+# --------------------------------------------------------------------------------------------
+
+def test_version_files_nearest_directory_first(tmp_path):
+    write(tmp_path, "runtime.txt", "python-3.9.18\n")
+    write(tmp_path, "app/.python-version", "3.11.4\n")
+    write(tmp_path, "app/Pipfile", '[packages]\nflask = "*"\n\n[requires]\npython_version = "3.10"\n')
+    env = E.declared_environment(tmp_path, "app")
+    assert [(r.python, r.declared.source) for r in env.runtimes] == [
+        ("3.11", "app/.python-version:1"), ("3.10", "app/Pipfile:5"), ("3.9", "runtime.txt:1")]
+
+
+def test_ci_versions_are_read_from_the_workflows_matrix_newest_first(tmp_path):
+    write(tmp_path, ".github/workflows/test.yml", """
+        jobs:
+          lint:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/setup-python@v5
+                with:
+                  python-version: "3.x"
+          test:
+            strategy:
+              matrix:
+                python-version: ["3.9", "3.10", "3.11"]
+                include:
+                  - python-version: "3.12"
+            steps:
+              - uses: actions/checkout@v4
+              - uses: actions/setup-python@v5
+                with:
+                  python-version: ${{ matrix.python-version }}
+        """)
+    assert [r.python for r in E.declared_environment(tmp_path).runtimes] == ["3.12", "3.11", "3.10", "3.9"]
+    assert runtime(tmp_path).declared.kind == E.CI
+
+
+def test_precedence_own_container_then_version_files_then_ci_then_enclosing_container(tmp_path):
+    write(tmp_path, "Dockerfile", "FROM python:3.9-slim\n")                       # another app, enclosing
+    write(tmp_path, ".github/workflows/ci.yml", """
+        jobs:
+          t:
+            steps:
+              - uses: actions/setup-python@v5
+                with: {python-version: "3.10"}
+        """)
+    write(tmp_path, "web/.python-version", "3.11\n")
+    write(tmp_path, "web/Dockerfile", "FROM python:3.12-slim\n")
+    env = E.declared_environment(tmp_path, "web")
+    assert [(r.image, r.declared.kind) for r in env.runtimes] == [
+        ("python:3.12-slim", E.CONTAINER), ("python:3.11-slim", E.VERSION_FILE), ("python:3.10-slim", E.CI),
+        ("python:3.9-slim", E.ENCLOSING)]
+
+
+def test_a_project_that_declares_nothing_gets_the_single_default(tmp_path):
+    write(tmp_path, "app.py", "x = 1\n")
+    env = E.declared_environment(tmp_path)
+    assert [(r.image, r.declared.kind) for r in env.runtimes] == [("python:%s-slim" % DEFAULT_PYTHON, E.DEFAULT)]
+
+
+# --------------------------------------------------------------------------------------------
+# ranges constrain, never choose
+# --------------------------------------------------------------------------------------------
+
+def test_a_range_that_admits_the_default_chooses_nothing(tmp_path):
+    write(tmp_path, "pyproject.toml", '[project]\nname = "x"\nrequires-python = ">=3.8"\n')
+    env = E.declared_environment(tmp_path)
+    assert env.runtime.declared.kind == E.DEFAULT
+    assert env.ranges[0].value == ">=3.8" and env.ranges[0].source == "pyproject.toml"
+
+
+def test_a_range_that_excludes_the_default_yields_its_nearest_series(tmp_path):
+    write(tmp_path, "setup.py", 'from setuptools import setup\nsetup(name="x", python_requires="<3.10")\n')
+    env = E.declared_environment(tmp_path)
+    assert (env.runtime.python, env.runtime.declared.kind, env.runtime.declared.source) == ("3.9", E.RANGE, "setup.py")
+
+
+def test_a_pin_outside_the_range_is_used_as_declared_with_the_range_as_alternative(tmp_path):
+    write(tmp_path, "pyproject.toml", '[project]\nname = "x"\nrequires-python = ">=3.11"\n')
+    write(tmp_path, "Dockerfile", "FROM python:3.9-slim\n")
+    env = E.declared_environment(tmp_path)
+    # the range's alternative is what an unpinned project would get: the default, which the range admits
+    assert [r.image for r in env.runtimes] == ["python:3.9-slim", "python:%s-slim" % DEFAULT_PYTHON]
+    assert any("outside the declared range >=3.11" in n for n in env.notes)
+
+
+# --------------------------------------------------------------------------------------------
+# applied to an application model
+# --------------------------------------------------------------------------------------------
+
+def _app(root: Path, app_dir: str = ".", env=None):
+    primary = LaunchSpec(command=["python", "app.py"], env=dict(env or {}))
+    fallback = LaunchSpec(command=["flask", "run"])
+    return SimpleNamespace(app_dir=app_dir, launch=primary, alt_launches=[fallback], notes=["launch: x"],
+                           python_version=None, environment=None)
+
+
+def test_applying_puts_the_runtime_on_every_launch_and_records_it(tmp_path):
+    write(tmp_path, "Dockerfile", "FROM python:3.10-slim\nENV APP_MODE=production API_TOKEN=abc LOG_LEVEL=info\n")
+    write(tmp_path, ".python-version", "3.11\n")
+    app = _app(tmp_path, env={"LOG_LEVEL": "debug"})
+    E.apply_declared_environment(app, tmp_path)
+    for launch in (app.launch, app.alt_launches[0]):
+        assert (launch.base_image, launch.python_version, launch.runtime_source) == (
+            "python:3.10-slim", "3.10", "Dockerfile:1")
+        assert [a["image"] for a in launch.runtime_alternatives] == ["python:3.11-slim"]
+    # the image's ENV fills what the launch leaves unset; a secret-looking name is never copied
+    assert app.launch.env == {"LOG_LEVEL": "debug", "APP_MODE": "production"}
+    assert app.python_version == "3.10" and app.environment["runtime"]["source"] == "Dockerfile:1"
+    assert "runtime: python:3.10-slim (container declared by Dockerfile:1)" in app.notes
+
+
+def test_the_launch_image_follows_the_declaration():
+    assert runtime_base_image(LaunchSpec(command=["x"], base_image="python:3.10-slim@%s" % DIGEST)) == \
+        "python:3.10-slim@%s" % DIGEST
+    assert runtime_base_image(LaunchSpec(command=["x"], python_version="3.9")) == "python:3.9-slim"
+    assert runtime_base_image(LaunchSpec(command=["x"])) == "python:%s-slim" % DEFAULT_PYTHON
+
+
+def test_the_evidence_names_the_declaration_and_the_base_image_digest(tmp_path):
+    from pyspector.telemetry import NullEventLog
+    from pyspector.verify.sandbox.docker import DockerPreparedApp
+    from pyspector.verify.sandbox.image import ImageInfo
+    from pyspector.verify.sandbox.limits import ResourceLimits
+
+    calls = []
+
+    class Cli:
+        def run(self, args, **kw):
+            calls.append(list(args))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(["python@" + DIGEST]).encode(), stderr=b"")
+
+    launch = LaunchSpec(command=["python", "app.py"], base_image="python:3.10-slim", runtime_source="Dockerfile:1")
+    prepared = DockerPreparedApp(Cli(), "run1", tmp_path, tmp_path, launch, ResourceLimits(), NullEventLog(),
+                                 probe_dir=None, probe_env={}, cancelled=None)
+    prepared.image = ImageInfo("pyspector-verify:abc", "abc", "python:3.10-slim", True)
+    env = prepared.environment()
+    assert env == {"runtime": "docker", "base_image": "python:3.10-slim", "declared_by": "Dockerfile:1",
+                   "image": "pyspector-verify:abc", "base_image_digest": "python@" + DIGEST}
+    prepared.environment()
+    assert len(calls) == 1                                           # inspected once per prepared app
+
+
+@pytest.mark.parametrize("image,expected", [
+    ("python:3.11", "python:3.11"),
+    ("docker.io/library/python:3.11-slim", "docker.io/library/python:3.11-slim"),
+    ("python:slim", "python:slim"),
+    ("tiangolo/uvicorn-gunicorn-fastapi:python3.9", "python:3.9-slim"),
+    ("python:3.11-windowsservercore", "python:3.11-slim"),
+])
+def test_declared_images(image, expected):
+    rt, reason = E.runtime_for_image(image, E.Declaration(E.CONTAINER, image, "Dockerfile:1"))
+    assert reason is None and rt.image == expected
+
+
+# --------------------------------------------------------------------------------------------
+# the environment the project declares for Compose is read as Compose runs it
+# --------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text,expected", [
+    ("$$HOME", "$HOME"),
+    ("${SET}", "x"),
+    ("$SET/b", "x/b"),
+    ("${UNSET:-d}", "d"),
+    ("${EMPTY:-d}", "d"),
+    ("${EMPTY-d}", ""),
+    ("${UNSET:+alt}", ""),
+    ("${SET:+alt}", "alt"),
+    ("${UNSET:-${SET}}", "x"),
+    ("${SELF}", "dflt"),
+    ("${UNSET:?Set it in .env}", "pyspector"),
+    ("${DB_PORT:?}", "8080"),
+    ("${unbalanced", "${unbalanced"),
+])
+def test_compose_interpolation(text, expected):
+    from pyspector.verify.adapters.common import compose_interpolate
+
+    assert compose_interpolate(text, {"SET": "x", "EMPTY": "", "SELF": "${SELF:-dflt}"}) == expected
+
+
+def test_compose_settings_are_interpolated_the_same_for_the_app_and_its_database(tmp_path):
+    from pyspector.verify.adapters.common import collect_launch_hints
+    from pyspector.verify.services import plan_services
+
+    write(tmp_path, "docker-compose.yml", """
+        services:
+          db:
+            image: postgres:16
+            environment:
+              POSTGRES_USER: app
+              POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+          web:
+            build: .
+            command: gunicorn app:app --bind 0.0.0.0:${WEB_PORT:-8000}
+            environment:
+              DATABASE_URL: postgresql://app:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/app
+              APP_LABEL: ${APP_LABEL:-shop}
+        """)
+    write(tmp_path, ".env.example", "APP_LABEL=from-template\n")
+    write(tmp_path, "app.py", "from flask import Flask\napp = Flask(__name__)\n")
+    web = [h for h in collect_launch_hints(tmp_path) if h.kind == "compose" and h.argv][0]
+    assert web.env["DATABASE_URL"] == "postgresql://app:pyspector@db:5432/app"
+    assert web.env["APP_LABEL"] == "from-template"
+    assert web.argv == ["gunicorn", "app:app", "--bind", "0.0.0.0:8000"]          # the declared default port
+    plan = plan_services(tmp_path, ".")
+    db = [s for s in plan.services if s.kind == "postgres"][0]
+    assert db.env["POSTGRES_PASSWORD"] == "pyspector"                 # the same stand-in the app's URL carries

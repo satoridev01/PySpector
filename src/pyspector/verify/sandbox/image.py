@@ -106,6 +106,26 @@ class ImageInfo:
     build_s: float = 0.0
 
 
+def runtime_base_image(launch: LaunchSpec) -> str:
+    """The image a launch builds on: the runtime the project declares (``launch.base_image``), else the official
+    image of its interpreter series, else the default."""
+    return getattr(launch, "base_image", None) or python_base_image(launch.python_version)
+
+
+def base_image_digest(cli: DockerCLI, image: str) -> Optional[str]:
+    """``name@sha256:...`` of a local base image (what was actually built on), ``None`` when unknown."""
+    try:
+        done = cli.run(["image", "inspect", "--format", "{{json .RepoDigests}}", image], timeout=30, check=False)
+    except Exception:  # noqa: BLE001 - evidence is best effort
+        return None
+    try:
+        digests = json.loads((done.stdout or b"").decode("utf-8", "replace") if isinstance(done.stdout, bytes)
+                             else (done.stdout or ""))
+    except ValueError:
+        return None
+    return str(digests[0]) if isinstance(digests, list) and digests else None
+
+
 def python_base_image(version: Optional[str]) -> str:
     match = re.match(r"^\s*(\d+)(?:\.(\d+))?", version or "")
     if not match:
@@ -420,7 +440,7 @@ def ensure_project_image(
     """Build (or reuse) ``pyspector-verify:<hash>`` from ``context_dir/app``.  ``context_dir`` gets a
     ``Dockerfile`` written next to ``app/``."""
     events = events or NullEventLog()
-    base = python_base_image(launch.python_version)
+    base = runtime_base_image(launch)
     build_probe = (context_dir / BUILD_PROBE_CONTEXT).is_dir()
     dockerfile = render_dockerfile(
         launch,

@@ -94,6 +94,11 @@ from pyspector.verify.recipes_runtime import (
     UnknownOperatorError,
     apply_hint,
 )
+from pyspector.verify.adapters.environment import (
+    apply_declared_environment,
+    describe_alternative,
+    runtime_choice,
+)
 from pyspector.verify.adapters.depinfer import (
     UNINFERRED_LAUNCH_ATTR,
     augment_app_dependencies,
@@ -151,9 +156,6 @@ def _http_transcript(response: Any, limit: int = _POC_OUTPUT_LIMIT) -> Tuple[str
     return transcript, "", 0
 #: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
 MAX_DEPENDENCY_RETRIES = 5
-#: Interpreter series tried, in order, when a project that declares none fails to install its dependencies on the
-#: default one (3.9 is the oldest the probe instrumentation targets).
-PYTHON_FALLBACKS = ("3.11", "3.10", "3.9")
 #: Start failures that no other launch or extra dependency can fix.
 _FATAL_START_REASONS = frozenset({"docker-unavailable", "not-disposable", "needs-external-database", "copy-failed"})
 _DEFAULT_LEGIT_STATUSES = tuple(range(200, 400))
@@ -276,6 +278,7 @@ class VerificationEngine:
             return cached[2]
         app = adapter.discover(self.project_root, detection)
         augment_app_dependencies(app, self.project_root)
+        apply_declared_environment(app, self.project_root)
         self._attach_services(app, self.project_root)
         self._app_cache[key] = (adapter, detection, app)
         return app
@@ -291,10 +294,11 @@ class VerificationEngine:
         uninferred = getattr(app, UNINFERRED_LAUNCH_ATTR, None)
         candidates = [app.launch] + list(app.alt_launches)
         first_error: Optional[StartError] = None
-        # a project that declares no interpreter gets the default one; when its dependencies do not install
-        # there (old pins), older series are tried in turn (Docker only: the local runtime has one interpreter)
-        python_fallbacks = (list(PYTHON_FALLBACKS)
-                            if not app.launch.python_version and getattr(sandbox, "kind", "") == "docker" else [])
+        # when the dependencies do not install on the runtime the project declares, its *other* declared runtimes
+        # are tried in their declared order - never a list of versions (Docker only: the local runtime has one
+        # interpreter)
+        runtime_alternatives = (list(getattr(app.launch, "runtime_alternatives", []) or [])
+                                if getattr(sandbox, "kind", "") == "docker" else [])
         index = 0
         timed_out: set = set()          # dependency sets whose image build hit the timeout (never cached)
         while index < len(candidates) + (1 if uninferred is not None else 0):
@@ -367,12 +371,16 @@ class VerificationEngine:
                 if candidate is not uninferred and uninferred is not None:
                     index = len(candidates)
                     continue
-                if python_fallbacks:
-                    version = python_fallbacks.pop(0)
-                    events.emit("verify.start.python_fallback", python=version)
-                    note = "python: the dependencies do not install on the default interpreter; retried on %s" % version
-                    app.notes = [n for n in app.notes if not n.startswith("python: the dependencies")] + [note]
-                    candidates = [_dc_replace(app.launch, python_version=version)]
+                if runtime_alternatives:
+                    alternative = runtime_alternatives.pop(0)
+                    events.emit("verify.start.runtime_alternative", image=alternative.get("image"),
+                                source=alternative.get("source"))
+                    failed_on = getattr(launch, "base_image", None) or getattr(launch, "python_version", None)
+                    note = "runtime: the dependencies do not install on %s; retried on %s" % (
+                        failed_on or "the declared runtime", describe_alternative(alternative))
+                    app.notes = [n for n in app.notes if not n.startswith("runtime: the dependencies")] + [note]
+                    candidates = [_dc_replace(app.launch, runtime_alternatives=list(runtime_alternatives),
+                                              **runtime_choice(alternative))]
                     uninferred = None
                     index = 0
                     continue
@@ -433,6 +441,7 @@ class VerificationEngine:
         try:
             app = adapter.discover(root, detection)
             augment_app_dependencies(app, root)
+            apply_declared_environment(app, root)   # the replay builds on the same declared runtime
             self._attach_services(app, root)        # the replay starts the same backing services
         except Exception as exc:
             empty.reason = "discover() failed on the replay tree: %s" % exc
@@ -1281,7 +1290,8 @@ def _build_timeout(error: Any) -> bool:
 
 def _deps_key(launch: Any) -> Tuple[Any, ...]:
     """What the image build of ``launch`` depends on (two launches with the same key build the same image)."""
-    return (getattr(launch, "python_version", None), tuple(getattr(launch, "requirements_files", []) or []),
+    return (getattr(launch, "python_version", None), getattr(launch, "base_image", None),
+            tuple(getattr(launch, "requirements_files", []) or []),
             tuple(tuple(c) for c in getattr(launch, "install_commands", []) or []),
             tuple(getattr(launch, "system_packages", []) or []))
 

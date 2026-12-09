@@ -79,7 +79,6 @@ _READ_ONLY_ABS = re.compile(r"Read-only file system: '(/(?!app/)[^'\n]+)'")
 #: The app needs a newer interpreter: a name its standard library gained later (``glob.translate`` is 3.13).
 _NEWER_STDLIB = re.compile(r"(?:cannot import name '\w+' from '[\w.]+'|module '[\w.]+' has no attribute '\w+')"
                            r"[^\n]*\(?/usr/local/lib/python3\.(\d+)/")
-NEWEST_PYTHON = "3.13"
 _BUILD_TOOLS = re.compile(
     r"Failed to build installable wheels|Failed building wheel for|command '(?:[\w./-]*/)?(?:gcc|cc|g\+\+|c\+\+)' "
     r"failed|(?:gcc|cc|g\+\+): (?:not found|No such file)|unable to execute '(?:gcc|cc)'|Python\.h: No such file|"
@@ -493,10 +492,19 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         new = replace(launch, scratch_dirs=list(launch.scratch_dirs) + [directory])
         return new, "scratch-dir", "start: the app writes %s at startup; mounted an empty scratch directory" % directory
     newer = _NEWER_STDLIB.search(text)
-    if newer and int(newer.group(1)) < int(NEWEST_PYTHON.split(".")[1]) and launch.python_version != NEWEST_PYTHON:
-        return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
-                "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
-                % (newer.group(1), NEWEST_PYTHON))
+    if newer:
+        # only a runtime the project itself declares (see adapters.environment), never a guessed version
+        running = (3, int(newer.group(1)))
+        alternatives = list(getattr(launch, "runtime_alternatives", []) or [])
+        for position, alternative in enumerate(alternatives):
+            numbers = tuple(int(x) for x in re.findall(r"\d+", str(alternative.get("python") or ""))[:2])
+            if len(numbers) == 2 and numbers > running:
+                from pyspector.verify.adapters.environment import describe_alternative, runtime_choice
+
+                rest = alternatives[:position] + alternatives[position + 1:]
+                return (replace(launch, runtime_alternatives=rest, **runtime_choice(alternative)), "newer-python",
+                        "start: the app uses a standard-library name Python 3.%s lacks; retried on %s"
+                        % (newer.group(1), describe_alternative(alternative)))
     if re.search(r"(?:[Cc]opy|[Rr]ename|[Cc]reate)\s+[`'\"]?\.env\.(?:example|sample|template)[`'\"]?\s+(?:to|as|into)\s+"
                  r"[`'\"]?\.env|\.env file (?:not found|is missing|missing|does not exist)|No such file or directory: "
                  r"['\"](?:[^'\"]*/)?\.env['\"]", text) and root is not None:

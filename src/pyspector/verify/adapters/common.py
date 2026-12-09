@@ -42,6 +42,7 @@ from urllib.parse import quote
 
 from pyspector.findings.model import InputSpec
 from pyspector.verify.adapters.base import DbInfo
+from pyspector.verify.sandbox.image import DEFAULT_PYTHON
 from pyspector.verify.models import RequestSpec
 
 # --------------------------------------------------------------------------------------------
@@ -298,16 +299,16 @@ def runtime_dirs(root: Path, app_dir: str, found: Iterable[str],
 # 3. Dependencies and Python version
 # --------------------------------------------------------------------------------------------
 
-#: Environment used to evaluate PEP 508 markers (the sandbox is a Linux CPython container).
+#: Environment used to evaluate PEP 508 markers during the static analysis (the sandbox is a Linux CPython
+#: container on the default runtime).  pip evaluates the markers again at install time against the interpreter
+#: the project declares, so a requirement file is always installed for the runtime actually used.
 DEFAULT_MARKER_ENV: Dict[str, str] = {
     "os_name": "posix", "sys_platform": "linux", "platform_system": "Linux", "platform_machine": "x86_64",
     "platform_python_implementation": "CPython", "implementation_name": "cpython",
-    "python_version": "3.11", "python_full_version": "3.11.0", "platform_release": "", "platform_version": "",
+    "python_version": DEFAULT_PYTHON, "python_full_version": DEFAULT_PYTHON + ".0", "platform_release": "",
+    "platform_version": "",
 }
 _VERSION_VARS = {"python_version", "python_full_version", "implementation_version"}
-
-#: Interpreter series in preference order when a constraint allows several.
-PYTHON_PREFERENCE = ("3.11", "3.12", "3.10", "3.9", "3.8", "3.13")
 
 
 def normalize_dist_name(name: str) -> str:
@@ -514,16 +515,6 @@ def series_satisfies(series: str, spec: str) -> bool:
             if _vcompare(lo, want) >= 0:
                 return False
     return True
-
-
-def choose_python_series(spec: Optional[str]) -> Optional[str]:
-    """The preferred interpreter series (``"3.11"``) allowed by ``spec``; ``None`` if spec is empty."""
-    if not spec or not spec.strip():
-        return None
-    for series in PYTHON_PREFERENCE:
-        if series_satisfies(series, spec):
-            return series
-    return None
 
 
 @dataclass
@@ -840,6 +831,7 @@ class DependencyInfo:
     requirement_files: List[str] = field(default_factory=list)   # install set, project-relative
     sources: List[str] = field(default_factory=list)             # every file that contributed
     python_requires: Optional[str] = None
+    python_requires_source: Optional[str] = None                 # the file that declared it
     local_installs: List[str] = field(default_factory=list)      # "-e ." style lines
 
     @property
@@ -937,6 +929,7 @@ def collect_dependencies(project_root: Path, app_dir: str = ".", *, env: Optiona
                 info.requirements.extend(reqs)
                 if python and not info.python_requires:
                     info.python_requires = python
+                    info.python_requires_source = rel
     return info
 
 
@@ -958,44 +951,12 @@ def synthesize_requirements(info: DependencyInfo, extra: Sequence[str] = ()) -> 
 
 
 def detect_python_version(project_root: Path, app_dir: str = ".", deps: Optional[DependencyInfo] = None) -> Optional[str]:
-    """``major.minor`` interpreter series the project asks for, or ``None``.
+    """The interpreter series the project declares for ``app_dir`` (``None``: it declares none and the default
+    image is used).  See :mod:`pyspector.verify.adapters.environment` for what counts as a declaration."""
+    from pyspector.verify.adapters.environment import DEFAULT, declared_environment
 
-    Order: ``.python-version`` > ``runtime.txt`` > ``Pipfile`` > ``requires-python``/``python_requires``
-    (the preferred allowed series, see :data:`PYTHON_PREFERENCE`) > Dockerfile ``FROM python:X``.
-    The app directory is consulted before the project root."""
-    root = Path(project_root).resolve()
-    dirs: List[Path] = []
-    for d in ((safe_join(root, app_dir) or root), root):
-        if d not in dirs:
-            dirs.append(d)
-    for d in dirs:
-        text = read_text(d / ".python-version")
-        if text:
-            for line in text.splitlines():
-                m = re.match(r"^\s*(?:cpython-)?(\d+)\.(\d+)", line.strip().lower())
-                if m:
-                    return "%s.%s" % (m.group(1), m.group(2))
-        text = read_text(d / "runtime.txt")
-        if text:
-            m = re.search(r"python-(\d+)\.(\d+)", text.lower())
-            if m:
-                return "%s.%s" % (m.group(1), m.group(2))
-        if (d / "Pipfile").is_file():
-            _, py = parse_pipfile(d / "Pipfile")
-            chosen = choose_python_series(py) if py else None
-            if chosen:
-                return chosen
-    spec = deps.python_requires if deps is not None else None
-    if spec is None:
-        spec = collect_dependencies(root, app_dir).python_requires
-    chosen = choose_python_series(spec) if spec else None
-    if chosen:
-        return chosen
-    for d in dirs:
-        df = parse_dockerfile(d / "Dockerfile")
-        if df is not None and df.python_version:
-            return df.python_version
-    return None
+    runtime = declared_environment(project_root, app_dir, deps).runtime
+    return None if runtime.declared.kind == DEFAULT else (runtime.python or None)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1393,6 +1354,101 @@ def parse_dotenv(text: str) -> Dict[str, str]:
     return out
 
 
+COMPOSE_ENV_TEMPLATES = (".env.example", ".env.sample", ".env.template", ".env.dist")
+
+
+def compose_variables(compose_dir: Path) -> Dict[str, str]:
+    """The variables Compose interpolates from: the project's ``.env`` beside the Compose file, else the template
+    the project commits for it (``.env.example``...).  The host environment is never consulted."""
+    for name in (".env",) + COMPOSE_ENV_TEMPLATES:
+        text = read_text(Path(compose_dir) / name)
+        if text is not None:
+            return parse_dotenv(text)
+    return {}
+
+
+def required_stand_in(name: str) -> str:
+    """The sandbox value of a variable the project marks required (``${NAME:?...}``) but leaves to the operator:
+    deterministic per name, so every service of one Compose project gets the same value."""
+    upper = name.upper()
+    if upper.endswith("PORT"):
+        return "8080"
+    if re.search(r"_(?:TIMEOUT|SIZE|COUNT|LIMIT|WORKERS|RETRIES|TTL|SECONDS|MAX|MIN|NUM|INTERVAL)$", upper):
+        return "1"
+    return "pyspector"
+
+
+def compose_interpolate(value: str, variables: Dict[str, str], depth: int = 0) -> str:
+    """Compose variable interpolation: ``$$`` -> ``$``; ``${V}`` / ``$V`` -> the value (empty when unset);
+    ``${V:-d}`` / ``${V-d}`` -> ``d`` when unset (or empty, with ``:``); ``${V:?err}`` / ``${V?err}`` -> a required
+    variable: :func:`required_stand_in` when the project leaves it unset; ``${V:+a}`` / ``${V+a}`` -> ``a`` when set.
+    Nested braces in defaults are resolved; a value that is itself a template (``V=${V:-x}`` in a template file)
+    is resolved without referring to itself."""
+    if "$" not in value or depth > 4:
+        return value
+    out: List[str] = []
+    i, n = 0, len(value)
+    while i < n:
+        ch = value[i]
+        if ch != "$" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = value[i + 1]
+        if nxt == "$":
+            out.append("$")
+            i += 2
+            continue
+        if nxt == "{":
+            level, j = 1, i + 2
+            while j < n and level:
+                level += 1 if value[j] == "{" else -1 if value[j] == "}" else 0
+                j += 1
+            if level:                                        # unbalanced: keep the text as written
+                out.append(value[i:])
+                break
+            body = value[i + 2:j - 1]
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])(.*))?$", body, re.S)
+            if not m:
+                out.append(value[i:j])
+                i = j
+                continue
+            name, op, arg = m.group(1), m.group(2) or "", m.group(3) or ""
+            out.append(_compose_resolve(name, op, arg, variables, depth))
+            i = j
+            continue
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", value[i + 1:])
+        if m:
+            out.append(_compose_resolve(m.group(0), "", "", variables, depth))
+            i += 1 + len(m.group(0))
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _compose_resolve(name: str, op: str, arg: str, variables: Dict[str, str], depth: int) -> str:
+    present = name in variables
+    found = variables.get(name)
+    if found is not None and "$" in found:
+        found = compose_interpolate(found, {k: v for k, v in variables.items() if k != name}, depth + 1)
+    empty = found in (None, "")
+    unset = not present
+    if op in (":-", "-"):
+        if (op == ":-" and empty) or (op == "-" and unset):
+            return compose_interpolate(arg, variables, depth + 1)
+        return found or ""
+    if op in (":?", "?"):
+        if (op == ":?" and empty) or (op == "?" and unset):
+            return required_stand_in(name)
+        return found or ""
+    if op in (":+", "+"):
+        if (op == ":+" and not empty) or (op == "+" and not unset):
+            return compose_interpolate(arg, variables, depth + 1)
+        return ""
+    return found or ""
+
+
 def is_secret_name(name: str) -> bool:
     """Heuristic: does an environment variable name look like it carries a secret?"""
     return bool(_SECRETISH.search(name))
@@ -1411,6 +1467,7 @@ def parse_compose(path: Path) -> List[LaunchHint]:
     services = data.get("services") if isinstance(data, dict) else None
     if not isinstance(services, dict):
         return []
+    variables = compose_variables(Path(path).parent)
     hints: List[LaunchHint] = []
     for name in sorted(services):
         svc = services[name]
@@ -1427,13 +1484,20 @@ def parse_compose(path: Path) -> List[LaunchHint]:
             for item in raw_env:
                 k, _, v = str(item).partition("=")
                 env[k] = v
+        # the values as Compose itself would run them (``${VAR:-default}``, required variables...)
+        env = {k: compose_interpolate(v, variables) for k, v in env.items()}
         port: Optional[int] = None
         for p in svc.get("ports") or []:
             m = re.search(r"(\d+)(?:/\w+)?\s*$", str(p))
             if m:
                 port = int(m.group(1))
                 break
-        cmd = parse_command_value(svc.get("command"), env) if svc.get("command") else None
+        command = svc.get("command")
+        if isinstance(command, str):
+            command = compose_interpolate(command, variables)
+        elif isinstance(command, list):
+            command = [compose_interpolate(str(part), variables) for part in command]
+        cmd = parse_command_value(command, env) if command else None
         build = svc.get("build")
         workdir = svc.get("working_dir") if isinstance(svc.get("working_dir"), str) else None
         hints.append(LaunchHint(source=Path(path).name, kind="compose", argv=cmd.argv if cmd else [],

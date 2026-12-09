@@ -1,0 +1,538 @@
+"""The runtime a project declares for one application, read from its own files (nothing is executed).
+
+Projects write down the environment they run in, and keep changing it as they evolve: the image their
+container definition starts ``FROM``, the interpreter their version files select, the versions their CI sets
+up, the range their packaging metadata accepts.  The sandbox builds on what the project declares instead of
+choosing an interpreter itself.
+
+Declarations, in the order they are used (the first usable one is *the* runtime; the following ones are the
+*alternatives* tried when the project's dependencies do not install on it):
+
+1. ``container`` - the application's own container definition: the ``Dockerfile`` of its directory, or the
+   Dockerfile of a Compose service whose build context is that directory.  The final stage's base image is
+   the runtime (stage aliases and ``ARG`` defaults resolved).
+2. ``version-file`` - ``.python-version``, ``runtime.txt``, ``.tool-versions``, Pipfile ``[requires]`` and
+   ``Pipfile.lock``, from the application directory up to the repository root, nearest first.
+3. ``ci`` - the versions the GitHub Actions workflows set up (``actions/setup-python``, matrices expanded),
+   newest first.
+4. ``enclosing-container`` - the Dockerfile of an enclosing directory (possibly another application's).
+
+A *range* (``requires-python`` / ``python_requires`` / poetry's ``python``) never chooses: with no pin the single
+:data:`~pyspector.verify.sandbox.image.DEFAULT_PYTHON` image is used, unless the range excludes it - then the
+series is the one the range allows nearest the default, read from the range's own bounds.  A pin outside the range is still used as written (noted), with the
+range's series as a further alternative.
+
+A declared image is used verbatim when the sandbox builder can extend it (an official ``python`` image on
+Debian, digest included); otherwise the same Python version is used on the official Debian image, with a
+note.  A declared interpreter older than the sandbox probe runs on (:data:`PROBE_MIN_PYTHON`) is skipped with
+the reason.  Every value carries its provenance (``path:line``) for the evidence.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from pyspector.verify.adapters import common as C
+from pyspector.verify.sandbox.image import DEFAULT_PYTHON
+
+#: Oldest interpreter the injected probe runtime supports (``verify/instrument/_probe_runtime.py``).
+PROBE_MIN_PYTHON = (3, 8)
+
+CONTAINER, VERSION_FILE, CI, ENCLOSING, RANGE, DEFAULT = (
+    "container", "version-file", "ci", "enclosing-container", "range", "default")
+
+
+@dataclass(frozen=True)
+class Declaration:
+    kind: str           # one of the kinds above
+    value: str          # as written: an image reference, a version, a specifier
+    source: str         # "path:line" relative to the repository root ("" for the default)
+
+
+@dataclass(frozen=True)
+class Runtime:
+    """One buildable runtime: the base image the sandbox builds on and the interpreter series it provides."""
+
+    image: str
+    python: str         # "3.8"; "" when the image does not say (``python:slim``)
+    declared: Declaration
+    note: str = ""
+
+    def to_dict(self) -> Dict[str, str]:
+        out = {"image": self.image, "python": self.python, "kind": self.declared.kind,
+               "declared": self.declared.value, "source": self.declared.source}
+        if self.note:
+            out["note"] = self.note
+        return out
+
+
+@dataclass
+class DeclaredEnvironment:
+    app_dir: str
+    runtimes: List[Runtime]
+    ranges: List[Declaration] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)       # declarations the sandbox cannot use, with the reason
+    notes: List[str] = field(default_factory=list)         # how the declarations were reconciled
+    env: Dict[str, str] = field(default_factory=dict)      # ENV of the runtime's own container definition
+
+    @property
+    def runtime(self) -> Runtime:
+        return self.runtimes[0]
+
+    @property
+    def alternatives(self) -> List[Runtime]:
+        return self.runtimes[1:]
+
+    def describe(self) -> str:
+        rt = self.runtime
+        where = (" declared by %s" % rt.declared.source) if rt.declared.source else ""
+        return "runtime: %s (%s%s)%s" % (rt.image, rt.declared.kind, where, ("; " + rt.note) if rt.note else "")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"app_dir": self.app_dir, "runtime": self.runtime.to_dict(),
+                "alternatives": [r.to_dict() for r in self.alternatives],
+                "ranges": [{"value": d.value, "source": d.source} for d in self.ranges],
+                "skipped": list(self.skipped), "notes": list(self.notes)}
+
+
+# --------------------------------------------------------------------------------------------
+# series and images
+# --------------------------------------------------------------------------------------------
+
+def _series_tuple(series: str) -> Tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", series)[:2])
+
+
+def _series_of(text: str) -> Optional[str]:
+    """The ``major.minor`` series a version text names (``3.8.18``, ``python-3.8``, ``cpython-3.8.1`` -> ``3.8``);
+    ``None`` when it names none."""
+    m = re.search(r"(?<![\d.])(\d+)\.(\d+)(?:\.\d+)?(?![\d])", text)
+    return "%s.%s" % (m.group(1), m.group(2)) if m else None
+
+
+def _probe_supports(series: str) -> bool:
+    numbers = _series_tuple(series)
+    if not numbers:
+        return True                      # the image does not say (``python:slim``): nothing to refuse
+    if len(numbers) == 1:
+        return numbers[0] >= PROBE_MIN_PYTHON[0]
+    return numbers >= PROBE_MIN_PYTHON
+
+
+def _too_old(what: str, series: str, source: str) -> str:
+    return "%s (%s): Python %s is older than the sandbox probe supports (%d.%d)" % (
+        what, source, series, PROBE_MIN_PYTHON[0], PROBE_MIN_PYTHON[1])
+
+
+_OFFICIAL_PYTHON = re.compile(r"^(?:docker\.io/)?(?:library/)?python(?::(?P<tag>[A-Za-z0-9_.-]+))?"
+                              r"(?:@sha256:[0-9a-f]{64})?$", re.I)
+_NOT_DEBIAN = re.compile(r"alpine|windowsservercore|nanoserver", re.I)
+
+
+def official_image(series: str) -> str:
+    return "python:%s-slim" % series
+
+
+def runtime_for_image(image: str, declared: Declaration) -> Tuple[Optional[Runtime], Optional[str]]:
+    """The runtime a declared base image gives the sandbox, or ``(None, reason)``."""
+    image = image.strip()
+    m = _OFFICIAL_PYTHON.match(image)
+    tag = (m.group("tag") or "") if m else ""
+    if m and not _NOT_DEBIAN.search(tag):
+        major_only = re.match(r"^(\d+)(?:$|-)", tag)
+        series = _series_of(tag) or (major_only.group(1) if major_only else "")
+        if not _probe_supports(series):
+            return None, _too_old(image, series, declared.source)
+        return Runtime(image=image, python=series, declared=declared), None
+    series = None
+    if re.search(r"python", image, re.I):
+        series = _series_of(re.sub(r"^.*?python[-_:]?", "", image, flags=re.I))
+    if series is None:
+        compact = re.search(r"(?:python|py)(\d)(\d{1,2})(?!\d)", image, re.I)
+        series = "%s.%s" % (compact.group(1), compact.group(2)) if compact else None
+    if series is None:
+        return None, "%s (%s): the base image does not name a Python version the sandbox can build on" % (
+            image, declared.source)
+    if not _probe_supports(series):
+        return None, _too_old(image, series, declared.source)
+    return Runtime(image=official_image(series), python=series, declared=declared,
+                   note="the sandbox builds on the official Debian image of the declared Python %s (declared base "
+                        "image %s)" % (series, image)), None
+
+
+def runtime_for_series(series: Optional[str], declared: Declaration) -> Tuple[Optional[Runtime], Optional[str]]:
+    if not series:
+        return None, "%r (%s): not a Python version" % (declared.value, declared.source)
+    if not _probe_supports(series):
+        return None, _too_old("Python %s" % declared.value, series, declared.source)
+    return Runtime(image=official_image(series), python=series, declared=declared), None
+
+
+def series_from_range(spec: str, near: str = DEFAULT_PYTHON) -> Optional[str]:
+    """The series ``spec`` allows that is nearest ``near`` (the default), among the series the range's own bounds
+    name and their neighbours: ``<3.10`` -> ``3.9``, ``>=3.13`` -> ``3.13``, ``==3.9.*`` -> ``3.9``.  It is
+    derived from the declaration itself; no list of versions is consulted.  ``None`` when nothing fits."""
+    found: List[Tuple[int, int]] = []
+    for major, minor in re.findall(r"(\d+)\.(\d+)", spec or ""):
+        M, m = int(major), int(minor)
+        for candidate in ((M, m), (M, m + 1), (M, m - 1)):
+            if candidate[1] >= 0 and candidate not in found:
+                found.append(candidate)
+    allowed = [c for c in found if C.series_satisfies("%d.%d" % c, spec)]
+    if not allowed:
+        return None
+    target = (_series_tuple(near) + (0, 0))[:2]
+    best = min(allowed, key=lambda c: (abs(c[0] - target[0]), abs(c[1] - target[1]), -c[1]))
+    return "%d.%d" % best
+
+
+# --------------------------------------------------------------------------------------------
+# readers (each returns declarations in its own precedence order)
+# --------------------------------------------------------------------------------------------
+
+def _chain(root: Path, app_dir: str) -> List[Path]:
+    """The application directory, then each enclosing directory up to the repository root."""
+    start = C.safe_join(root, app_dir) or root
+    dirs: List[Path] = []
+    current = start
+    while True:
+        dirs.append(current)
+        if current == root or root not in current.parents:
+            break
+        current = current.parent
+    if root not in dirs:
+        dirs.append(root)
+    return dirs
+
+
+def _rel(path: Path, root: Path) -> str:
+    return C.rel_posix(path, root)
+
+
+def _first_line(text: str, needle: str) -> int:
+    for number, line in enumerate(text.splitlines(), 1):
+        if needle in line:
+            return number
+    return 1
+
+
+def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str]]]:
+    """``(image, line, env)`` of the stage a Dockerfile runs: the last ``FROM`` with stage aliases and ``ARG``
+    defaults resolved (``None`` when unreadable or unresolved); ``env`` is that stage chain's ``ENV``."""
+    text = C.read_text(path)
+    if text is None:
+        return None
+    args: Dict[str, str] = {}
+    stages: Dict[str, Tuple[str, int]] = {}
+    last: Optional[Tuple[str, int]] = None
+    logical: List[Tuple[int, str]] = []
+    buf, start = "", 0
+    for number, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith("#")):
+            continue
+        if not buf:
+            start = number
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        logical.append((start, buf + stripped))
+        buf = ""
+    for number, line in logical:
+        instr, _, rest = line.partition(" ")
+        instr = instr.upper()
+        if instr == "ARG":
+            name, sep, value = rest.strip().partition("=")
+            if sep:
+                args.setdefault(name.strip(), value.strip().strip("\"'"))
+        elif instr == "FROM":
+            words = [w for w in rest.split() if not w.startswith("--")]
+            if not words:
+                continue
+            image = re.sub(r"\$\{?(\w+)\}?", lambda mm: args.get(mm.group(1), mm.group(0)), words[0])
+            alias = words[2].lower() if len(words) >= 3 and words[1].lower() == "as" else None
+            resolved = stages.get(image.lower(), (image, number))
+            if alias:
+                stages[alias] = resolved
+            last = resolved
+    if last is None or "$" in last[0]:
+        return None
+    info = C.parse_dockerfile(path)
+    return last[0], last[1], dict(info.env) if info is not None else {}
+
+
+def _container_declarations(root: Path, app_dir: str, enclosing: bool
+                            ) -> List[Tuple[Declaration, Dict[str, str]]]:
+    """The application's own container definitions (``enclosing=False``) or those of enclosing directories."""
+    chain = _chain(root, app_dir)
+    out: List[Tuple[Declaration, Dict[str, str]]] = []
+    seen: List[Path] = []
+    own = chain[0]
+
+    def add(dockerfile: Path, kind: str) -> None:
+        if dockerfile in seen:
+            return
+        seen.append(dockerfile)
+        found = dockerfile_runtime(dockerfile)
+        if found is not None:
+            image, line, env = found
+            out.append((Declaration(kind, image, "%s:%d" % (_rel(dockerfile, root), line)), env))
+
+    if not enclosing:
+        add(own / "Dockerfile", CONTAINER)
+        for directory in chain:
+            for name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+                for dockerfile in _compose_dockerfiles_for(directory / name, own, root):
+                    add(dockerfile, CONTAINER)
+        return out
+    for directory in chain[1:]:
+        add(directory / "Dockerfile", ENCLOSING)
+    return out
+
+
+def _compose_dockerfiles_for(compose: Path, app: Path, root: Path) -> List[Path]:
+    """Dockerfiles of the Compose services whose build context is ``app``."""
+    text = C.read_text(compose)
+    if text is None:
+        return []
+    try:
+        import yaml
+
+        data = yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 - malformed yaml declares nothing
+        return []
+    services = data.get("services") if isinstance(data, dict) else None
+    if not isinstance(services, dict):
+        return []
+    found: List[Path] = []
+    for name in sorted(services, key=str):
+        service = services[name]
+        build = service.get("build") if isinstance(service, dict) else None
+        if isinstance(build, str):
+            context, dockerfile = build, "Dockerfile"
+        elif isinstance(build, dict):
+            context, dockerfile = str(build.get("context") or "."), str(build.get("dockerfile") or "Dockerfile")
+        else:
+            continue
+        if "://" in context:
+            continue
+        try:
+            directory = (compose.parent / context).resolve()
+        except OSError:
+            continue
+        if directory != app.resolve() or (root != directory and root not in directory.parents):
+            continue
+        path = (directory / dockerfile).resolve()
+        if root in path.parents and path.is_file():
+            found.append(path)
+    return found
+
+
+def _version_file_declarations(root: Path, app_dir: str) -> List[Declaration]:
+    out: List[Declaration] = []
+    for directory in _chain(root, app_dir):
+        text = C.read_text(directory / ".python-version")
+        if text:
+            for number, line in enumerate(text.splitlines(), 1):
+                series = _series_of(line.strip()) if not line.strip().startswith("#") else None
+                if series:
+                    out.append(Declaration(VERSION_FILE, line.strip(),
+                                           "%s:%d" % (_rel(directory / ".python-version", root), number)))
+                    break
+        text = C.read_text(directory / "runtime.txt")
+        if text:
+            m = re.search(r"python-(\d+\.\d+(?:\.\d+)?)", text.lower())
+            if m:
+                out.append(Declaration(VERSION_FILE, m.group(0),
+                                       "%s:%d" % (_rel(directory / "runtime.txt", root), _first_line(text.lower(), m.group(0)))))
+        text = C.read_text(directory / ".tool-versions")
+        if text:
+            for number, line in enumerate(text.splitlines(), 1):
+                words = line.split("#", 1)[0].split()
+                if len(words) >= 2 and words[0] == "python" and _series_of(words[1]):
+                    out.append(Declaration(VERSION_FILE, words[1],
+                                           "%s:%d" % (_rel(directory / ".tool-versions", root), number)))
+                    break
+        pipfile = directory / "Pipfile"
+        if pipfile.is_file():
+            requires = C._toml_load(pipfile).get("requires")
+            if isinstance(requires, dict):
+                value = requires.get("python_full_version") or requires.get("python_version")
+                if value and _series_of(str(value) + (".0" if str(value).count(".") == 0 else "")):
+                    text = C.read_text(pipfile) or ""
+                    out.append(Declaration(VERSION_FILE, str(value),
+                                           "%s:%d" % (_rel(pipfile, root), _first_line(text, "python_"))))
+        lock = directory / "Pipfile.lock"
+        text = C.read_text(lock)
+        if text:
+            m = re.search(r'"python_(?:full_)?version"\s*:\s*"(\d+\.\d+(?:\.\d+)?)"', text)
+            if m:
+                out.append(Declaration(VERSION_FILE, m.group(1), "%s:%d" % (_rel(lock, root), _first_line(text, m.group(0)))))
+    return out
+
+
+def _ci_declarations(root: Path) -> List[Declaration]:
+    """Interpreter versions the GitHub Actions workflows set up, newest first."""
+    workflows = root / ".github" / "workflows"
+    if not workflows.is_dir():
+        return []
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover - pyyaml is a dependency
+        return []
+    found: Dict[str, Declaration] = {}
+    for path in sorted(list(workflows.glob("*.yml")) + list(workflows.glob("*.yaml"))):
+        text = C.read_text(path)
+        if not text:
+            continue
+        try:
+            data = yaml.safe_load(text)
+        except Exception:  # noqa: BLE001
+            continue
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, dict):
+            continue
+        for job in jobs.values():
+            if not isinstance(job, dict):
+                continue
+            matrix = (job.get("strategy") or {}).get("matrix") if isinstance(job.get("strategy"), dict) else None
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict) or "setup-python" not in str(step.get("uses", "")):
+                    continue
+                spec = (step.get("with") or {}).get("python-version") if isinstance(step.get("with"), dict) else None
+                for value in _expand_matrix(spec, matrix):
+                    series = _series_of(value)
+                    if series and series not in found:
+                        found[series] = Declaration(CI, value, "%s:%d" % (_rel(path, root), _first_line(text, value)))
+    return [found[s] for s in sorted(found, key=_series_tuple, reverse=True)]
+
+
+def _expand_matrix(spec: Any, matrix: Any) -> List[str]:
+    if spec is None:
+        return []
+    if isinstance(spec, (list, tuple)):
+        return [str(v) for v in spec]
+    text = str(spec)
+    ref = re.match(r"^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$", text.strip())
+    if ref:
+        values: List[str] = []
+        if isinstance(matrix, dict):
+            listed = matrix.get(ref.group(1))
+            if isinstance(listed, (list, tuple)):
+                values.extend(str(v) for v in listed)
+            for extra in matrix.get("include") or []:
+                if isinstance(extra, dict) and ref.group(1) in extra:
+                    values.append(str(extra[ref.group(1)]))
+        return values
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+# --------------------------------------------------------------------------------------------
+# resolution
+# --------------------------------------------------------------------------------------------
+
+def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[C.DependencyInfo] = None
+                         ) -> DeclaredEnvironment:
+    """Every runtime ``app_dir`` declares, in the order described in the module docstring."""
+    root = Path(project_root).resolve()
+    app_dir = app_dir or "."
+    if deps is None:
+        deps = C.collect_dependencies(root, app_dir)
+    environment = DeclaredEnvironment(app_dir=app_dir, runtimes=[])
+    runtimes = environment.runtimes
+
+    def add(found: Tuple[Optional[Runtime], Optional[str]]) -> Optional[Runtime]:
+        runtime, reason = found
+        if runtime is None:
+            if reason and reason not in environment.skipped:
+                environment.skipped.append(reason)
+            return None
+        if any(r.image == runtime.image for r in runtimes):
+            return None
+        runtimes.append(runtime)
+        return runtime
+
+    for declaration, container_env in _container_declarations(root, app_dir, enclosing=False):
+        added = add(runtime_for_image(declaration.value, declaration))
+        if added is not None and added is runtimes[0]:
+            environment.env = dict(container_env)
+    for declaration in _version_file_declarations(root, app_dir):
+        add(runtime_for_series(_series_of(declaration.value), declaration))
+    for declaration in _ci_declarations(root):
+        add(runtime_for_series(_series_of(declaration.value), declaration))
+    for declaration, _env in _container_declarations(root, app_dir, enclosing=True):
+        add(runtime_for_image(declaration.value, declaration))
+
+    spec = deps.python_requires
+    if spec:
+        environment.ranges.append(Declaration(RANGE, spec, getattr(deps, "python_requires_source", "") or ""))
+    if runtimes:
+        first = runtimes[0]
+        if spec and first.python and not C.series_satisfies(first.python, spec):
+            environment.notes.append("%s (%s) is outside the declared range %s (%s): used as declared" % (
+                first.image, first.declared.source, spec, environment.ranges[0].source or "packaging metadata"))
+            # the range's alternative is what an unpinned project gets: the default when the range admits it
+            add(runtime_for_series(DEFAULT_PYTHON if C.series_satisfies(DEFAULT_PYTHON, spec)
+                                   else series_from_range(spec), environment.ranges[0]))
+        return environment
+    if spec and not C.series_satisfies(DEFAULT_PYTHON, spec):
+        if add(runtime_for_series(series_from_range(spec), environment.ranges[0])) is not None:
+            environment.notes.append("no runtime is pinned and the default Python %s is outside the declared range "
+                                     "%s: the series comes from the range" % (DEFAULT_PYTHON, spec))
+    if not runtimes:
+        runtimes.append(Runtime(image=official_image(DEFAULT_PYTHON), python=DEFAULT_PYTHON,
+                                declared=Declaration(DEFAULT, DEFAULT_PYTHON, "")))
+    return environment
+
+
+def apply_declared_environment(app: Any, project_root: Path) -> Optional[DeclaredEnvironment]:
+    """Put the declared runtime on ``app`` (its launch and fallback launches) and record it in its notes.
+
+    The ``ENV`` of the runtime's own container definition fills variables the launch does not set (the
+    environment the project's image runs with); a secret-looking name is never copied."""
+    try:
+        environment = declared_environment(Path(project_root), getattr(app, "app_dir", ".") or ".")
+    except Exception as exc:  # noqa: BLE001 - reading declarations must never block verification
+        notes = getattr(app, "notes", None)
+        if isinstance(notes, list):
+            notes.append("runtime: the declared environment could not be read (%s: %s)" % (type(exc).__name__, exc))
+        return None
+    runtime = environment.runtime
+    alternatives = [r.to_dict() for r in environment.alternatives]
+    launches = [app.launch] + list(getattr(app, "alt_launches", []) or [])
+    for launch in launches:
+        launch.python_version = runtime.python or None
+        launch.base_image = runtime.image
+        launch.runtime_source = runtime.declared.source or runtime.declared.kind
+        launch.runtime_alternatives = [dict(a) for a in alternatives]
+        for key, value in environment.env.items():
+            if not C.is_secret_name(key):
+                launch.env.setdefault(key, value)
+    if hasattr(app, "python_version"):
+        app.python_version = runtime.python or None
+    if hasattr(app, "environment"):
+        app.environment = environment.to_dict()
+    notes = getattr(app, "notes", None)
+    if isinstance(notes, list):
+        notes[:] = [n for n in notes if not n.startswith("runtime:")]
+        notes.append(environment.describe())
+        notes.extend("runtime: %s" % note for note in environment.notes)
+        notes.extend("runtime: skipped %s" % reason for reason in environment.skipped)
+    return environment
+
+
+def runtime_choice(alternative: Dict[str, str]) -> Dict[str, Any]:
+    """``LaunchSpec`` fields for an alternative recorded by :func:`apply_declared_environment`."""
+    return {"python_version": alternative.get("python") or None, "base_image": alternative.get("image"),
+            "runtime_source": alternative.get("source") or alternative.get("kind") or ""}
+
+
+def describe_alternative(alternative: Dict[str, str]) -> str:
+    source = alternative.get("source") or alternative.get("kind") or "declared"
+    return "%s (declared by %s)" % (alternative.get("image"), source)
+
+

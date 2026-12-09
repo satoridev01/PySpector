@@ -118,6 +118,13 @@ def render(repo: str, issue: Mapping[str, Any], *, state_dir: Path, colour: bool
     exploitation, poc = issue.get("exploitation") or {}, issue.get("poc") or {}
     environment = poc.get("environment") or {}
     head("EXPLOIT  %s sandbox, real output" % (environment.get("runtime") or exploitation.get("runtime") or ""))
+    if environment.get("base_image"):
+        built = environment["base_image"]
+        if environment.get("declared_by"):
+            built += " (declared by %s)" % environment["declared_by"]
+        if environment.get("base_image_digest"):
+            built += "  %s" % environment["base_image_digest"]
+        lines.append("%sbuilt on%s %s" % (c["d"], c["x"], built))
     lines.append("%sverified%s: %s" % (c["g"], c["x"], exploitation.get("how", "")))
     if poc.get("command"):
         lines.append("")

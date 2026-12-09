@@ -536,7 +536,7 @@ def test_not_a_flask_receiver_is_ignored(tmp_path: Path):
 def test_databases_and_python_version_and_requirements(tmp_path: Path):
     app = discover(fixture(tmp_path, "poetry_app"))
     assert [(d.kind, d.detail, d.external) for d in app.databases] == [("sqlite", "data/app.db", False)]
-    assert app.python_version == "3.11"                      # ^3.9 -> preferred series
+    assert app.python_version is None                        # ^3.9 is a range, not a pin: the default runtime
     assert app.launch.requirements_files == ["pyspector_requirements.txt"]
     synth = app.launch.extra_files["pyspector_requirements.txt"].splitlines()
     assert "flask>=2.3,<3" in synth and "requests[socks]>=2.0,<3" in synth and not any("pydantic" in l for l in synth)
