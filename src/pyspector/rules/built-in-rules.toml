@@ -177,6 +177,54 @@ vulnerable_parameter_index = 0
 triggers_on = "shell_injectable"
 
 [[taint_sink]]
+id = "SK001P1"
+vulnerability_id = "PY102"
+description = "User-controlled command passed to subprocess.Popen()."
+function_call = "subprocess.Popen"
+vulnerable_parameter_index = 0
+triggers_on = "shell_injectable"
+
+[[taint_sink]]
+id = "SK001P2"
+vulnerability_id = "PY102"
+description = "User-controlled command passed to subprocess.call()."
+function_call = "subprocess.call"
+vulnerable_parameter_index = 0
+triggers_on = "shell_injectable"
+
+[[taint_sink]]
+id = "SK001P3"
+vulnerability_id = "PY102"
+description = "User-controlled command passed to subprocess.check_call()."
+function_call = "subprocess.check_call"
+vulnerable_parameter_index = 0
+triggers_on = "shell_injectable"
+
+[[taint_sink]]
+id = "SK001P4"
+vulnerability_id = "PY102"
+description = "User-controlled command passed to subprocess.check_output()."
+function_call = "subprocess.check_output"
+vulnerable_parameter_index = 0
+triggers_on = "shell_injectable"
+
+[[taint_sink]]
+id = "SK001P5"
+vulnerability_id = "PY102"
+description = "User-controlled command string run by a shell through subprocess.getoutput()."
+function_call = "subprocess.getoutput"
+vulnerable_parameter_index = 0
+triggers_on = "shell_injectable"
+
+[[taint_sink]]
+id = "SK001P6"
+vulnerability_id = "PY102"
+description = "User-controlled command string run by a shell through subprocess.getstatusoutput()."
+function_call = "subprocess.getstatusoutput"
+vulnerable_parameter_index = 0
+triggers_on = "shell_injectable"
+
+[[taint_sink]]
 id = "SK001B"
 vulnerability_id = "PY102"
 description = "User-controlled command string passed to asyncio create_subprocess_shell()."
