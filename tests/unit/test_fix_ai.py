@@ -177,6 +177,18 @@ def test_prompt_carries_the_file_the_rejections_as_data_and_branch_directions(de
     assert "missed the executed data path" in branched                       # the recovery focus of that failure
 
 
+def test_prompt_keeps_cumulative_peer_feedback_and_ssrf_trust_boundary(descriptor):
+    descriptor.family = "ssrf"
+    feedback = "first rejection " + "x" * 5000 + " final rejection"
+
+    prompt = build_prompt(request_for(VULNERABLE, descriptor, review_feedback=feedback))
+
+    assert "Every rejection is cumulative" in prompt and "final rejection" in prompt
+    assert "operator-controlled startup configuration" in prompt
+    assert "settings an unauthenticated caller can write" in prompt
+    assert "sibling routes" in prompt
+
+
 def test_prompt_carries_the_requests_whose_behavior_must_survive(descriptor):
     verification = verified_result(descriptor.finding_id)
     prompt = build_prompt(request_for(VULNERABLE, descriptor, verification=verification))
@@ -299,6 +311,15 @@ def test_seeds_and_unprovable():
                     diff="--- a\n")
     assert seed_rejections(det) == [FixAttempt("shell-free", "exploit-blocked: still", "--- a\n")]
     assert seed_rejections(det)[0].to_dict()["diff"] == "--- a\n"
+    det.ai["rejected"] = [
+        {"strategy": "llm", "reason": "trusted attacker-writable settings", "diff": "--- first\n"},
+        {"strategy": "llm", "reason": "allowed every loopback port", "diff": "--- second\n"},
+    ]
+    assert seed_rejections(det) == [
+        FixAttempt("llm", "trusted attacker-writable settings", "--- first\n"),
+        FixAttempt("llm", "allowed every loopback port", "--- second\n"),
+        FixAttempt("shell-free", "exploit-blocked: still", "--- a\n"),
+    ]
     assert seed_rejections(None, "needs a shell")[0].strategy == "deterministic"
     failed = FixResult(finding_id="f", steps=[ProofStep(name="reproduce-original", passed=False, detail="gone")])
     assert "does not reproduce" in unprovable(failed) and unprovable(det) is None
