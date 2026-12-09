@@ -8,7 +8,7 @@ schema-conforming verdict whose identity and decision invariants match the stage
 
 * ``publish_fixed``   a real exploit (attacker control, the planned sink, a non-generic oracle with the controls it
                       needs, a CIA impact) and a verified fix whose diff hash is the staged one;
-* ``publish_unfixed`` a real exploit and no verified fix (the rejected diff is never published);
+* ``publish_unfixed`` a real exploit with no staged fix;
 * ``retry_fix``       a real exploit whose fix was rejected or is inconclusive (held, not published);
 * ``hold_inconclusive`` anything not established (a timeout or build failure is never a false positive);
 * ``delete_false_positive`` a concrete refutation with at least two independent negative controls.
@@ -228,7 +228,8 @@ Rules:
   example a contradiction payload) left the response unchanged; it requires a negative control. Everything else is
   `generic` and cannot publish. Set `reproduced` true when the attested evidence meets these conditions; if any
   element is absent or contradictory, hold_inconclusive.
-- No fix is acceptable: publish_unfixed when the exploit is real and a fix is absent or rejected.
+- No fix is acceptable: publish_unfixed only when the exploit is real and no fix was staged. When a staged fix is
+  rejected or inconclusive, use retry_fix so the controller can try a replacement.
 - publish_fixed requires the original exploit to fail while legitimate behavior still works. `fix.outcome=proven`
   is the trusted attestation of the six-step proof (the exploit reproduced, the change applied, build and tests,
   the exploit blocked, the controls preserved, the original restored and the exploit reproduced again). Such a fix
@@ -394,6 +395,10 @@ def normalize_controller_fields(value: Any, bundle: ReviewBundle, config: PeerRe
     fix = value.get("fix")
     if isinstance(fix, dict) and fix.get("status") == "verified":
         fix["diff_sha256"] = bundle.fix_diff_sha256
+    if (bundle.fix_diff_sha256 is not None and isinstance(fix, dict)
+            and fix.get("status") in ("rejected", "inconclusive")
+            and value.get("decision") == "publish_unfixed"):
+        value["decision"] = "retry_fix"
     return value
 
 
@@ -460,8 +465,8 @@ def validate_verdict(value: Any, bundle: ReviewBundle, config: PeerReviewConfig)
                 and diff_sha256 is not None):
             raise ValueError("publish_fixed lacks exploit/fix proof")
     elif decision == "publish_unfixed":
-        if not real or fix_status == "verified":
-            raise ValueError("publish_unfixed needs a real exploit and no verified fix")
+        if not real or fix_status != "absent":
+            raise ValueError("publish_unfixed needs a real exploit and no staged fix")
     elif decision == "retry_fix":
         if not real or fix_status not in ("rejected", "inconclusive"):
             raise ValueError("retry_fix needs a real exploit and a rejected/inconclusive fix")

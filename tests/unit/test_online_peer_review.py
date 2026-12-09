@@ -121,7 +121,7 @@ def test_a_complete_publish_fixed_verdict_is_accepted_with_controller_owned_fiel
     ("publish_fixed", {"exploit__oracle_kind": "differential"}, "lacks exploit/fix proof"),   # needs a negative
     ("publish_fixed", {"fix__legitimate_behavior_preserved": False}, "lacks exploit/fix proof"),
     ("publish_fixed", {"exploit__cia": []}, "lacks exploit/fix proof"),
-    ("publish_unfixed", {}, "no verified fix"),
+    ("publish_unfixed", {}, "no staged fix"),
     ("retry_fix", {}, "rejected/inconclusive fix"),
     ("delete_false_positive", {"exploit__verdict": "false_positive", "exploit__reproduced": False,
                                "exploit__negative_controls": ["one"]}, "two independent negative controls"),
@@ -166,10 +166,19 @@ def test_reviewed_finding_never_publishes_a_rejected_diff(checkout):
     bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
     fixed = reviewed_finding(finding(checkout), accepted(bundle))
     assert fixed["fix"]["diff"] == DIFF and fixed["peer_review"]["decision"] == "publish_fixed"
-    unfixed = reviewed_finding(finding(checkout), accepted(bundle, decision="publish_unfixed", fix__status="rejected",
-                                                           fix__exploit_blocked=False))
-    assert "diff" not in unfixed["fix"] and unfixed["fix"]["outcome"] == "unproven"
+    rejected = accepted(bundle, decision="publish_unfixed", fix__status="rejected", fix__exploit_blocked=False)
+    assert rejected.decision == "retry_fix"
+    assert reviewed_finding(finding(checkout), rejected) is None
     assert reviewed_finding(finding(checkout), accepted(bundle, decision="retry_fix", fix__status="rejected")) is None
+
+
+def test_publish_unfixed_with_a_rejected_staged_fix_is_normalized_to_retry(checkout):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    raw = verdict(bundle, decision="publish_unfixed", fix__status="rejected", fix__exploit_blocked=False)
+    normalized = normalize_controller_fields(raw, bundle, PeerReviewConfig(), 1.0)
+
+    assert normalized["decision"] == "retry_fix"
+    assert validate_verdict(normalized, bundle, PeerReviewConfig()).decision == "retry_fix"
 
 
 # ---- running ---------------------------------------------------------------------------------------------------
