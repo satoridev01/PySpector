@@ -677,6 +677,61 @@ def _tests_runner(options: PipelineOptions, vopts: VerifyOptions, runtime: Optio
                        timeout_s=options.tests_timeout_s)
 
 
+def finding_app_dir(engine: Any, descriptor: FindingDescriptor) -> str:
+    """The repository-relative directory of the application that serves ``descriptor`` ("" for the root), as the
+    engine resolved it to verify (and replay) the finding; "" when it cannot tell."""
+    detect = getattr(engine, "_detect", None)
+    if detect is None:
+        return ""
+    try:
+        detected = detect(descriptor)
+    except Exception:  # noqa: BLE001 - scoping is best effort; the repository root is always a valid scope
+        return ""
+    if not detected:
+        return ""
+    app_dir = str(getattr(detected[1], "app_dir", "") or "").replace("\\", "/").strip("/")
+    if app_dir in ("", ".") or app_dir.startswith("..") or "/../" in "/%s/" % app_dir:
+        return ""
+    return app_dir
+
+
+class _AppScopedTests:
+    """Run the project's tests in the finding's own application directory.
+
+    A repository of several applications (a monorepo, a set of labs) is verified per application, but its root
+    may hold another project entirely: the root's build/tests say nothing about a patch to one sub-application
+    and can fail for unrelated reasons.  When every modified file lies inside the finding's application
+    directory, the tests (and the test image) are those of that directory, with the paths made relative to it;
+    otherwise the repository root is used as before.  The vulnerable-tree baseline (no modified files) follows
+    the scope of the patched run."""
+
+    def __init__(self, runner: Any, app_dir: str) -> None:
+        self.runner = runner
+        self.app_dir = app_dir.strip("/")
+        self._scoped = bool(self.app_dir)
+
+    @staticmethod
+    def _norm(path: str) -> str:
+        path = path.replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
+        return path
+
+    def _inside(self, path: str) -> bool:
+        return self._norm(path).startswith(self.app_dir + "/")
+
+    def run(self, tree: Path, modified_files: Sequence[str]) -> Any:
+        if not self.app_dir:
+            return self.runner.run(tree, modified_files)
+        if modified_files:
+            self._scoped = all(self._inside(f) for f in modified_files)
+        scoped_tree = Path(tree) / self.app_dir
+        if not self._scoped or not scoped_tree.is_dir():
+            return self.runner.run(tree, modified_files)
+        prefix = len(self.app_dir) + 1
+        return self.runner.run(scoped_tree, [self._norm(f)[prefix:] for f in modified_files])
+
+
 class _BaselineTestsCache:
     """Reuse one completed vulnerable-tree test result while proving candidates for one finding."""
 
@@ -741,7 +796,8 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
 
         local_vopts = vopts.with_(cancelled=cancelled)
         runner = EngineExploitRunner(engine, cancelled=cancelled)
-        tests = _BaselineTestsCache(_tests_runner(options, local_vopts, verification.runtime, events))
+        tests = _BaselineTestsCache(_AppScopedTests(_tests_runner(options, local_vopts, verification.runtime, events),
+                                                    finding_app_dir(engine, descriptor)))
         with events.phase("pipeline.fix", finding_id=fid, **allocation) as extra:
             try:
                 proposal = deterministic_proposal(descriptor, verification)
@@ -860,7 +916,8 @@ def retry_peer_rejected_fixes(scan_path: "str | Path", result: PipelineResult, o
                 break
             local_vopts = vopts.with_(cancelled=cancelled)
             runner = EngineExploitRunner(engine, cancelled=cancelled)
-            tests = _BaselineTestsCache(_tests_runner(options, local_vopts, verification.runtime, events))
+            tests = _BaselineTestsCache(_AppScopedTests(
+                _tests_runner(options, local_vopts, verification.runtime, events), finding_app_dir(engine, descriptor)))
             rejected = copy.deepcopy(previous)
             feedback = json.dumps(review, sort_keys=True, separators=(",", ":"))
             with events.phase("pipeline.fix.peer_retry", finding_id=finding_id) as extra:
