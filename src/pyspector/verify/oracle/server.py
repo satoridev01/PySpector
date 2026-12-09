@@ -14,6 +14,8 @@ API (all JSON unless noted)::
     GET  /events[?sink_id=S] {"events": [...]}
     PUT  /canary/<name>      store the request body    GET /canary/<name> -> text | 404
     GET  /healthz            200 "ok"
+    ANY  /healthz/api/tags   200 {"models": []}
+    ANY  /healthz/api/chat   200 {"message": {"content": "ok"}}
 
 Invariants
 ----------
@@ -208,6 +210,13 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if path == "/healthz":
                 return self._send(200, b"ok", "text/plain")
+            # The SSRF verifier uses /healthz as a harmless base URL.  Applications commonly append a fixed
+            # upstream API path to that base, so provide tiny protocol-shaped responses for Ollama's two public
+            # endpoints.  These are controls, not callbacks: they deliberately never record a hit.
+            if path == "/healthz/api/tags":
+                return self._json({"models": []})
+            if path == "/healthz/api/chat":
+                return self._json({"message": {"content": "ok"}})
             if path == "/hits":
                 if method == "DELETE":
                     return self._json({"cleared": oracle.clear_hits()})

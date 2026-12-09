@@ -25,9 +25,10 @@ Invariants
       used, no payload ever names a host other than the oracle's.
     * Oracle kind ``http-callback``: the effect is observed iff the oracle recorded a hit carrying this
       plan's token at or after the request was sent - never from the HTTP status of the request to the
-      application alone.  The negative/legitimate controls request the oracle's own ``/healthz`` path
-      (loopback, always reachable, 200, never recorded as a hit) so they succeed without the payload
-      ever leaving the sandbox network and without ever producing a false oracle hit.
+      application alone.  The negative/legitimate controls request the oracle's own ``/healthz`` base
+      (loopback, always reachable, never recorded as a hit).  The oracle also serves protocol-shaped
+      responses below that base for clients which append fixed upstream paths, so normal-use controls can
+      succeed without the payload leaving the sandbox network or producing a false oracle hit.
     * ``precheck`` refuses an attempt whose token already has a recorded hit before the request is sent
       (stale evidence never counts).
 
@@ -201,8 +202,7 @@ class SsrfVerifier(FamilyVerifier):
     oracle_kinds = (ORACLE_KIND,)
 
     def _benign_value(self, ctx: PlanContext, position: str) -> str:
-        """``.../healthz`` on the oracle: loopback-reachable, always 200, never recorded as a hit -
-        safe for both the negative control (no effect) and the legitimate control (must still work)."""
+        """``.../healthz`` on the oracle: reachable, protocol-compatible and never recorded as a hit."""
         parts = urlsplit(ctx.oracle_url)
         if position == "authority":
             return "%s/healthz" % parts.netloc

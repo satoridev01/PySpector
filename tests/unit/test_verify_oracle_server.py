@@ -91,6 +91,12 @@ def test_canary_store(srv: OracleServer) -> None:
 
 def test_healthz_unknown_and_head(srv: OracleServer) -> None:
     assert call(srv, "GET", "/healthz") [:2] == (200, b"ok")
+    st, body, headers = call(srv, "GET", "/healthz/api/tags")
+    assert st == 200 and json.loads(body) == {"models": []}
+    assert headers["content-type"].startswith("application/json")
+    st, body, _ = call(srv, "POST", "/healthz/api/chat", body=b"{}")
+    assert st == 200 and json.loads(body) == {"message": {"content": "ok"}}
+    assert srv.hits() == []
     assert call(srv, "GET", "/nope")[0] == 404
     st, body, _ = call(srv, "HEAD", "/healthz")
     assert st == 200 and body == b""
