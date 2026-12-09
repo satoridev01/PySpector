@@ -176,11 +176,23 @@ def _echo_err(message: str) -> None:
 @click.option("--watch", "watch", is_flag=True, default=False,
               help="Open the dashboard on the run that already uses --state-dir (starts no work; q closes the "
                    "view, s asks that run to stop).")
+@click.option("--show", "show", type=str, default=None, metavar="QUERY",
+              help="Print the verified findings of the pass in --state-dir that match QUERY (rule id such as "
+                   "PY102, finding id/fingerprint prefix, path or family text, or 'all'): the exploit with its "
+                   "real output, the proven fix and its proof, the peer review and the Satori issue.  Starts "
+                   "no work.")
 @click.option("--ai-model", "ai_model", type=str, default=None,
               help="Model of the AI exploit alternative lane and of the AI fix lane (default claude-sonnet-5-5).")
 @click.option("--ai-rescue-model", "ai_rescue_model", type=str, default=None,
               help="Model of the rescue lane (default claude-opus-5-5).")
 def online_command(**params: Any) -> None:
+    if params.get("show") is not None:
+        from pyspector.online.show import show
+
+        code, text = show(Path(str(params["state_dir"])).expanduser(), str(params["show"]),
+                          colour=sys.stdout.isatty(), satori_profile=params.get("satori_profile"))
+        click.echo(text, nl=False)
+        sys.exit(code)
     if params.get("watch"):
         from pyspector.online.tui import run_dashboard
 

@@ -65,6 +65,8 @@ are reported with their line number instead of being dropped silently.
 | `--skip-preflight` | | do not run the preflight before a pass |
 | `--fix` / `--no-fix` | fix | propose and prove fixes |
 | `--recipes` / `--no-recipes` | recipes | consume stable recipes (`--no-recipes`: native strategies only) |
+| `--verify-intentionally-vulnerable` | | also verify projects that declare themselves intentionally vulnerable (training apps, CTFs, vulnerable-by-design demos such as pygoat), which a pass records but skips by default |
+| `--show QUERY` | | print the verified findings of the pass in `--state-dir` matching `QUERY` (rule id, finding id / fingerprint prefix, path or family text, `all`): exploit request and real output, proven fix and its proof steps, peer review, Satori execution; starts no work (see [DEMO.md](DEMO.md)) |
 
 Conflicting options are usage errors (exit 2) detected before anything starts. Exit codes: `0` finished / stopped /
 dry-run / ready / estimate, `1` preflight failed or the pass crashed, `2` usage error, `3` another controller holds the
