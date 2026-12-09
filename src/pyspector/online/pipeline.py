@@ -69,6 +69,7 @@ __all__ = [
 ]
 
 DEFAULT_STATE_DIR = "runs/pyspector-online"
+MAX_PEER_FIX_RETRIES = 2
 #: Families an online run records but does not exploit: in every online run so far they were most causal findings
 #: (file operations alone 40%) and none was ever exploitable over HTTP, while their builds held the job slots.
 LOW_VALUE_FAMILIES = frozenset({"file-operation", "dynamic-attribute", "orm-injection", "log-injection",
@@ -1349,7 +1350,10 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.timings["review_s"] = round(time.monotonic() - t0, 4)
             if reviewed is not None:
                 review_feedback = _peer_review_feedback(reviewed[0])
-            if reviewed is not None and _has_retry_fix(review_feedback) and pipeline_options.fix_ai is not None:
+            retry_number = 0
+            while (reviewed is not None and _has_retry_fix(review_feedback)
+                   and pipeline_options.fix_ai is not None and retry_number < MAX_PEER_FIX_RETRIES):
+                retry_number += 1
                 check()
                 retry_acquired = False
                 if ctx.verification_slots is not None:
@@ -1371,12 +1375,18 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                     with rlog.phase("peer_review_retry") as extra:
                         reviewed = _peer_review(
                             ctx, repo_dir, checkout, name, result, report_path,
-                            bundle_namespace="fix-retry",
+                            bundle_namespace="fix-retry-%d" % retry_number,
                         )
                         extra["decisions"] = dict(result.peer_review)
-                    result.timings["review_retry_s"] = round(time.monotonic() - retry_review_started, 4)
+                    result.timings["review_retry_s"] = round(
+                        float(result.timings.get("review_retry_s", 0.0) or 0.0)
+                        + time.monotonic() - retry_review_started,
+                        4,
+                    )
                     if reviewed is not None:
                         review_feedback = _peer_review_feedback(reviewed[0])
+                else:
+                    break
             if reviewed is not None and reviewed[1] and opts.satori_sync:
                 check()
                 t0 = time.monotonic()
