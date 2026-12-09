@@ -54,9 +54,9 @@ Payload = Union[bytes, str]
 
 
 def marker_action(token: str, path: str) -> str:
-    """The injected action: write the run token into the marker file (canary directory only) -
-    identical convention to :func:`pyspector.verify.families.command.marker_action`."""
-    return "echo %s > %s" % (token, shell_quote(path))
+    """The injected action: write the run token and the identity the code runs as (``id``) into the marker file
+    (canary directory only), so the report can show what the loaded object executed."""
+    return "echo %s $(id) > %s" % (token, shell_quote(path))
 
 
 # --------------------------------------------------------------------------------------------
@@ -208,6 +208,28 @@ class DeserializationVerifier(FamilyVerifier):
                         shape={"sink_family": family})
 
     def legitimate_expect(self) -> Optional[List[int]]:
+        return None
+
+    def explain(self, plan: ExploitPlan) -> Optional[str]:
+        from pyspector.verify.presentation import describe_pickle, field_carrying
+
+        recorded = plan.oracle.params.get("payload")
+        if not isinstance(recorded, dict):
+            return None
+        family = str(recorded.get("sink_family") or "")
+        value = str(recorded.get("value") or "")
+        location, name = field_carrying(plan.request, value)
+        where = "the %s%s" % (location, " `%s`" % name if name else "")
+        action = marker_action(str(recorded.get("token")), str(recorded.get("marker_path")))
+        if family in ("pickle-loads", "pickle-load", "dill-loads"):
+            call = describe_pickle(value) or "os.system(%r)" % action
+            return ("%s carries a base64 pickle that, when the server unpickles it, calls %s: it writes the run "
+                    "token and the output of `id` into a sandbox canary file" % (where, call))
+        if family == "yaml-load":
+            return ("%s carries YAML whose `!!python/object/apply:os.system` tag runs `%s` when the server loads it"
+                    % (where, action))
+        if family == "jsonpickle-decode":
+            return "%s carries a jsonpickle `py/reduce` object that runs `%s` when the server decodes it" % (where, action)
         return None
 
     def rebind_payloads(self, plan: ExploitPlan, rebind: Callable[[str], str]) -> List[Tuple[str, str]]:

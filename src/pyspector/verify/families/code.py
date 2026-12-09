@@ -302,6 +302,11 @@ def arithmetic_expression(token: str, ops: NumericOperands, quote: str = "'") ->
     return "(%s%s%s and %d*%d)" % (quote, token, quote, ops.a, ops.b)
 
 
+def id_expression(quote: str = "'") -> str:
+    """``__import__('os').popen('id').read()``: the identity the code runs as - a harmless, readable demonstration."""
+    return "__import__(%sos%s).popen(%sid%s).read()" % (quote, quote, quote, quote)
+
+
 def marker_expression(token: str, path: str, quote: str = "'") -> str:
     """An expression that writes ``token`` into ``path`` (``open(PATH,'w').write('TOKEN')``)."""
     return "open(%s%s%s,%sw%s).write(%s%s%s)" % (quote, path, quote, quote, quote, quote, token, quote)
@@ -417,11 +422,14 @@ class CodeVerifier(FamilyVerifier):
             # multiply anything
             inert_text = "%s %d*%d" % (control_token, ops.a, ops.b)
             control_value = self._inert_literal(inert_text, shape)
+            demo = shape_value(shape.shape_id, "(%s%s%s and %s)" % (q, token, q, id_expression(q)), shape.quote_state)
             params = {
                 "tokens": [token, control_token],
                 "operands": [ops.a, ops.b],
                 "product": ops.product,
                 "controls": {"negative": {"tokens": [control_token], "product": ops.product}},
+                "value": value,
+                "demo": {"value": demo},
             }
         else:
             marker_path = posixpath.join(ctx.canary_dir, "%s_code.txt" % token)
@@ -432,11 +440,16 @@ class CodeVerifier(FamilyVerifier):
             value = shape_value(shape.shape_id, marker_expression(token, marker_path, q), shape.quote_state)
             control_value = self._inert_literal(
                 "%s %s" % (control_token, marker_expression(control_token, control_path, "'")), shape)
+            demo_path = posixpath.join(ctx.canary_dir, "%s_demo.txt" % token)
+            demo = shape_value(shape.shape_id, "open(%s%s%s,%sw%s).write(%s)" % (
+                q, demo_path, q, q, q, id_expression(q)), shape.quote_state)
             params = {
                 "tokens": [token, control_token],
                 "canary_dir": ctx.canary_dir,
                 "marker_path": marker_path,
                 "controls": {"negative": {"tokens": [control_token], "marker_path": control_path}},
+                "value": value,
+                "demo": {"value": demo, "marker_path": demo_path},
             }
         try:
             malicious = ctx.request(value, variant)
@@ -449,6 +462,32 @@ class CodeVerifier(FamilyVerifier):
         return new_plan(ctx, verifier=self, request=malicious, oracle=oracle, controls=[negative, legit],
                         shape={"payload": "%s-%s" % (shape.shape_id, shape.family), "family": shape.family,
                                "label": shape.label, "quote": shape.quote_state})
+
+    # -- presentation ------------------------------------------------------------------------
+    def explain(self, plan: ExploitPlan) -> Optional[str]:
+        from pyspector.verify.presentation import tainted_slot
+
+        params = plan.oracle.params
+        slot = tainted_slot(plan.request, [str(t) for t in (params.get("tokens") or [])[:1]])
+        where = "the %s `%s`" % (slot[0], slot[1]) if slot and slot[1] else "the request"
+        if params.get("product") is not None and params.get("operands"):
+            a, b = params["operands"][:2]
+            return ("%s carries the Python expression `%s`: only code evaluation turns it into %s (the run token "
+                    "keeps the sink observable)" % (where, params.get("value") or "%s*%s" % (a, b), params["product"]))
+        if params.get("marker_path"):
+            return ("%s carries Python code (`%s`) that writes the run token into a sandbox canary file"
+                    % (where, params.get("value") or "open(...).write(...)"))
+        return None
+
+    def demonstration(self, plan: ExploitPlan) -> Optional[Dict[str, Any]]:
+        params = plan.oracle.params
+        demo = params.get("demo") if isinstance(params.get("demo"), dict) else None
+        if not demo or not params.get("value") or not demo.get("value"):
+            return None
+        return {"replace": [(str(params["value"]), str(demo["value"]))], "expect": "uid=",
+                "marker_path": demo.get("marker_path"),
+                "what": "the same slot evaluates __import__('os').popen('id').read(): the identity the server's code "
+                        "runs as"}
 
     @staticmethod
     def _inert_literal(text: str, shape: CodeShape) -> str:

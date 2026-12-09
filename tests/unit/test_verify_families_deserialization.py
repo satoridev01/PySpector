@@ -73,7 +73,8 @@ def test_every_causal_sink_family_has_a_builder_and_benign_builder():
 def _assert_harmless_action(action: str, token: str, path: str) -> None:
     for forbidden in ("rm ", "curl", "wget", "nc ", "mkfifo", "chmod", "sudo", ";", "&&", "||", "|", "\n"):
         assert forbidden not in action, (forbidden, action)
-    assert action == "echo %s > %s" % (token, path) or action.startswith("echo %s > " % token)
+    # one harmless command: the run token and the identity it runs as (``id``), written into the canary file
+    assert action == "echo %s $(id) > %s" % (token, path)
     assert token in action
     assert path in action
 
@@ -307,7 +308,7 @@ def test_replay_rebuilds_the_base64_pickle_gadget_with_the_new_token_and_canary_
     new_wire = rebound.request.form["state"][0]
     assert new_wire != old_wire
     action = [s for s in _gadget_strings(new_wire) if s.startswith("echo ")]
-    assert action == ["echo %s > %s" % (new_token, new_marker)]
+    assert action == ["echo %s $(id) > %s" % (new_token, new_marker)]
     # the gadget, the negative control and the recorded payload stay consistent for a further replay
     assert rebound.oracle.params["payload"]["value"] == new_wire
     assert old_token not in str(rebound.to_dict())

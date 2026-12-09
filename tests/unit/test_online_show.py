@@ -23,7 +23,13 @@ ISSUE = {
             "stdout": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><h4>Output:</h4>"
                       "<pre>uid=10001(pyspector) gid=10001(pyspector)\n&lt;done&gt;</pre></body></html>",
             "environment": {"runtime": "docker", "base_image": "python:3.9-slim", "declared_by": "services/api/Dockerfile:1",
-                            "base_image_digest": "python@sha256:" + "ab" * 32}},
+                            "base_image_digest": "python@sha256:" + "ab" * 32},
+            "payload": "the form field `domain` is set to `localhost ; id`",
+            "observed": "the sandbox file <canary-dir>/pysT_cmd.txt was created by this request",
+            "negative_control": {"command": "curl ...", "observed": "HTTP 200; no effect (marker absent)"},
+            "demonstration": {"what": "id in the same slot", "output": "<pre>uid=10001(pyspector)</pre>"},
+            "documented_usage": {"value": "example.com", "source": "services/api/templates/lookup.html:3",
+                                 "status": 200}},
     "fix": {"outcome": "proven", "diff": "--- a/services/api/app.py\n+++ b/services/api/app.py\n-    cmd = f'dig {d}'\n"
                                          "+    cmd = f'dig {shlex.quote(d)}'\n",
             "validation": {"steps": [{"name": "reproduce-original", "passed": True, "detail": "effect reproduced"},
@@ -72,6 +78,12 @@ def test_card_carries_exploit_output_fix_proof_peer_review_and_satori(tmp_path):
     assert "/checkout/" not in text
     assert "uid=10001(pyspector)" in text and "$ curl -sS -i -X POST" in text
     assert "built on python:3.9-slim (declared by services/api/Dockerfile:1)  python@sha256:abab" in text
+    for needle in ("payload: the form field `domain` is set to `localhost ; id`",
+                   "observed: the sandbox file <canary-dir>/pysT_cmd.txt was created by this request",
+                   "negative control: HTTP 200; no effect (marker absent)",
+                   "demonstration (id in the same slot): <pre>uid=10001(pyspector)</pre>",
+                   "documented use: 'example.com' (services/api/templates/lookup.html:3) answers HTTP 200"):
+        assert needle in text, needle
     assert "+    cmd = f'dig {shlex.quote(d)}'" in text and "✔ 2. exploit-blocked" in text
     assert "publish_fixed" in text and "semicolon chaining" in text
     assert "execution lKb4Kpnk0NZQL3zeOpfyU" in text and "inyLEE0f" in text and "\033[" not in text

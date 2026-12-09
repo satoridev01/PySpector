@@ -225,7 +225,9 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
         if exploitation is not None:
             finding["exploitation"] = exploitation
         if exploitation is not None and exploitation["outcome"] == "verified" and isinstance(issue.get("poc"), Mapping):
-            finding["poc"] = dict(issue["poc"])
+            # the excerpt around the evidence is what a consumer that truncates outputs shows; the full transcript
+            # stays in the local report
+            finding["poc"] = {k: v for k, v in dict(issue["poc"]).items() if k != "stdout_full"}
         fix = issue.get("fix") if isinstance(issue.get("fix"), Mapping) else None
         if fix is not None and fix.get("diff"):
             finding["fix"] = {k: fix[k] for k in ("outcome", "strategy", "file", "diff", "benign_status") if k in fix}

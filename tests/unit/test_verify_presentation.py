@@ -1,0 +1,284 @@
+"""The evidence standard (``pyspector.verify.presentation``): what a verified proof shows a reader - the payload in
+words, the effect bound to the run, the negative control beside it, a harmless demonstration, the application's
+documented use of the input - and transcripts cut around the evidence instead of at their start."""
+from __future__ import annotations
+
+import base64
+import json
+import pickle
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pyspector.verify import presentation as P
+from pyspector.verify.models import (
+    ControlResult, ControlSpec, ExploitPlan, OracleEvidence, OracleSpec, Reproduction, RequestSpec, SinkTarget,
+    VerificationResult)
+
+
+def write(root: Path, rel: str, text: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+    return path
+
+
+def plan(kind: str, params: dict, request: RequestSpec, controls=()) -> ExploitPlan:
+    return ExploitPlan(plan_id="p1", finding_id="f1", family="x", verifier="x", framework="flask",
+                       sink=SinkTarget(sink_id="s", file="app.py", line=3, call="eval"), request=request,
+                       oracle=OracleSpec(kind=kind, params=params), controls=list(controls))
+
+
+# --------------------------------------------------------------------------------------------
+# transcripts keep the evidence
+# --------------------------------------------------------------------------------------------
+
+def test_a_short_transcript_is_kept_whole():
+    text = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello"
+    assert P.transcript_excerpt(text, ["hello"]) == text
+
+
+def test_a_long_transcript_keeps_the_headers_and_the_window_around_the_evidence():
+    body = "<p>%s</p>\n<pre>root:x:0:0:root:/root:/bin/bash</pre>\n%s" % ("x" * 3000, "y" * 3000)
+    text = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n" + body
+    cut = P.transcript_excerpt(text, ["root:x:0:0:root:"])
+    assert len(cut) <= P.TRANSCRIPT_LIMIT + 200
+    assert cut.startswith("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n")
+    assert "root:x:0:0:root:/root:/bin/bash" in cut
+    assert "characters omitted" in cut
+
+
+def test_without_evidence_in_the_body_the_start_of_the_body_is_kept():
+    text = "HTTP/1.1 200 OK\r\n\r\n" + "a" * 5000
+    cut = P.transcript_excerpt(text, ["absent-marker"])
+    assert cut.startswith("HTTP/1.1 200 OK\r\n\r\naaa") and "characters omitted" in cut
+
+
+def test_markers_put_the_specific_evidence_first():
+    result = SimpleNamespace(plan=plan("response-contains", {"tokens": ["pysTOKEN"], "product": 1193359},
+                                       RequestSpec()), oracle=OracleEvidence(kind="response-contains", observed=True,
+                                                                             detail="", data={}))
+    assert P.markers_for(result)[:3] == ["1193359", "uid=", "pysTOKEN"]
+
+
+# --------------------------------------------------------------------------------------------
+# the payload in words
+# --------------------------------------------------------------------------------------------
+
+class _Gadget:
+    def __reduce__(self):
+        import os
+        return (os.system, ("echo pysTOKEN $(id) > /canary/pysTOKEN_deser.txt",))
+
+
+def test_a_pickle_is_described_by_the_call_it_makes_without_being_loaded():
+    wire = base64.b64encode(pickle.dumps(_Gadget())).decode("ascii")
+    described = P.describe_pickle(wire)
+    assert described.endswith(".system('echo pysTOKEN $(id) > /canary/pysTOKEN_deser.txt')")
+    assert P.describe_pickle("not base64!") is None
+    assert P.describe_pickle(base64.b64encode(b"plain bytes").decode()) is None
+
+
+def test_the_generic_explanation_names_the_field_and_its_value():
+    request = RequestSpec(method="POST", path="/lookup", form={"host": ["localhost ; id"], "other": ["1"]},
+                          encoding="form")
+    p = plan("canary-file", {"tokens": ["pysT"]}, request)
+    descriptor = SimpleNamespace(required_inputs=[SimpleNamespace(name="host", role="tainted")])
+    assert P.explain_payload(object(), p, descriptor) == "the form field `host` is set to `localhost ; id`"
+
+
+def test_a_verifier_explanation_wins_and_a_pickle_field_is_decoded():
+    wire = base64.b64encode(pickle.dumps(_Gadget())).decode("ascii")
+    p = plan("canary-file", {"tokens": ["pysTOKEN"]}, RequestSpec(cookies={"session": wire}))
+    assert "calls posix.system(" in P.explain_payload(object(), p) or "calls nt.system(" in P.explain_payload(object(), p)
+    verifier = SimpleNamespace(explain=lambda _plan: "custom words")
+    assert P.explain_payload(verifier, p) == "custom words"
+    assert P.field_carrying(p.request, wire) == ("cookie", "session")
+
+
+# --------------------------------------------------------------------------------------------
+# the observed effect and the negative control
+# --------------------------------------------------------------------------------------------
+
+def _result(kind: str, params: dict, data=None, stdout="", controls=()):
+    request = RequestSpec(method="POST", path="/x", form={"v": ["pysT"]}, encoding="form")
+    negative = ControlSpec(name="negative", kind="negative",
+                           request=RequestSpec(method="POST", path="/x", form={"v": ["benign"]}, encoding="form"))
+    return VerificationResult(
+        finding_id="f", outcome="verified", plan=plan(kind, params, request, [negative]),
+        oracle=OracleEvidence(kind=kind, observed=True, detail="seen", data=dict(data or {})),
+        reproduction=Reproduction(requests=[request], stdout=stdout), controls=list(controls))
+
+
+def test_observed_effects_are_spelled_out_per_oracle():
+    canary = _result("canary-file", {"tokens": ["pysT"], "marker_path": "/canary/pysT_cmd.txt"})
+    assert P.observed_effect(canary, "pysT uid=10001(app)\n") == (
+        "the sandbox file /canary/pysT_cmd.txt was created by this request and contains:\npysT uid=10001(app)")
+    arithmetic = _result("response-contains", {"tokens": ["pysT"], "product": 1193359, "operands": [1229, 971]})
+    assert "1193359, the value of 1229*971" in P.observed_effect(arithmetic)
+    passwd = _result("distinctive-system", {"tokens": ["pysT"]}, {"target": "/etc/passwd"},
+                     stdout="HTTP/1.1 200 OK\r\n\r\n<pre>root:x:0:0:root:/root:/bin/bash\napp:x:10001:10001::/:/sbin/nologin</pre>")
+    assert "app:x:10001:10001" in P.observed_effect(passwd) and "/etc/passwd" in P.observed_effect(passwd)
+    callback = _result("http-callback", {"tokens": ["pysT"]})
+    assert "received a request carrying pysT" in P.observed_effect(callback)
+
+
+def test_the_negative_control_is_shown_with_what_did_not_happen():
+    result = _result("canary-file", {"tokens": ["pysT"]}, controls=[
+        ControlResult(name="negative", kind="negative", passed=True, effect_observed=False, status=200,
+                      detail="marker absent")])
+    summary = P.negative_summary(result, "http://app:8000")
+    assert summary["command"].startswith("curl ") and "benign" in summary["command"]
+    assert summary["observed"] == "HTTP 200; no effect (marker absent)"
+
+
+# --------------------------------------------------------------------------------------------
+# the application's documented use of an input
+# --------------------------------------------------------------------------------------------
+
+def _route(path: str, rel: str, line: int, end: int):
+    return SimpleNamespace(path=path, file=rel, line=line, end_line=end)
+
+
+def test_documented_examples_come_from_the_app_itself_strongest_first(tmp_path):
+    write(tmp_path, "app.py", '''
+        from flask import Flask, render_template, request
+        app = Flask(__name__)
+
+        @app.route("/calc", methods=["GET", "POST"])
+        def calc():
+            expression = request.form.get("expr", "0")
+            return render_template("calc.html", result=expression)
+        ''')
+    write(tmp_path, "templates/calc.html", '''
+        <form method="post"><input type="text" name="expr" placeholder="e.g., 7*7">
+        <input type="hidden" name="expr" value="{{ last }}"></form>
+        ''')
+    write(tmp_path, "tests/test_calc.py", '''
+        def test_sum(client):
+            client.post("/calc", data={"expr": "2+3"})
+        ''')
+    app = SimpleNamespace(app_dir=".")
+    examples = P.documented_examples(tmp_path, app, _route("/calc", "app.py", 4, 7), "expr", "form")
+    assert examples == [("2+3", "tests/test_calc.py:2"), ("7*7", "templates/calc.html:1"), ("0", "app.py:6")]
+
+
+@pytest.mark.parametrize("placeholder,expected", [
+    ("e.g., 7*7", "7*7"),
+    ("Enter domain (e.g., google.com)", "google.com"),
+    ("https://example.com/feed.xml", "https://example.com/feed.xml"),
+    ("Example: notes.txt", "notes.txt"),
+    ("Enter an expression", None),
+    ("Search...", None),
+])
+def test_placeholder_examples(placeholder, expected):
+    assert P._clean_example(placeholder) == expected
+
+
+def test_a_value_is_replaced_only_where_the_request_carries_the_input():
+    form = RequestSpec(method="POST", path="/c", form={"expr": ["2"]}, encoding="form")
+    assert P.with_input_value(form, "expr", "form", "7*7").form == {"expr": ["7*7"]}
+    assert form.form == {"expr": ["2"]}                                   # the original is untouched
+    query = RequestSpec(path="/c", query={"q": ["a"]})
+    assert P.with_input_value(query, "q", "query", "b").query == {"q": ["b"]}
+    body = RequestSpec(method="POST", path="/c", json={"name": "a"}, encoding="json")
+    assert P.with_input_value(body, "name", "json", "b").json == {"name": "b"}
+    assert P.with_input_value(form, "missing", "form", "x") is None
+
+
+# --------------------------------------------------------------------------------------------
+# the optional public reference (Satori's callback collaborator)
+# --------------------------------------------------------------------------------------------
+
+class _Response:
+    def __init__(self, status=200, body=b""):
+        self.status, self._body = status, body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_only_the_satori_callback_service_is_ever_configured(monkeypatch):
+    monkeypatch.delenv("PYSPECTOR_VERIFY_CALLBACK_URL", raising=False)
+    assert P.callback_host() is None
+    for bad in ("http://abc123.callback.satori.ci", "https://evil.example/", "https://abc.callback.satori.ci.evil"):
+        monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", bad)
+        assert P.callback_host() is None, bad
+    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://abc123.callback.satori.ci")
+    assert P.callback_host() == "abc123.callback.satori.ci"
+
+
+def test_a_verified_hit_is_mirrored_and_confirmed(monkeypatch):
+    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://abc123.callback.satori.ci")
+    monkeypatch.setenv("SATORI_TOKEN", "secret")
+    sent = []
+
+    def opener(request):
+        sent.append((request.full_url, dict(request.header_items())))
+        return _Response(200)
+
+    def poll(request):
+        sent.append((request.full_url, dict(request.header_items())))
+        return _Response(200, b'{"items": ["CANARY pysT"]}')
+
+    out = P.relay_public_callback({"path": "/cb/pysT", "method": "GET", "user_agent": "Python-urllib"}, "pysT",
+                                  opener=opener, poll=poll)
+    assert out == {"url": "https://abc123.callback.satori.ci/cb/pysT", "relayed": True, "confirmed": True}
+    assert sent[1][0] == "https://api-v2.satori.ci/callbacks/abc123" and sent[1][1]["Authorization"] == "Bearer secret"
+    # a hit that does not carry the token is never relayed
+    assert P.relay_public_callback({"path": "/cb/other"}, "pysT", opener=opener, poll=poll) is None
+
+
+def test_a_relay_failure_is_reported_not_raised(monkeypatch):
+    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://abc123.callback.satori.ci")
+
+    def broken(_request):
+        raise OSError("network down")
+
+    out = P.relay_public_callback({"path": "/cb/pysT"}, "pysT", opener=broken)
+    assert out["relayed"] is False and out["error"] == "OSError"
+
+
+# --------------------------------------------------------------------------------------------
+# the report carries the evidence standard
+# --------------------------------------------------------------------------------------------
+
+def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
+    from pyspector.satori_format import jsspector_findings
+
+    long_body = "<p>%s</p><pre>1193359</pre>%s" % ("x" * 3000, "y" * 3000)
+    result = _result("response-contains", {"tokens": ["pysT"], "product": 1193359, "operands": [1229, 971]},
+                     stdout="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n" + long_body,
+                     controls=[ControlResult(name="negative", kind="negative", passed=True, effect_observed=False,
+                                             status=200, detail="product absent")])
+    result.sink_observation = __import__("pyspector.verify.models", fromlist=["ProbeObservation"]).ProbeObservation(
+        sink_id="s", file="app.py", line=3, call="eval", matched_planned_sink=True, carries_canary=True)
+    result.presentation = {"payload": "the form field `v` carries `('pysT' and 1229*971)`",
+                           "observed": "the response contains 1193359, the value of 1229*971",
+                           "negative_control": {"command": "curl ...", "observed": "HTTP 200; no effect"},
+                           "demonstration": {"what": "the same slot evaluates id", "command": "curl ...",
+                                             "output": "<pre>uid=10001(app) gid=10001(app)</pre>"},
+                           "documented_usage": {"value": "7*7", "source": "templates/calc.html:1", "status": 200}}
+    poc = result.to_report_fields()["poc"]
+    assert "1193359" in poc["stdout"] and len(poc["stdout"]) < len(poc["stdout_full"])
+    for needle in ("Payload: the form field", "Observed: the response contains 1193359",
+                   "Negative control (the same request with a benign value): HTTP 200; no effect",
+                   "Demonstration (the same slot evaluates id): <pre>uid=10001(app) gid=10001(app)</pre>",
+                   "Documented use: '7*7' (templates/calc.html:1) answers HTTP 200"):
+        assert needle in poc["evidence"], needle
+    issue = {"rule_id": "PY001", "family": "code-injection", "file_path": "app.py", "line_number": 3,
+             "exploitation": {"outcome": "verified"}, "poc": poc}
+    sent = jsspector_findings({"issues": [issue]})[0]["poc"]
+    assert "stdout_full" not in sent and sent["stdout"] == poc["stdout"]
+    result.presentation["public_callback"] = {"url": "https://abc123.callback.satori.ci/cb/pysT", "relayed": True,
+                                              "confirmed": True}
+    assert ("External reference: the hit was mirrored to https://abc123.callback.satori.ci/cb/pysT (recorded by "
+            "Satori)") in result.to_report_fields()["poc"]["evidence"]

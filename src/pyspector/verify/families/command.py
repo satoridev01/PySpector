@@ -467,8 +467,9 @@ class ShapeSpec:
 
 
 def marker_action(token: str, path: str) -> str:
-    """Run a harmless visible command, then write the causal token inside the canary directory."""
-    return "id; echo %s > %s" % (token, shell_quote(path))
+    """Run a harmless visible command, then write the causal token - with the identity the shell runs as, so a
+    blind injection still shows ``id`` in the canary - inside the canary directory."""
+    return "id; echo %s $(id) > %s" % (token, shell_quote(path))
 
 
 def _wrap(opener: str, closer: str, op: str, body: str) -> str:

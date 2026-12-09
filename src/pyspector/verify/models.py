@@ -180,6 +180,9 @@ class ControlSpec:
     kind: str                             # "negative" | "legitimate"
     request: RequestSpec = field(default_factory=RequestSpec)
     expect_status: Optional[List[int]] = None   # acceptable statuses for legitimate controls (default 2xx/3xx)
+    #: the response itself (not only its status) must survive a fix: a legitimate control that replays the app's
+    #: own documented usage of the input (``verify.presentation.documented_examples``)
+    compare_response: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -191,6 +194,7 @@ class ControlSpec:
             kind=str(data.get("kind", "negative")),
             request=RequestSpec.from_dict(data.get("request") or {}),
             expect_status=data.get("expect_status"),
+            compare_response=bool(data.get("compare_response", False)),
         )
 
 
@@ -449,6 +453,9 @@ class VerificationResult:
     recipes: List[RecipeAttribution] = field(default_factory=list)
     timing: Dict[str, float] = field(default_factory=dict)   # build_s, start_s, exploit_s, total_s
     ai: Dict[str, Any] = field(default_factory=dict)          # AI exploit lanes asked (models, hints, notes)
+    #: how the proof reads for a person (``verify.presentation``): the payload in words, the observed effect, the
+    #: negative control, a harmless demonstration and the app's documented usage; never part of the verdict
+    presentation: Dict[str, Any] = field(default_factory=dict)
 
     # -- invariants -------------------------------------------------------------------------
     def proof_errors(self) -> List[str]:
@@ -509,6 +516,7 @@ class VerificationResult:
             recipes=[RecipeAttribution.from_dict(r) for r in (data.get("recipes") or [])],
             timing={str(k): float(v) for k, v in (data.get("timing") or {}).items()},
             ai=dict(data.get("ai") or {}),
+            presentation=dict(data.get("presentation") or {}),
         )
 
     def to_report_fields(self, base_url: str = "http://127.0.0.1:8000") -> Dict[str, Any]:
@@ -590,16 +598,49 @@ class VerificationResult:
             elif oracle_kind == "distinctive-system":
                 target = str((self.oracle.data or {}).get("target") or "the requested system file")
                 evidence += "; the HTTP output below contains data read from %s" % target
-            out["poc"] = to_plain({
+            from pyspector.verify.presentation import markers_for, transcript_excerpt
+
+            shown = self.presentation or {}
+            full = self.reproduction.stdout or ""
+            compact = transcript_excerpt(full, markers_for(self)) if full else ""
+            summary: List[str] = []
+            if shown.get("payload"):
+                summary.append("Payload: %s." % str(shown["payload"]).rstrip("."))
+            if shown.get("observed"):
+                summary.append("Observed: %s" % shown["observed"])
+            negative = shown.get("negative_control") or {}
+            if negative.get("observed"):
+                summary.append("Negative control (the same request with a benign value): %s" % negative["observed"])
+            demo = shown.get("demonstration") or {}
+            if demo.get("output"):
+                uid = next((line.strip() for line in str(demo["output"]).splitlines() if "uid=" in line),
+                           str(demo["output"]).strip()[:200])
+                summary.append("Demonstration (%s): %s" % (demo.get("what") or "a follow-up request", uid))
+            documented = shown.get("documented_usage") or {}
+            if documented.get("value"):
+                summary.append("Documented use: %r (%s) answers HTTP %s; a fix must keep that response unchanged"
+                               % (documented["value"], documented.get("source"), documented.get("status")))
+            relayed = shown.get("public_callback") or {}
+            if relayed.get("relayed"):
+                summary.append("External reference: the hit was mirrored to %s%s" % (
+                    relayed.get("url"), " (recorded by Satori)" if relayed.get("confirmed") else ""))
+            poc: Dict[str, Any] = {
                 "command": " && ".join(curls[:1]) if curls else None,
                 "commands": curls,
-                "evidence": evidence,
+                "evidence": evidence + ("\n" + "\n".join(summary) if summary else ""),
                 "output_safety": "sink-bound-transcript",
                 "environment": self.reproduction.environment or None,
-                "stdout": self.reproduction.stdout or None,
+                "stdout": compact or None,
                 "stderr": self.reproduction.stderr or None,
                 "exit_code": self.reproduction.exit_code,
-            })
+            }
+            if compact and compact != full:
+                poc["stdout_full"] = full
+            for key in ("payload", "observed", "negative_control", "demonstration", "documented_usage", "canary",
+                        "public_callback"):
+                if shown.get(key):
+                    poc[key] = shown[key]
+            out["poc"] = to_plain(poc)
         if canary_dir and canary_dir not in ("/", "/canary"):
             out = _redact_path(out, canary_dir, "<canary-dir>")   # a host temp path is private run evidence
         return out

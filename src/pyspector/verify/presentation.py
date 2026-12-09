@@ -1,0 +1,467 @@
+"""How a verified finding reads for a person: the evidence standard of a proof of concept.
+
+The oracle decides whether a finding is verified; nothing here changes that verdict.  This module shapes what the
+report shows so a reader can check the proof without trusting the tool:
+
+* **the payload in words** - what the malicious value does, not only its bytes (a base64 pickle is decoded into
+  the call it makes);
+* **the observed effect, bound to this run** - the fresh canary file and its content, the computed value, the
+  system-file lines, the oracle callback;
+* **the negative control beside it** - the same request with the benign value, and what did not happen;
+* **a harmless demonstration** where the sink executes code: the output of ``id`` from inside the sandbox;
+* **the application's documented use of the input** - an example the app itself shows (a form placeholder or
+  value, a default, a schema example, a test) replayed as a legitimate control whose response must survive a fix.
+
+Transcripts are excerpts around the evidence: a consumer that keeps only the first part of an output (Satori keeps
+the first 2000 characters) still shows the lines that prove the effect.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import html
+import json
+import pickletools
+import re
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from pyspector.verify.models import RequestSpec
+
+#: Characters of a transcript kept for a consumer that truncates outputs (Satori keeps 2000).
+TRANSCRIPT_LIMIT = 1800
+_WINDOW_BEFORE = 240
+_WINDOW_AFTER = 560
+_MAX_EXAMPLE = 200
+
+
+# --------------------------------------------------------------------------------------------
+# transcripts
+# --------------------------------------------------------------------------------------------
+
+def _split_http(stdout: str) -> Tuple[str, str]:
+    for sep in ("\r\n\r\n", "\n\n"):
+        if sep in stdout:
+            head, body = stdout.split(sep, 1)
+            return head, body
+    return "", stdout
+
+
+def transcript_excerpt(stdout: str, markers: Sequence[str], limit: int = TRANSCRIPT_LIMIT) -> str:
+    """``stdout`` (an HTTP transcript) cut to ``limit`` characters around the first occurrence of each marker:
+    the status line and headers, then the body windows that contain the evidence, with the omitted spans marked.
+    Without a marker in the body the start of the body is kept."""
+    if len(stdout) <= limit:
+        return stdout
+    head, body = _split_http(stdout)
+    if len(head) > 600:
+        head = head[:600] + " [...]"
+    budget = max(200, limit - len(head) - 4)
+    spans: List[Tuple[int, int]] = []
+    for marker in markers:
+        if not marker:
+            continue
+        at = body.find(marker)
+        if at < 0:
+            continue
+        spans.append((max(0, at - _WINDOW_BEFORE), min(len(body), at + len(marker) + _WINDOW_AFTER)))
+    if not spans:
+        spans = [(0, min(len(body), budget))]
+    spans.sort()
+    merged: List[Tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    parts: List[str] = []
+    used = 0
+    cursor = 0
+    for start, end in merged:
+        if used >= budget:
+            break
+        if start > cursor:
+            parts.append("[... %d characters omitted ...]" % (start - cursor))
+        piece = body[start:min(end, start + budget - used)]
+        parts.append(piece)
+        used += len(piece)
+        cursor = start + len(piece)
+    if cursor < len(body):
+        parts.append("[... %d characters omitted ...]" % (len(body) - cursor))
+    return head + "\r\n\r\n" + "\n".join(parts)
+
+
+def markers_for(result: Any) -> List[str]:
+    """What proves the effect inside a response, most specific first."""
+    plan = getattr(result, "plan", None)
+    params = dict(plan.oracle.params) if plan is not None else {}
+    markers: List[str] = []
+    for key in ("expected", "product"):
+        if params.get(key) not in (None, ""):
+            markers.append(str(params[key]))
+    oracle = getattr(result, "oracle", None)
+    for value in ((getattr(oracle, "data", None) or {}).values() if oracle is not None else []):
+        if isinstance(value, str) and 0 < len(value) <= 200 and not value.startswith("/"):
+            markers.append(value)
+    markers.append("uid=")
+    markers.extend(str(t) for t in (params.get("tokens") or [])[:1])
+    return list(dict.fromkeys(m for m in markers if m))
+
+
+# --------------------------------------------------------------------------------------------
+# the payload in words
+# --------------------------------------------------------------------------------------------
+
+def tainted_slot(request: RequestSpec, tokens: Sequence[str], name: Optional[str] = None
+                 ) -> Optional[Tuple[str, str, str]]:
+    """``(location, name, value)`` of the request field that carries the payload: the one holding a run token,
+    else the field called ``name``."""
+    fields: List[Tuple[str, str, str]] = []
+    for key, values in (request.query or {}).items():
+        fields.extend(("query", key, str(v)) for v in values)
+    for key, values in (request.form or {}).items():
+        fields.extend(("form field", key, str(v)) for v in values)
+    if isinstance(request.json, dict):
+        fields.extend(("JSON field", str(k), v if isinstance(v, str) else json.dumps(v)) for k, v in request.json.items())
+    for key, value in (request.cookies or {}).items():
+        fields.append(("cookie", key, str(value)))
+    if request.body:
+        fields.append(("body", "", str(request.body)))
+    for location, key, value in fields:
+        if any(t and t in value for t in tokens):
+            return location, key, value
+    if name:
+        for location, key, value in fields:
+            if key == name:
+                return location, key, value
+    return fields[0] if len(fields) == 1 else None
+
+
+def field_carrying(request: RequestSpec, value: str) -> Tuple[str, str]:
+    """``(location, name)`` of the request field whose value is exactly ``value`` (``("request", "")`` if none)."""
+    candidates: List[Tuple[str, str, str]] = []
+    for key, values in (request.query or {}).items():
+        candidates.extend(("query", key, str(v)) for v in values)
+    for key, values in (request.form or {}).items():
+        candidates.extend(("form field", key, str(v)) for v in values)
+    if isinstance(request.json, dict):
+        candidates.extend(("JSON field", str(k), str(v)) for k, v in request.json.items())
+    for key, carried in (request.cookies or {}).items():
+        candidates.append(("cookie", key, str(carried)))
+    if request.body:
+        candidates.append(("body", "", str(request.body)))
+    for location, key, carried in candidates:
+        if carried == value:
+            return location, key
+    return "request", ""
+
+
+def describe_pickle(value: str) -> Optional[str]:
+    """The call a base64 pickle makes when it is loaded (read with :mod:`pickletools`; never unpickled)."""
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except Exception:  # noqa: BLE001 - not base64
+        return None
+    try:
+        ops = list(pickletools.genops(raw))
+    except Exception:  # noqa: BLE001 - not a pickle
+        return None
+    strings = [arg for _op, arg, _pos in ops if isinstance(arg, str)]
+    if len(strings) >= 3 and any(op.name == "REDUCE" for op, _a, _p in ops):
+        module, name, argument = strings[0], strings[1], strings[-1]
+        return "%s.%s(%r)" % (module, name, argument)
+    return None
+
+
+def explain_payload(verifier: Any, plan: Any, descriptor: Any = None) -> str:
+    """The payload in words: the family verifier's own explanation, else the field and the value it carries."""
+    explain = getattr(verifier, "explain", None)
+    if callable(explain):
+        try:
+            text = explain(plan)
+        except Exception:  # noqa: BLE001 - an explanation is a courtesy
+            text = None
+        if text:
+            return str(text)
+    tokens = [str(t) for t in (plan.oracle.params.get("tokens") or [])]
+    name = None
+    if descriptor is not None:
+        for spec in getattr(descriptor, "required_inputs", None) or []:
+            if getattr(spec, "role", "") == "tainted":
+                name = spec.name
+    slot = tainted_slot(plan.request, tokens, name)
+    if slot is None:
+        return "the %s request %s carries the payload" % (plan.request.method, plan.request.path)
+    location, key, value = slot
+    decoded = describe_pickle(value)
+    if decoded:
+        return "the %s %s carries a base64 pickle that, when the server loads it, calls %s" % (
+            location, ("`%s`" % key) if key else "", decoded)
+    shown = value if len(value) <= 160 else value[:157] + "..."
+    return "the %s %s is set to `%s`" % (location, ("`%s`" % key) if key else "", shown)
+
+
+# --------------------------------------------------------------------------------------------
+# the observed effect and the negative control
+# --------------------------------------------------------------------------------------------
+
+def observed_effect(result: Any, canary_text: Optional[str] = None) -> str:
+    oracle = getattr(result, "oracle", None)
+    plan = getattr(result, "plan", None)
+    params = dict(plan.oracle.params) if plan is not None else {}
+    kind = getattr(oracle, "kind", "") or ""
+    if kind == "canary-file":
+        path = params.get("marker_path") or "the canary file"
+        if canary_text:
+            return "the sandbox file %s was created by this request and contains:\n%s" % (path, canary_text.strip())
+        return "the sandbox file %s was created by this request" % path
+    if kind == "response-contains" and params.get("product") is not None and params.get("operands"):
+        a, b = params["operands"][:2]
+        return "the response contains %s, the value of %s*%s computed by the server from the request" % (
+            params["product"], a, b)
+    if kind == "distinctive-system":
+        stdout = getattr(getattr(result, "reproduction", None), "stdout", "") or ""
+        lines = [html.unescape(line.strip()) for line in stdout.splitlines() if re.search(r"^\S+:x?:\d+:\d+:", line.strip())
+                 or re.search(r"\w+:x:\d+:\d+:", line)]
+        target = (getattr(oracle, "data", None) or {}).get("target") or "the system file"
+        if lines:
+            return "the response contains lines of %s from the sandbox:\n%s" % (target, "\n".join(lines[:4]))
+        return "the response contains content of %s" % target
+    if kind == "http-callback":
+        tokens = params.get("tokens") or []
+        return "the isolated oracle service received a request carrying %s from the application" % (
+            tokens[0] if tokens else "this run's token")
+    return str(getattr(oracle, "detail", "") or "")
+
+
+def negative_summary(result: Any, base_url: str) -> Optional[Dict[str, str]]:
+    plan = getattr(result, "plan", None)
+    if plan is None:
+        return None
+    for control in plan.controls:
+        if control.kind != "negative":
+            continue
+        seen = next((c for c in getattr(result, "controls", []) if c.name == control.name), None)
+        detail = getattr(seen, "detail", "") if seen is not None else ""
+        status = getattr(seen, "status", None) if seen is not None else None
+        return {"command": control.request.curl(base_url),
+                "observed": "HTTP %s; no effect (%s)" % (status, detail) if status else "no effect (%s)" % detail}
+    return None
+
+
+# --------------------------------------------------------------------------------------------
+# the application's documented use of an input
+# --------------------------------------------------------------------------------------------
+
+_EXAMPLE_MARKER = re.compile(r"(?:^|(?<=[\s(\[]))(?:e\.\s?g\.|eg\.|ex\.|examples?:|for example|for instance|"
+                             r"such as|like|try)\s*[:,]?\s*", re.I)
+_TEMPLATE_CALL = re.compile(r"""(?:render_template|TemplateResponse|render(?:_to_response)?|get_template)\(\s*"""
+                            r"""(?:request\s*,\s*)?(?:name\s*=\s*)?['"]([\w./-]+\.(?:html|htm|jinja2?|j2|txt))['"]""")
+
+
+def _clean_example(text: str) -> Optional[str]:
+    text = html.unescape(text).strip()
+    m = _EXAMPLE_MARKER.search(text)
+    if m:
+        text = text[m.end():]
+        text = re.split(r"[)\]]\s*$|\)\s|\s\(|,\s", text, maxsplit=1)[0]
+    else:
+        if re.search(r"\s", text) or re.match(r"(?i)^(enter|type|your|select|choose|search)\b", text):
+            return None
+    text = text.strip().strip("\"'`").rstrip(").]").strip()
+    if not text or len(text) > _MAX_EXAMPLE or "\n" in text:
+        return None
+    return text
+
+
+def _line_of(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1
+
+
+def _handler_source(root: Path, route: Any) -> Tuple[str, str, int]:
+    rel = getattr(route, "file", None)
+    if not rel:
+        return "", "", 0
+    try:
+        lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "", rel, 0
+    start = max(1, int(getattr(route, "line", None) or 1))
+    end = int(getattr(route, "end_line", None) or min(len(lines), start + 80))
+    return "\n".join(lines[start - 1:end]), rel, start
+
+
+def _templates(root: Path, app_dir: str, names: Iterable[str]) -> List[Path]:
+    base = root / app_dir if app_dir not in ("", ".") else root
+    found: List[Path] = []
+    for name in names:
+        leaf = name.rsplit("/", 1)[-1]
+        for path in sorted(base.rglob(leaf)):
+            if any(part in ("node_modules", ".git", "site-packages") for part in path.parts):
+                continue
+            if path.as_posix().endswith(name) and path not in found:
+                found.append(path)
+    return found[:6]
+
+
+def documented_examples(project_root: Path, app: Any, route: Any, name: str, location: str = ""
+                        ) -> List[Tuple[str, str]]:
+    """Values the application itself documents for input ``name`` of ``route``: ``(value, "path:line")``, the
+    strongest evidence of normal use first.
+
+    Read statically, nothing is executed: a value a test sends to the same route; an example in the placeholder of
+    the form field (``e.g., 7*7``), the value of a field or option the page submits; an ``example=`` of the
+    parameter's schema; and last a default in the handler (``request.form.get(name, "1+1")``), which is only the
+    value used when the field is absent."""
+    root = Path(project_root)
+    tiers: Dict[str, List[Tuple[str, str]]] = {"test": [], "template": [], "schema": [], "default": []}
+
+    def add(tier: str, value: Optional[str], source: str) -> None:
+        if value and all(value != v for found in tiers.values() for v, _s in found):
+            tiers[tier].append((value, source))
+
+    if not name or not re.match(r"^[\w.\-\[\]]{1,80}$", name):
+        return []
+    quoted = re.escape(name)
+    source_text, rel, start = _handler_source(root, route)
+    app_dir = getattr(app, "app_dir", ".") or "."
+    path_literal = str(getattr(route, "path", "") or "")
+    if path_literal and path_literal != "/":
+        tests_root = root / app_dir if app_dir not in ("", ".") else root
+        for test in sorted(tests_root.rglob("test*.py"))[:40]:
+            try:
+                text = test.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in re.finditer(re.escape(path_literal) + r"['\"][^\n]{0,200}", text):
+                window = text[m.start():m.start() + 400]
+                v = re.search(r"['\"]%s['\"]\s*:\s*['\"]([^'\"\n]{1,%d})['\"]" % (quoted, _MAX_EXAMPLE), window)
+                if v:
+                    add("test", v.group(1), "%s:%d" % (test.relative_to(root).as_posix(), _line_of(text, m.start())))
+    template_names = _TEMPLATE_CALL.findall(source_text)
+    field = re.compile(r"<(input|textarea|select)\b([^>]*\bname\s*=\s*['\"]%s['\"][^>]*)>" % quoted, re.I)
+    for path in _templates(root, app_dir, template_names):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        where = path.relative_to(root).as_posix()
+        for m in field.finditer(text):
+            tag, attrs = m.group(1).lower(), m.group(2)
+            line = _line_of(text, m.start())
+            placeholder = re.search(r"\bplaceholder\s*=\s*['\"]([^'\"]*)['\"]", attrs)
+            if placeholder:
+                add("template", _clean_example(placeholder.group(1)), "%s:%d" % (where, line))
+            value = re.search(r"\bvalue\s*=\s*['\"]([^'\"]*)['\"]", attrs)
+            if value and value.group(1).strip() and "{{" not in value.group(1) and "{%" not in value.group(1):
+                add("template", html.unescape(value.group(1)).strip()[:_MAX_EXAMPLE], "%s:%d" % (where, line))
+            if tag == "select":
+                block = text[m.end():text.find("</select>", m.end())]
+                option = re.search(r"<option\b[^>]*\bvalue\s*=\s*['\"]([^'\"]+)['\"]", block, re.I)
+                if option and "{{" not in option.group(1):
+                    add("template", option.group(1), "%s:%d" % (where, line))
+    for m in re.finditer(r"\b%s\b[^=\n]*=\s*\w*\([^)]*\bexamples?\s*=\s*\[?\s*['\"]([^'\"\n]{1,%d})['\"]" % (
+            quoted, _MAX_EXAMPLE), source_text):
+        add("schema", m.group(1), "%s:%d" % (rel, start + _line_of(source_text, m.start()) - 1))
+    for m in re.finditer(r"\.get\(\s*['\"]%s['\"]\s*,\s*['\"]([^'\"\n]{1,%d})['\"]" % (quoted, _MAX_EXAMPLE),
+                         source_text):
+        add("default", m.group(1), "%s:%d" % (rel, start + _line_of(source_text, m.start()) - 1))
+    return tiers["test"] + tiers["template"] + tiers["schema"] + tiers["default"]
+
+
+def with_input_value(request: RequestSpec, name: str, location: str, value: str) -> Optional[RequestSpec]:
+    """A copy of ``request`` with input ``name`` (at ``location``) set to ``value``; ``None`` when the request does
+    not carry that input where it can be replaced."""
+    out = copy.deepcopy(request)
+    if location in ("form", "") and out.form is not None and name in out.form:
+        out.form[name] = [value]
+        return out
+    if location in ("query", "") and name in (out.query or {}):
+        out.query[name] = [value]
+        return out
+    if location in ("json", "body", "") and isinstance(out.json, dict) and name in out.json:
+        out.json[name] = value
+        return out
+    if location in ("cookie", "") and name in (out.cookies or {}):
+        out.cookies[name] = value
+        return out
+    if location in ("body", "raw") and out.body is not None:
+        out.body = value
+        return out
+    return None
+
+
+# --------------------------------------------------------------------------------------------
+# a public external reference for out-of-band evidence (Satori's callback collaborator)
+# --------------------------------------------------------------------------------------------
+
+_CALLBACK_HOST = re.compile(r"^([a-z0-9][a-z0-9-]{2,62})\.callback\.satori\.ci$")
+
+
+def callback_host() -> Optional[str]:
+    """The Satori callback host configured with ``PYSPECTOR_VERIFY_CALLBACK_URL`` (``https://<id>.callback.satori.ci``),
+    else ``None``.  Anything else is ignored: only that fixed service is ever contacted."""
+    import os
+    from urllib.parse import urlsplit
+
+    value = os.environ.get("PYSPECTOR_VERIFY_CALLBACK_URL", "").strip()
+    if not value:
+        return None
+    parts = urlsplit(value)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not _CALLBACK_HOST.match(host):
+        return None
+    return host
+
+
+def relay_public_callback(hit: Dict[str, Any], token: str, opener: Any = None, poll: Any = None
+                          ) -> Optional[Dict[str, Any]]:
+    """Mirror a verified oracle hit to the Satori collaborator, from the verifier host (the sandboxed app never
+    reaches the internet): ``https://<host><hit path>`` with the hit's method and user agent as metadata, then -
+    when ``SATORI_TOKEN`` is set - confirm through the Satori API that the collaborator recorded the token.  Best
+    effort telemetry: the isolated oracle hit stays the proof and a relay failure changes nothing."""
+    import os
+    import urllib.request
+
+    host = callback_host()
+    path = str(hit.get("path") or "")
+    if host is None or not token or token not in path or not path.startswith("/"):
+        return None
+    url = "https://%s%s" % (host, path)
+    headers = {"User-Agent": "pyspector-callback-relay (original: %s)" % str(hit.get("user_agent") or
+                                                                           (hit.get("headers") or {}).get("user-agent")
+                                                                           or "unknown")[:120],
+               "X-Original-Method": str(hit.get("method") or "GET")[:10]}
+    out: Dict[str, Any] = {"url": url, "relayed": False, "confirmed": False}
+    open_url = opener or (lambda request: urllib.request.urlopen(request, timeout=10))
+    try:
+        with open_url(urllib.request.Request(url, headers=headers)) as response:
+            out["relayed"] = 200 <= int(getattr(response, "status", 200)) < 400
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = type(exc).__name__
+        return out
+    auth = os.environ.get("SATORI_TOKEN")
+    if not auth:
+        return out
+    api = "https://api-v2.satori.ci/callbacks/%s" % host.split(".", 1)[0]
+    request_headers = {"Authorization": "Bearer %s" % auth}
+    if os.environ.get("SATORI_ORGANIZATION"):
+        request_headers["X-Satori-Organization"] = os.environ["SATORI_ORGANIZATION"]
+    check = poll or (lambda request: urllib.request.urlopen(request, timeout=10))
+    for _ in range(5):
+        try:
+            with check(urllib.request.Request(api, headers=request_headers)) as response:
+                if token.encode("utf-8") in response.read():
+                    out["confirmed"] = True
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+__all__ = [
+    "TRANSCRIPT_LIMIT", "transcript_excerpt", "markers_for", "tainted_slot", "describe_pickle", "explain_payload",
+    "observed_effect", "negative_summary", "documented_examples", "with_input_value",
+]

@@ -126,6 +126,21 @@ def render(repo: str, issue: Mapping[str, Any], *, state_dir: Path, colour: bool
             built += "  %s" % environment["base_image_digest"]
         lines.append("%sbuilt on%s %s" % (c["d"], c["x"], built))
     lines.append("%sverified%s: %s" % (c["g"], c["x"], exploitation.get("how", "")))
+    if poc.get("payload"):
+        lines.append("%spayload%s: %s" % (c["b"], c["x"], poc["payload"]))
+    if poc.get("observed"):
+        lines.append("%sobserved%s: %s" % (c["b"], c["x"], poc["observed"]))
+    negative = poc.get("negative_control") or {}
+    if negative.get("observed"):
+        lines.append("%snegative control%s: %s" % (c["b"], c["x"], negative["observed"]))
+    demo = poc.get("demonstration") or {}
+    if demo.get("output"):
+        uid = next((line.strip() for line in str(demo["output"]).splitlines() if "uid=" in line), "")
+        lines.append("%sdemonstration%s (%s): %s" % (c["b"], c["x"], demo.get("what") or "", html.unescape(uid)))
+    documented = poc.get("documented_usage") or {}
+    if documented.get("value"):
+        lines.append("%sdocumented use%s: %r (%s) answers HTTP %s; the fix proof compares it before and after" % (
+            c["b"], c["x"], documented["value"], documented.get("source"), documented.get("status")))
     if poc.get("command"):
         lines.append("")
         lines.append("%s$ %s%s" % (c["b"], poc["command"], c["x"]))

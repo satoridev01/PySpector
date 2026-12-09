@@ -205,6 +205,17 @@ class FamilyVerifier(ABC):
         """Acceptable statuses for legitimate controls of this family (``None`` = engine default 2xx/3xx)."""
         return None
 
+    def explain(self, plan: ExploitPlan) -> Optional[str]:
+        """The payload of ``plan`` in words, for the report (``verify.presentation``); ``None``: the generic
+        description (the field and the value it carries)."""
+        return None
+
+    def demonstration(self, plan: ExploitPlan) -> Optional[Dict[str, Any]]:
+        """A harmless follow-up of a *verified* ``plan`` that shows the sink's power readably (the output of ``id``
+        from inside the sandbox): ``{"replace": [(old, new)], "expect": "uid=", "marker_path": optional,
+        "what": text}``.  It never decides anything.  Default: none."""
+        return None
+
     def rebind_payloads(self, plan: ExploitPlan, rebind: Callable[[str], str]) -> List[Tuple[str, str]]:
         """Extra ``(old, new)`` request-value replacements for a replay of ``plan``.
 

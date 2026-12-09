@@ -811,6 +811,8 @@ class VerificationEngine:
         if complete is not None:
             plan, result = complete
             result.timing = timing
+            with events.phase("verify.present", finding=descriptor.finding_id):
+                self._present(verifier, descriptor, app, route, plan, result, running)
         elif partial is not None:
             plan, result, errors = partial
             result.outcome = "inconclusive"
@@ -1102,9 +1104,128 @@ class VerificationEngine:
                                  status=response.status, detail=detail)
         expect = control.expect_status or list(_DEFAULT_LEGIT_STATUSES)
         passed = response.ok and response.status in expect
+        compare = verifier.legitimate_response_stable or getattr(control, "compare_response", False)
         return ControlResult(name=control.name, kind="legitimate", passed=passed, effect_observed=False,
                              status=response.status, detail="" if passed else "unexpected status %r" % response.status,
-                             fingerprint=response_fingerprint(response) if verifier.legitimate_response_stable else None)
+                             fingerprint=response_fingerprint(response) if compare else None)
+
+    # ------------------------------------------------------------------------------------
+    # presentation (the evidence standard; never part of the verdict)
+    # ------------------------------------------------------------------------------------
+
+    def _present(self, verifier: FamilyVerifier, descriptor: FindingDescriptor, app: Any, route: Any,
+                 plan: ExploitPlan, result: VerificationResult, running: RunningApp) -> None:
+        """Shape how the verified proof reads (``verify.presentation``): the payload in words, the observed effect
+        with the canary content, the negative control beside it, a harmless ``id`` demonstration where the sink
+        executes code, and the app's documented use of the input replayed as a legitimate control whose response
+        must survive a fix.  Every step is best effort and can only add evidence, never change the outcome."""
+        from pyspector.verify import presentation as P
+
+        base_url = getattr(running, "base_url", "http://127.0.0.1:8000")
+        shown: Dict[str, Any] = {}
+        try:
+            shown["payload"] = P.explain_payload(verifier, plan, descriptor)
+            canary_text = None
+            marker = plan.oracle.params.get("marker_path")
+            if marker and result.oracle is not None and result.oracle.kind == "canary-file":
+                data = running.read_file(str(marker))
+                if data:
+                    canary_text = data.decode("utf-8", "replace")[:800]
+                    shown["canary"] = {"path": str(marker), "content": canary_text}
+            shown["observed"] = P.observed_effect(result, canary_text)
+            negative = P.negative_summary(result, base_url)
+            if negative:
+                shown["negative_control"] = negative
+        except Exception as exc:  # noqa: BLE001
+            shown.setdefault("notes", []).append("presentation: %s: %s" % (type(exc).__name__, exc))
+        try:
+            demo = self._demonstrate(verifier, plan, running, base_url)
+            if demo:
+                shown["demonstration"] = demo
+        except Exception as exc:  # noqa: BLE001
+            shown.setdefault("notes", []).append("demonstration: %s: %s" % (type(exc).__name__, exc))
+        try:
+            if result.oracle is not None and result.oracle.kind == "http-callback" and P.callback_host():
+                token = str((plan.oracle.params.get("tokens") or [""])[0])
+                hits = running.oracle_hits(token) if token else []
+                relayed = P.relay_public_callback(hits[-1], token) if hits else None
+                if relayed:
+                    shown["public_callback"] = relayed
+        except Exception as exc:  # noqa: BLE001
+            shown.setdefault("notes", []).append("public callback: %s: %s" % (type(exc).__name__, exc))
+        try:
+            documented = self._documented_control(descriptor, app, route, plan, result, running)
+            if documented:
+                shown["documented_usage"] = documented
+        except Exception as exc:  # noqa: BLE001
+            shown.setdefault("notes", []).append("documented usage: %s: %s" % (type(exc).__name__, exc))
+        result.presentation = shown
+
+    @staticmethod
+    def _demonstrate(verifier: FamilyVerifier, plan: ExploitPlan, running: RunningApp, base_url: str
+                     ) -> Optional[Dict[str, Any]]:
+        """One harmless follow-up request on the verified sink that shows its power in readable form (the output of
+        ``id`` from inside the sandbox), as the family verifier defines it; ``None`` when it does not apply or the
+        output does not show."""
+        from pyspector.verify import presentation as P
+
+        hook = getattr(verifier, "demonstration", None)
+        spec = hook(plan) if callable(hook) else None
+        if not spec or not spec.get("replace"):
+            return None
+        demo_plan = rebind_plan(plan, [tuple(pair) for pair in spec["replace"]])
+        response = running.request(demo_plan.request)
+        expect = str(spec.get("expect") or "uid=")
+        marker = spec.get("marker_path")
+        if marker:
+            data = running.read_file(str(marker))
+            output = data.decode("utf-8", "replace")[:800] if data else ""
+        else:
+            stdout, _err, _code = _http_transcript(response)
+            output = P.transcript_excerpt(stdout, [expect], limit=900)
+        if expect not in output:
+            return None
+        return {"what": str(spec.get("what") or ""), "command": demo_plan.request.curl(base_url), "output": output}
+
+    def _documented_control(self, descriptor: FindingDescriptor, app: Any, route: Any, plan: ExploitPlan,
+                            result: VerificationResult, running: RunningApp) -> Optional[Dict[str, Any]]:
+        """Replay the app's own documented use of the tainted input (``presentation.documented_examples``) twice;
+        when it answers the same normal response both times it joins the plan as a legitimate control whose
+        response (not only its status) the fix proof compares before and after the fix."""
+        from pyspector.verify import presentation as P
+
+        tainted = next((spec for spec in (descriptor.required_inputs or []) if getattr(spec, "role", "") == "tainted"),
+                       None)
+        legit = next((c for c in plan.controls if c.kind == "legitimate"), None)
+        if tainted is None or legit is None or route is None or any(c.name == "documented" for c in plan.controls):
+            return None
+        examples = P.documented_examples(self.project_root, app, route, tainted.name, tainted.location)
+        base_url = getattr(running, "base_url", "http://127.0.0.1:8000")
+        kept: List[Dict[str, Any]] = []
+        for value, source in examples[:4]:
+            if len(kept) >= 2:
+                break
+            request = P.with_input_value(legit.request, tainted.name, tainted.location, value)
+            if request is None:
+                continue
+            first, second = running.request(request), running.request(request)
+            if not (first.ok and second.ok and 200 <= first.status < 400 and first.status == second.status):
+                continue
+            print_first, print_second = response_fingerprint(first), response_fingerprint(second)
+            if not print_first or print_first != print_second:
+                continue                                   # the response varies by itself: nothing to compare
+            name = "documented" if not kept else "documented-%d" % (len(kept) + 1)
+            plan.controls.append(ControlSpec(name=name, kind="legitimate", request=request,
+                                             expect_status=[first.status], compare_response=True))
+            result.controls.append(ControlResult(
+                name=name, kind="legitimate", passed=True, effect_observed=False, status=first.status,
+                detail="the app's documented use %r (%s)" % (value, source), fingerprint=print_first))
+            stdout, _err, _code = _http_transcript(first)
+            kept.append({"value": value, "source": source, "status": first.status, "command": request.curl(base_url),
+                         "response": P.transcript_excerpt(stdout, [value], limit=700)})
+        if not kept:
+            return None
+        return dict(kept[0], **({"others": kept[1:]} if len(kept) > 1 else {}))
 
     # ------------------------------------------------------------------------------------
     # result assembly
