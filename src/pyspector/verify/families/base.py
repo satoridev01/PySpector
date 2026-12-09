@@ -40,7 +40,7 @@ import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.models import (
@@ -204,6 +204,15 @@ class FamilyVerifier(ABC):
     def legitimate_expect(self) -> Optional[List[int]]:
         """Acceptable statuses for legitimate controls of this family (``None`` = engine default 2xx/3xx)."""
         return None
+
+    def rebind_payloads(self, plan: ExploitPlan, rebind: Callable[[str], str]) -> List[Tuple[str, str]]:
+        """Extra ``(old, new)`` request-value replacements for a replay of ``plan``.
+
+        A replay re-mints the plan's tokens, canary directory and oracle URL by substring replacement
+        (``rebind`` maps one old string to its rebound form).  That cannot reach inside an *encoded*
+        payload (a base64 pickle carries the token and the marker path only in encoded form), so a family
+        whose request values encode them rebuilds those values here.  Default: none."""
+        return []
 
 
 # --------------------------------------------------------------------------------------------

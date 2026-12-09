@@ -231,3 +231,91 @@ def test_precheck_passes_when_marker_absent():
     run = FakeRunningApp({})
     ctx = EvalContext(plan=plan, responses=[], run=run)
     assert DeserializationVerifier().precheck(ctx) is None
+
+
+# --------------------------------------------------------------------------------------------
+# replay: the base64 gadget is rebuilt around the re-minted token and canary directory
+# --------------------------------------------------------------------------------------------
+
+_PICKLE_APP = '''\
+import base64
+import pickle
+
+from flask import Flask, request
+
+app = Flask(__name__)
+
+
+@app.route("/deserialize", methods=["POST"])
+def deserialize_data():
+    data = request.form.get("serialized_data", "")
+    obj = pickle.loads(base64.b64decode(data))
+    return str(obj)
+'''
+
+
+def _pickle_plan(tmp_path):
+    from pyspector.findings.model import EntryContext, InputSpec, RouteContext, SourceInfo
+    from pyspector.verify.adapters.flask import ADAPTER
+    from pyspector.verify.families.base import PlanContext
+    from pyspector.verify.oracle.canary import CanaryFactory
+    from pyspector.verify.planning import sink_target_for
+    from pyspector.verify.recipes_runtime import RequestRecipe
+
+    (tmp_path / "app.py").write_text(_PICKLE_APP)
+    line = _PICKLE_APP.splitlines().index("    obj = pickle.loads(base64.b64decode(data))") + 1
+    d = descriptor(source_name="data", line=line)
+    d.source = SourceInfo(expression="request.form.get('serialized_data', '')", kind="http-form",
+                          name="serialized_data")
+    d.required_inputs = [InputSpec(name="serialized_data", location="form", role="tainted", required=False)]
+    d.entry = EntryContext(framework="flask", route=RouteContext(path="/deserialize", methods=["POST"]))
+    app = ADAPTER.discover(tmp_path, ADAPTER.detect_all(tmp_path)[0])
+    route = ADAPTER.resolve_route(app, d)
+    assert route is not None
+    ctx = PlanContext(descriptor=d, app=app, route=route, adapter=ADAPTER, canary_factory=CanaryFactory(seed=3),
+                      canary_dir="/canary", oracle_url="http://127.0.0.1:9", sink=sink_target_for(d),
+                      recipe=RequestRecipe(), limit=4, project_root=tmp_path)
+    plans = DeserializationVerifier().build_plans(ctx)
+    assert plans
+    return plans[0]
+
+
+def _gadget_strings(wire: str):
+    import pickletools
+
+    raw = base64.b64decode(wire)
+    return [arg for _op, arg, _pos in pickletools.genops(raw) if isinstance(arg, str)]
+
+
+def test_replay_rebuilds_the_base64_pickle_gadget_with_the_new_token_and_canary_dir(tmp_path):
+    from types import SimpleNamespace
+
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.oracle.canary import CanaryFactory
+
+    plan = _pickle_plan(tmp_path)
+    old_token = plan.oracle.params["tokens"][0]
+    old_wire = plan.request.form["serialized_data"][0]
+    assert any(old_token in s for s in _gadget_strings(old_wire))
+
+    running = SimpleNamespace(canary_dir="/replay/canary-xyz", oracle_url="http://10.0.0.2:8080")
+    rebound = VerificationEngine._rebind_canaries(None, plan, CanaryFactory(seed=99), running,
+                                                  DeserializationVerifier())
+    new_token = rebound.oracle.params["tokens"][0]
+    new_marker = rebound.oracle.params["marker_path"]
+    assert new_token != old_token and new_marker.startswith("/replay/canary-xyz/") and new_token in new_marker
+    new_wire = rebound.request.form["serialized_data"][0]
+    assert new_wire != old_wire
+    action = [s for s in _gadget_strings(new_wire) if s.startswith("echo ")]
+    assert action == ["echo %s > %s" % (new_token, new_marker)]
+    # the gadget, the negative control and the recorded payload stay consistent for a further replay
+    assert rebound.oracle.params["payload"]["value"] == new_wire
+    assert old_token not in str(rebound.to_dict())
+
+
+def test_rebind_payloads_is_a_no_op_for_plans_without_a_recorded_payload(tmp_path):
+    plan = _pickle_plan(tmp_path)
+    params = dict(plan.oracle.params)
+    params.pop("payload")
+    bare = ExploitPlan.from_dict({**plan.to_dict(), "oracle": {"kind": plan.oracle.kind, "params": params}})
+    assert DeserializationVerifier().rebind_payloads(bare, lambda s: s) == []

@@ -33,7 +33,7 @@ import base64
 import json
 import pickle
 import posixpath
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
@@ -199,12 +199,38 @@ class DeserializationVerifier(FamilyVerifier):
         oracle = OracleSpec(kind=ORACLE_KIND, params={
             "tokens": [token, control_token], "canary_dir": ctx.canary_dir, "marker_path": marker_path,
             "controls": {"negative": {"marker_path": control_path, "tokens": [control_token]}},
+            # how the request values were built, so a replay can rebuild an encoded (base64) payload around
+            # its re-minted token and canary directory (see rebind_payloads)
+            "payload": {"sink_family": family, "token": token, "marker_path": marker_path, "value": value,
+                        "control_token": control_token, "benign_value": benign_value},
         })
         return new_plan(ctx, verifier=self, request=malicious, oracle=oracle, controls=[negative, legit],
                         shape={"sink_family": family})
 
     def legitimate_expect(self) -> Optional[List[int]]:
         return None
+
+    def rebind_payloads(self, plan: ExploitPlan, rebind: Callable[[str], str]) -> List[Tuple[str, str]]:
+        """Rebuild the base64 (pickle/dill) gadget and benign object around the replay's token and marker path:
+        substring rebinding cannot reach them inside the encoding.  Text payloads (YAML, jsonpickle) carry the
+        token in clear and need nothing here."""
+        recorded = plan.oracle.params.get("payload")
+        if not isinstance(recorded, dict):
+            return []
+        family = str(recorded.get("sink_family") or "")
+        builder, benign_builder = _BUILDERS.get(family), _BENIGN_BUILDERS.get(family)
+        pairs: List[Tuple[str, str]] = []
+        token, marker_path, value = recorded.get("token"), recorded.get("marker_path"), recorded.get("value")
+        if builder is not None and token and marker_path and value:
+            payload = builder(rebind(str(token)), rebind(str(marker_path)))
+            if isinstance(payload, bytes):
+                pairs.append((str(value), encode_for_wire(payload)))
+        control_token, benign_value = recorded.get("control_token"), recorded.get("benign_value")
+        if benign_builder is not None and control_token and benign_value:
+            benign = benign_builder(rebind(str(control_token)))
+            if isinstance(benign, bytes):
+                pairs.append((str(benign_value), encode_for_wire(benign)))
+        return pairs
 
     # -- evaluation (identical scheme to the command-injection verifier's canary-file oracle) --------
     def precheck(self, ctx: EvalContext) -> Optional[str]:

@@ -462,7 +462,7 @@ class VerificationEngine:
             try:
                 self._check_cancelled()
                 factory = CanaryFactory(seed=_derived_seed(self.options.seed, "replay", plan.plan_id))
-                rebound = self._rebind_canaries(plan, factory, running)
+                rebound = self._rebind_canaries(plan, factory, running, verifier)
                 add_canaries(instrumented.probe_dir, factory.issued)
                 running.push_canaries(factory.issued)
                 attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory,
@@ -1130,8 +1130,10 @@ class VerificationEngine:
     # replay helpers
     # ------------------------------------------------------------------------------------
 
-    def _rebind_canaries(self, plan: ExploitPlan, factory: CanaryFactory, running: RunningApp) -> ExploitPlan:
-        """Re-mint every token/canary-dir/oracle-url of ``plan`` for a replay run."""
+    def _rebind_canaries(self, plan: ExploitPlan, factory: CanaryFactory, running: RunningApp,
+                         verifier: Any = None) -> ExploitPlan:
+        """Re-mint every token/canary-dir/oracle-url of ``plan`` for a replay run (and, through the verifier's
+        ``rebind_payloads``, every request value that carries them only in encoded form)."""
         old_tokens = list(plan.oracle.params.get("tokens") or [])
         for control in (plan.oracle.params.get("controls") or {}).values():
             old_tokens.extend(control.get("tokens") or [])
@@ -1145,6 +1147,16 @@ class VerificationEngine:
         old_url = plan.oracle.params.get("oracle_url")
         if old_url:
             replacements.append((str(old_url), running.oracle_url))
+        hook = getattr(verifier, "rebind_payloads", None)
+        if hook is not None:
+            ordered = sorted(replacements, key=lambda p: len(p[0]), reverse=True)
+
+            def rebind(text: str) -> str:
+                for old, new in ordered:
+                    text = text.replace(old, new)
+                return text
+
+            replacements.extend(hook(plan, rebind))
         return rebind_plan(plan, replacements)
 
 
