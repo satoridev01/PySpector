@@ -15,7 +15,10 @@ import pytest
 yaml = pytest.importorskip("yaml")
 
 REPO = Path(__file__).resolve().parents[2]
-PLAYBOOK = REPO / "satori" / "playbooks" / "code" / "python" / "pyspector_v3.yml"
+PLAYBOOK = Path(os.environ.get(
+    "PYSPECTOR_PLAYBOOK",
+    REPO.parent / "satori" / "playbooks" / "code" / "python" / "pyspector_v3.yml",
+))
 RELEASE_DIR = REPO / "scripts" / "release"
 LATEST = "https://github.com/satoridev01/PySpector/releases/latest/download"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -50,7 +53,7 @@ def test_playbook_structure():
     assert PLAY["install"]["setShell"] is True and PLAY["test"]["assertReturnCode"] == 0
     text = PLAYBOOK.read_text(encoding="utf-8")
     assert "# python + curl + tar + git" in text  # image choice is justified in the file
-    assert PLAYBOOK.as_posix().endswith("satori/playbooks/code/python/pyspector_v3.yml")
+    assert PLAYBOOK.as_posix().endswith("playbooks/code/python/pyspector_v3.yml")
 
 
 def test_install_is_hardened_and_has_no_jq_or_api():

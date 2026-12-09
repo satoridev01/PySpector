@@ -80,8 +80,7 @@ Deferred on purpose (documented trust-model or infrastructure decisions, none si
   been run on GitHub; they are tested structurally and through the simulated release server, with a launcher around the
   real CLI standing in for the binary. The first tagged release is the real test; the one-time repository settings in
   `RELEASE.md` are maintainer steps.
-* The Satori playbook `satori/playbooks/code/python/pyspector_v3.yml` must be copied into the Satori playbooks repository
-  by hand whenever it changes.
+* The Satori playbook is maintained directly as `code/python/pyspector_v3.yml` in the `satorici/playbooks` repository.
 * Docker-runtime end-to-end coverage is limited to Flask command injection (`tests/integration/test_e2e_flask_command_docker.py`,
   `test_docker_sandbox.py`); XSS needs a browser and is `inconclusive` without one (and cannot yet reach the Docker sandbox
   network).

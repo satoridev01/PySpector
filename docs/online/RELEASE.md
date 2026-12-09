@@ -3,7 +3,7 @@
 Releases of the standalone `pyspector` binary come only from the `satori-online` branch; `main` never
 releases. Files: `.github/workflows/satori-online-{ci,release}.yml`, `packaging/` (PyInstaller),
 `scripts/release/{build_binary,gates,sbom,simulate_release_server}.py`,
-`satori/playbooks/code/python/pyspector_v3.yml`.
+the production playbook [`code/python/pyspector_v3.yml`](https://github.com/satorici/playbooks/blob/main/code/python/pyspector_v3.yml).
 
 ## Version policy
 * Tag format: `satori-online-v<MAJOR.MINOR.PATCH>` (digits only; anything else never triggers or fails the guard).
@@ -53,8 +53,8 @@ Local build: `pip install ".[release]" && python scripts/release/build_binary.py
 Heavy test: `PYSPECTOR_TEST_BUILD_BINARY=1 pytest tests/unit/test_release_build_binary.py -k real`.
 
 ## Playbook
-`satori/playbooks/code/python/pyspector_v3.yml` (copy into the Satori playbooks repo). It installs from
-`releases/latest/download/pyspector-x86_64-unknown-linux-gnu.tar.gz`; see `satori/README.md`.
+`code/python/pyspector_v3.yml` in the `satorici/playbooks` repository. It installs from
+`releases/latest/download/pyspector-x86_64-unknown-linux-gnu.tar.gz`.
 Tests execute its shell against `simulate_release_server.py` (success, tampered checksum, missing asset,
 unsupported architecture, runtime selection).
 

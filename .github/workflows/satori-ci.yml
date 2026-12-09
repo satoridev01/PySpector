@@ -28,6 +28,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check out the production Satori playbook
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: satorici/playbooks
+          path: .dependencies/satori-playbooks
+          persist-credentials: false
       - uses: actions/setup-python@v7 # major version tag; first-party action
         with:
           python-version: ${{ matrix.python-version }}
@@ -46,4 +52,6 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel setuptools-rust
           python -m pip install ".[test]"
       - name: Unit tests
+        env:
+          PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector_v3.yml
         run: python -m pytest tests/unit -q -p no:cacheprovider

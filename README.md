@@ -543,7 +543,8 @@ curl --proto '=https' --tlsv1.2 -fsSL -O \
 sha256sum -c pyspector-x86_64-unknown-linux-gnu.tar.gz.sha256 && tar -xzf pyspector-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-The Satori playbook `satori/playbooks/code/python/pyspector_v3.yml` does exactly this and then runs the scan below.
+The production Satori playbook [`code/python/pyspector_v3.yml`](https://github.com/satorici/playbooks/blob/main/code/python/pyspector_v3.yml)
+does exactly this and then runs the scan below.
 Docker is needed for the default sandbox (see [Runtimes](#runtimes)).
 
 ### Verify and fix

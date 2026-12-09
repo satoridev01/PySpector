@@ -1217,7 +1217,10 @@ class TestCriterion07Holdout:
 # 8. the latest release installs and runs through pyspector_v3.yml
 # ============================================================================================
 
-PLAYBOOK = REPO / "satori" / "playbooks" / "code" / "python" / "pyspector_v3.yml"
+PLAYBOOK = Path(os.environ.get(
+    "PYSPECTOR_PLAYBOOK",
+    REPO.parent / "satori" / "playbooks" / "code" / "python" / "pyspector_v3.yml",
+))
 RELEASE_DIR = REPO / "scripts" / "release"
 LATEST_URL = "https://github.com/satoridev01/PySpector/releases/latest/download"
 TARGET = "x86_64-unknown-linux-gnu"

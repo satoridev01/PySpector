@@ -58,6 +58,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check out the production Satori playbook
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: satorici/playbooks
+          path: .dependencies/satori-playbooks
+          persist-credentials: false
       - uses: actions/setup-python@v7 # major version tag; first-party action
         with:
           python-version: "3.12"
@@ -73,6 +79,7 @@ jobs:
       - name: Run gates
         env:
           TAG: ${{ github.ref_name }}
+          PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector_v3.yml
         run: python scripts/release/gates.py --strict --tag "$TAG" --out gates.json
       - name: Keep gate results
         if: always()

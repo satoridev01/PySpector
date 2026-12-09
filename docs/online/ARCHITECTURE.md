@@ -111,7 +111,7 @@ corpus/regressions/benchmark.json   repository benchmark + derivation record (NO
 docs/online/                   this directory
 scripts/release/               build_binary.py gates.py sbom.py simulate_release_server.py
 packaging/                     PyInstaller spec, entry point, hooks
-satori/playbooks/code/python/pyspector_v3.yml   the Satori playbook (copied verbatim into the playbooks repo)
+../satori/playbooks/code/python/pyspector_v3.yml   the production Satori playbook (separate repository)
 .github/workflows/             satori-online-ci.yml, satori-online-release.yml
 tests/unit tests/integration tests/acceptance   flat pytest suites; tests/fixtures/apps/<framework>/<name>/ fixture apps
 ```
@@ -383,8 +383,8 @@ outcome events -> (unless `--no-evolve`) anonymise -> stage -> review -> promote
 integration, corpus, holdout, smoke) -> `build-linux-x86_64` (PyInstaller; CLI + Rust core + stable corpus + schemas;
 `pyspector --self-test`) -> `attest` (build provenance) -> `release`. Assets: `pyspector-<version>-x86_64-unknown-linux-gnu.tar.gz`,
 the unversioned alias `pyspector-x86_64-unknown-linux-gnu.tar.gz`, `.sha256` for each, CycloneDX SBOM, `manifest.json`.
-`satori-online-ci.yml` runs the unit suite on push/PR to `satori-online` only. `satori/playbooks/code/python/pyspector_v3.yml`
-(mirror of the Satori playbooks path `code/python/pyspector_v3.yml`; modelled on `jsspector.yml`): resolves
+`satori-online-ci.yml` runs the unit suite on push/PR to `satori-online` only. The production Satori playbook
+`code/python/pyspector_v3.yml` in `satorici/playbooks` (modelled on `jsspector.yml`) resolves
 `releases/latest/download/...` without the GitHub API, verifies the SHA-256 (`sha256sum -c`), installs to
 `$HOME/.pyspector/bin`, runs `pyspector scan . -f json --verify strict --fix --allow-incomplete` (Docker when `docker
 info` works, else disposable local mode inside a Satori/Docker container, else refusal with exit 2) and never mutates the
