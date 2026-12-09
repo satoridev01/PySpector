@@ -46,6 +46,7 @@ from test_fix_support import (
 
 OP = "ssrf-destination-policy"
 SAFE, GUARD, URLOPEN = op_mod.HELPER_SOURCE, op_mod.GUARD_SOURCE, op_mod.URLOPEN_SOURCE
+PINNED = op_mod.PINNED_SOURCE
 HOOK = '{"response": _pyspector_redirect_guard()}'
 
 
@@ -130,75 +131,75 @@ EXACT = [
     pytest.param(
         "import requests\n\n\ndef fetch(url):\n    return requests.get(url, timeout=3).text\n",
         "requests.get", None, {}, {},
-        build(REQ, 'def fetch(url):\n    return requests.get(_pyspector_safe_url(url), timeout=3, hooks=%s).text\n' % HOOK,
-              SAFE, GUARD),
+        build(REQ, 'def fetch(url):\n    return _pyspector_requests().get(_pyspector_safe_url(url), timeout=3, hooks=%s).text\n' % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-get-hook-appended"),
     pytest.param(
         "import requests\n\n\ndef push(url, body):\n    return requests.post(url, data=body)\n",
         "requests.post", None, {}, {},
-        build(REQ, 'def push(url, body):\n    return requests.post(_pyspector_safe_url(url), data=body, hooks=%s)\n' % HOOK,
-              SAFE, GUARD),
+        build(REQ, 'def push(url, body):\n    return _pyspector_requests().post(_pyspector_safe_url(url), data=body, hooks=%s)\n' % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-post"),
     pytest.param(
         "import requests\n\n\ndef fetch(url):\n    return requests.get(url=url)\n",
         "requests.get", None, {}, {"arg_index": None, "arg_keyword": "url"},
-        build(REQ, 'def fetch(url):\n    return requests.get(url=_pyspector_safe_url(url), hooks=%s)\n' % HOOK, SAFE, GUARD),
+        build(REQ, 'def fetch(url):\n    return _pyspector_requests().get(url=_pyspector_safe_url(url), hooks=%s)\n' % HOOK, SAFE, GUARD, PINNED),
         id="requests-url-keyword"),
     pytest.param(
         'import requests\n\n\ndef fetch(url):\n    return requests.request("GET", url, timeout=2)\n',
         "requests.request", None, {}, {"arg_index": 1},
-        build(REQ, 'def fetch(url):\n    return requests.request("GET", _pyspector_safe_url(url), timeout=2, hooks=%s)\n' % HOOK,
-              SAFE, GUARD),
+        build(REQ, 'def fetch(url):\n    return _pyspector_requests().request("GET", _pyspector_safe_url(url), timeout=2, hooks=%s)\n' % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-request-url-is-second"),
     pytest.param(
         "import requests\n\n\ndef fetch(url):\n    return requests.get(url, allow_redirects=False)\n",
         "requests.get", None, {}, {},
-        build(REQ, "def fetch(url):\n    return requests.get(_pyspector_safe_url(url), allow_redirects=False)\n", SAFE),
+        build(REQ, "def fetch(url):\n    return _pyspector_requests().get(_pyspector_safe_url(url), allow_redirects=False)\n", SAFE, PINNED),
         id="requests-no-redirects-no-guard"),
     pytest.param(
         "import requests\n\n\ndef fetch(url):\n    return requests.head(url)\n",
         "requests.head", None, {}, {},
-        build(REQ, "def fetch(url):\n    return requests.head(_pyspector_safe_url(url))\n", SAFE),
+        build(REQ, "def fetch(url):\n    return _pyspector_requests().head(_pyspector_safe_url(url))\n", SAFE, PINNED),
         id="requests-head-does-not-follow-by-default"),
     pytest.param(
         "from requests import get\n\n\ndef f(u):\n    return get(u)\n",
         "get", None, {}, {},
-        build("from requests import get\n", "def f(u):\n    return get(_pyspector_safe_url(u), hooks=%s)\n" % HOOK, SAFE, GUARD),
+        build("from requests import get\n", "def f(u):\n    return _pyspector_requests().get(_pyspector_safe_url(u), hooks=%s)\n" % HOOK, SAFE, GUARD, PINNED),
         id="requests-from-import"),
     pytest.param(
         "import requests as rq\n\n\ndef f(u):\n    return rq.get(u)\n",
         "rq.get", None, {}, {},
-        build("import requests as rq\n", "def f(u):\n    return rq.get(_pyspector_safe_url(u), hooks=%s)\n" % HOOK, SAFE, GUARD),
+        build("import requests as rq\n", "def f(u):\n    return _pyspector_requests().get(_pyspector_safe_url(u), hooks=%s)\n" % HOOK, SAFE, GUARD, PINNED),
         id="requests-aliased-module"),
     pytest.param(
         "import requests\n\n\ndef f(u):\n    return requests.get(\n        u,\n        timeout=3,\n    )\n",
         "requests.get", None, {}, {},
-        build(REQ, "def f(u):\n    return requests.get(\n        _pyspector_safe_url(u),\n        timeout=3,\n"
-                   "        hooks=%s,\n    )\n" % HOOK, SAFE, GUARD),
+        build(REQ, "def f(u):\n    return _pyspector_requests().get(\n        _pyspector_safe_url(u),\n        timeout=3,\n"
+                   "        hooks=%s,\n    )\n" % HOOK, SAFE, GUARD, PINNED),
         id="requests-multiline-trailing-comma"),
     pytest.param(
         "import requests\n\n\ndef f(u):\n    return requests.get(\n        u,\n        timeout=3\n    )\n",
         "requests.get", None, {}, {},
-        build(REQ, "def f(u):\n    return requests.get(\n        _pyspector_safe_url(u),\n        timeout=3,\n"
-                   "        hooks=%s\n    )\n" % HOOK, SAFE, GUARD),
+        build(REQ, "def f(u):\n    return _pyspector_requests().get(\n        _pyspector_safe_url(u),\n        timeout=3,\n"
+                   "        hooks=%s\n    )\n" % HOOK, SAFE, GUARD, PINNED),
         id="requests-multiline-no-trailing-comma"),
     pytest.param(
         "import requests\n\n\ndef f(u):\n    return requests.get(\n        u,\n    )\n",
         "requests.get", None, {}, {},
-        build(REQ, "def f(u):\n    return requests.get(\n        _pyspector_safe_url(u),\n"
-                   "        hooks=%s,\n    )\n" % HOOK, SAFE, GUARD),
+        build(REQ, "def f(u):\n    return _pyspector_requests().get(\n        _pyspector_safe_url(u),\n"
+                   "        hooks=%s,\n    )\n" % HOOK, SAFE, GUARD, PINNED),
         id="requests-multiline-single-argument"),
     pytest.param(
         "import requests\n\n\ndef f(u):\n    r = requests.get(u)  # fetch it\n    return r\n",
         "requests.get", None, {}, {},
-        build(REQ, "def f(u):\n    r = requests.get(_pyspector_safe_url(u), hooks=%s)  # fetch it\n    return r\n" % HOOK,
-              SAFE, GUARD),
+        build(REQ, "def f(u):\n    r = _pyspector_requests().get(_pyspector_safe_url(u), hooks=%s)  # fetch it\n    return r\n" % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-trailing-comment-preserved"),
     pytest.param(
         "import requests\n\n\nclass Fetcher:\n    async def go(self, u):\n        return requests.get(u)\n",
         "requests.get", None, {}, {},
-        build(REQ, "class Fetcher:\n    async def go(self, u):\n        return requests.get(_pyspector_safe_url(u), hooks=%s)\n" % HOOK,
-              SAFE, GUARD),
+        build(REQ, "class Fetcher:\n    async def go(self, u):\n        return _pyspector_requests().get(_pyspector_safe_url(u), hooks=%s)\n" % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-in-async-method"),
     pytest.param(
         "import requests\n\n\ndef f(host):\n    return requests.get('http://' + host)\n",
@@ -225,30 +226,30 @@ EXACT = [
     pytest.param(
         "import requests\n\n\ndef f(u):\n    return requests.get(u, allow_redirects=True)\n",
         "requests.get", None, {"redirects": "disable"}, {},
-        build(REQ, "def f(u):\n    return requests.get(_pyspector_safe_url(u), allow_redirects=False)\n", SAFE),
+        build(REQ, "def f(u):\n    return _pyspector_requests().get(_pyspector_safe_url(u), allow_redirects=False)\n", SAFE, PINNED),
         id="requests-redirects-disabled-replaces-true"),
     pytest.param(
         "import requests\n\n\ndef f(u):\n    return requests.get(u, timeout=1)\n",
         "requests.get", None, {"redirects": "disable"}, {},
-        build(REQ, "def f(u):\n    return requests.get(_pyspector_safe_url(u), timeout=1, allow_redirects=False)\n", SAFE),
+        build(REQ, "def f(u):\n    return _pyspector_requests().get(_pyspector_safe_url(u), timeout=1, allow_redirects=False)\n", SAFE, PINNED),
         id="requests-redirects-disabled-appended"),
     pytest.param(
         'import requests\n\n\ndef f(u):\n    label = "héllo"; r = requests.get(u)\n    return label, r\n',
         "requests.get", None, {}, {},
-        build(REQ, 'def f(u):\n    label = "héllo"; r = requests.get(_pyspector_safe_url(u), hooks=%s)\n    return label, r\n' % HOOK,
-              SAFE, GUARD),
+        build(REQ, 'def f(u):\n    label = "héllo"; r = _pyspector_requests().get(_pyspector_safe_url(u), hooks=%s)\n    return label, r\n' % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-non-ascii-before-call-on-the-line"),
     pytest.param(
         "import requests\n\n\ndef f(host):\n    return requests.get(f\"http://{host}/health\")\n",
         "requests.get", None, {}, {},
-        build(REQ, 'def f(host):\n    return requests.get(_pyspector_safe_url(f"http://{host}/health"), hooks=%s)\n' % HOOK,
-              SAFE, GUARD),
+        build(REQ, 'def f(host):\n    return _pyspector_requests().get(_pyspector_safe_url(f"http://{host}/health"), hooks=%s)\n' % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-fstring-authority"),
     pytest.param(
         'import requests\n\n\ndef f(host):\n    url = "https://" + host\n    return requests.get(url)\n',
         "requests.get", None, {}, {},
-        build(REQ, 'def f(host):\n    url = "https://" + host\n    return requests.get(_pyspector_safe_url(url), hooks=%s)\n' % HOOK,
-              SAFE, GUARD),
+        build(REQ, 'def f(host):\n    url = "https://" + host\n    return _pyspector_requests().get(_pyspector_safe_url(url), hooks=%s)\n' % HOOK,
+              SAFE, GUARD, PINNED),
         id="requests-url-resolved-through-assignment"),
     # urllib -------------------------------------------------------------------------------
     pytest.param(
@@ -358,7 +359,7 @@ def test_crlf_source_stays_crlf_including_the_injected_helpers():
     src = "import requests\r\n\r\n\r\ndef f(u):\r\n    return requests.get(u)  # keep\r\n"
     edit = fix(src, "requests.get")
     assert "\r\n" in edit.new_source and "\n" not in edit.new_source.replace("\r\n", "")
-    assert "requests.get(_pyspector_safe_url(u), hooks=" in edit.new_source and "# keep\r\n" in edit.new_source
+    assert "_pyspector_requests().get(_pyspector_safe_url(u), hooks=" in edit.new_source and "# keep\r\n" in edit.new_source
 
 
 def test_bom_source_keeps_its_bom_and_encoding():
@@ -387,7 +388,9 @@ def test_helpers_are_injected_once_and_idempotently():
     first = fix(src, "requests.get", "return requests.get(u)").new_source
     second = fix(first, "requests.get", "return requests.get(v)").new_source
     assert second.count("def _pyspector_safe_url(") == 1 and second.count("def _pyspector_redirect_guard(") == 1
-    assert "requests.get(_pyspector_safe_url(u)" in second and "requests.get(_pyspector_safe_url(v)" in second
+    assert second.count("def _pyspector_requests(") == 1
+    assert "_pyspector_requests().get(_pyspector_safe_url(u)" in second
+    assert "_pyspector_requests().get(_pyspector_safe_url(v)" in second
     assert ast.parse(second)
 
 
@@ -1284,3 +1287,135 @@ def test_real_scanner_private_default_is_refused(tmp_path_factory):
     assert found
     result = FixEngine().propose(root, found[0][1])
     assert isinstance(result, NoSafeFix) and "private destination" in result.reason
+
+
+# --------------------------------------------------------------------------------------------
+# requests under the public-address policy: connections pinned to the checked address
+# --------------------------------------------------------------------------------------------
+
+def test_pinned_helper_imports_only_the_stdlib_and_the_http_stack_the_call_already_used():
+    tree = ast.parse(PINNED)
+    assert isinstance(tree.body[0], ast.FunctionDef) and len(tree.body) == 1
+    assert "pyspector" not in PINNED.replace(op_mod.PINNED_NAME, "").replace(op_mod.HELPER_NAME, "")
+    imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    assert imported <= {"socket", "types", "requests", "urllib3"}, imported
+
+
+def test_allowlist_policy_keeps_the_plain_requests_call():
+    out = fix("import requests\n\n\ndef f(u):\n    return requests.get(u)\n", "requests.get", None,
+              {"allowed_hosts": ["api.example.com"]}).new_source
+    assert "_pyspector_requests" not in out and "requests.get(_pyspector_safe_url(u, allowed_hosts=" in out
+
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    hits: List[Tuple[str, str]] = []
+
+    def do_GET(self):  # noqa: N802 - http.server API
+        type(self).hits.append((self.path, self.headers.get("Host", "")))
+        body = b"internal-secret"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture()
+def loopback_server(monkeypatch):
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "NO_PROXY",
+                "no_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    _Recorder.hits = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def _scripted_resolver(monkeypatch, answers: Dict[str, List[str]]) -> List[str]:
+    """``getaddrinfo``: each listed name answers the next address of its script (the last one repeats);
+    numeric hosts resolve normally; every name lookup is recorded."""
+    real = socket.getaddrinfo
+    asked: List[str] = []
+
+    def resolve(host, port, *args, **kwargs):
+        if isinstance(host, bytes):
+            host = host.decode("ascii")
+        if host in answers:
+            asked.append(host)
+            script = answers[host]
+            ip = script.pop(0) if len(script) > 1 else script[0]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    return asked
+
+
+def test_dns_rebinding_after_the_check_reaches_the_internal_server_without_pinning(monkeypatch, loopback_server):
+    """The control: the previous shape (check, then requests resolves again) is defeated by rebinding."""
+    _scripted_resolver(monkeypatch, {"rebind.example": ["93.184.216.34", "127.0.0.1"]})
+    unpinned = load("import requests\n\n\n" + SAFE + "\n\ndef run(url):\n"
+                    "    return requests.get(_pyspector_safe_url(url), timeout=3).text\n")
+    assert unpinned["run"]("http://rebind.example:%d/secret" % loopback_server) == "internal-secret"
+    assert _Recorder.hits == [("/secret", "rebind.example:%d" % loopback_server)]
+
+
+def test_dns_rebinding_after_the_check_is_refused_by_the_pinned_connection(monkeypatch, loopback_server):
+    asked = _scripted_resolver(monkeypatch, {"rebind.example": ["93.184.216.34", "127.0.0.1"]})
+    _original, patched = pair("requests")
+    with pytest.raises(ValueError, match="non-public"):
+        patched["run"]("http://rebind.example:%d/secret" % loopback_server)
+    assert _Recorder.hits == [] and asked == ["rebind.example", "rebind.example"]
+
+
+def test_the_pinned_connection_goes_to_the_checked_address_and_keeps_the_host_name(monkeypatch, loopback_server):
+    """One lookup per connection, the socket goes to that address, the Host header keeps the name."""
+    asked = _scripted_resolver(monkeypatch, {"app.example": ["127.0.0.1"]})
+    _original, patched = pair("requests")
+    patched["_pyspector_safe_url"] = lambda url, *a, **k: url      # this test is about pinning, not the policy
+    assert patched["run"]("http://app.example:%d/data?x=1" % loopback_server) == "internal-secret"
+    assert _Recorder.hits == [("/data?x=1", "app.example:%d" % loopback_server)]
+    assert asked == ["app.example"]                                  # urllib3 connected to the literal address
+
+
+def test_https_pinning_keeps_the_host_name_for_tls(monkeypatch):
+    """The socket goes to the checked address; TLS (SNI and certificate matching) still gets the host name."""
+    import urllib3.connection
+
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_socket(connection):                       # no network: record where the socket would go
+        seen.append(("socket", type(connection).__name__, connection._dns_host))
+        return socket.socket()                         # never connected; closed by urllib3
+
+    def fake_wrap(*args, **kwargs):
+        seen.append(("tls", kwargs.get("server_hostname")))
+        raise Stop()
+
+    monkeypatch.setattr(urllib3.connection.HTTPConnection, "_new_conn", fake_socket)
+    monkeypatch.setattr(urllib3.connection, "_ssl_wrap_socket_and_match_hostname", fake_wrap)
+    _scripted_resolver(monkeypatch, {"secure.example": ["93.184.216.34"]})
+    _original, patched = pair("requests")
+    with pytest.raises(Stop):
+        patched["run"]("https://secure.example/x")
+    assert seen == [("socket", "PinnedHTTPSConnection", "93.184.216.34"), ("tls", "secure.example")]
+
+
+def test_pinned_api_keeps_the_requests_signatures_and_defaults(net):
+    ns = load("import requests\n\n\n" + SAFE + "\n\n" + PINNED)
+    api = ns["_pyspector_requests"]()
+    net.script["https://public.example/r"] = (302, {"Location": "https://public.example/final"}, b"")
+    assert api.head("https://public.example/r").status_code == 302          # head: no redirects by default
+    assert api.get("https://public.example/r").status_code == 200           # get: follows
+    assert api.get("https://public.example/q", {"a": "1"}).url == "https://public.example/q?a=1"   # params positional
+    assert api.post("https://public.example/p", "body").request.body == "body"                    # data positional
+    assert api.request("PUT", "https://public.example/u").request.method == "PUT"

@@ -57,9 +57,11 @@ that follows redirects while ``redirects="validate"``.
 
 Behavioural notes (also reported in ``Edit.notes``)
     * A refused destination raises ``ValueError`` from the call site (before any connection is made).
-    * The helper resolves the host before the request and the HTTP library resolves it again: a DNS
-      rebinding window remains between the two (no address pinning is performed - it cannot be done
-      portably without breaking TLS name verification).
+    * ``requests`` calls under the public-address policy go through ``_pyspector_requests()``: the same
+      functions as ``requests.api`` on a session whose urllib3 connections resolve the host once, check
+      every address and connect to the checked address (TLS keeps the host name for SNI and certificate
+      verification), so DNS rebinding has no window.  ``urllib``, ``httpx``, ``http.client`` and
+      ``aiohttp`` resolve the host again after the helper's check: a rebinding window remains there.
     * ``requests``/``urllib`` keep following redirects, but only to destinations the policy allows; a
       refused hop raises ``ValueError`` (``requests``) or is not followed (``urllib`` raises ``HTTPError``).
 """
@@ -82,6 +84,7 @@ OPERATOR_ID = "ssrf-destination-policy"
 HELPER_NAME = "_pyspector_safe_url"
 GUARD_NAME = "_pyspector_redirect_guard"
 URLOPEN_NAME = "_pyspector_urlopen"
+PINNED_NAME = "_pyspector_requests"
 
 DEFAULT_SCHEMES = ("https", "http")
 
@@ -200,6 +203,96 @@ URLOPEN_SOURCE = r'''def _pyspector_urlopen(url, *args, **kwargs):
         handlers.append(urllib.request.HTTPSHandler(context=context))
     return urllib.request.build_opener(*handlers).open(
         _pyspector_safe_url(url, allowed_hosts, schemes), *args, **kwargs)
+'''
+
+PINNED_SOURCE = r'''def _pyspector_requests():
+    """The ``requests`` functions (``get`` ... ``delete``, ``request``) on connections pinned to a checked address.
+
+    Every connection resolves its host once, refuses it unless every address passes the
+    ``_pyspector_safe_url`` public-address policy, and connects to that very address: the HTTP library
+    never resolves the name a second time, so DNS rebinding cannot swap in an internal address after the
+    check.  TLS still sends and verifies the host name.  Redirect hops use the same pinned connections.
+    A request sent through a proxy is resolved by the proxy.  Signatures and defaults are those of
+    ``requests.api`` (``head`` does not follow redirects unless asked to).
+    """
+    import socket
+    import types
+
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    def pinned_address(host, port):
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            raise ValueError("outbound host cannot be resolved")
+        if not infos:
+            raise ValueError("outbound host cannot be resolved")
+        for info in infos:
+            address = str(info[4][0])
+            _pyspector_safe_url("[%s]" % address if ":" in address else address, host_only=True)
+        return str(infos[0][4][0])
+
+    def new_conn(connection):
+        name = connection._dns_host
+        connection._dns_host = pinned_address(name, connection.port)
+        try:
+            return HTTPConnection._new_conn(connection)
+        finally:
+            connection._dns_host = name
+
+    class PinnedHTTPConnection(HTTPConnection):
+        def _new_conn(self):
+            return new_conn(self)
+
+    class PinnedHTTPSConnection(HTTPSConnection):
+        def _new_conn(self):
+            return new_conn(self)
+
+    class PinnedHTTPPool(HTTPConnectionPool):
+        ConnectionCls = PinnedHTTPConnection
+
+    class PinnedHTTPSPool(HTTPSConnectionPool):
+        ConnectionCls = PinnedHTTPSConnection
+
+    class PinnedAdapter(HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            HTTPAdapter.init_poolmanager(self, *args, **kwargs)
+            self.poolmanager.pool_classes_by_scheme = {"http": PinnedHTTPPool, "https": PinnedHTTPSPool}
+
+    def request(method, url, **kwargs):
+        with requests.Session() as session:
+            adapter = PinnedAdapter()
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            return session.request(method=method, url=url, **kwargs)
+
+    def get(url, params=None, **kwargs):
+        return request("get", url, params=params, **kwargs)
+
+    def options(url, **kwargs):
+        return request("options", url, **kwargs)
+
+    def head(url, **kwargs):
+        kwargs.setdefault("allow_redirects", False)
+        return request("head", url, **kwargs)
+
+    def post(url, data=None, json=None, **kwargs):
+        return request("post", url, data=data, json=json, **kwargs)
+
+    def put(url, data=None, **kwargs):
+        return request("put", url, data=data, **kwargs)
+
+    def patch(url, data=None, **kwargs):
+        return request("patch", url, data=data, **kwargs)
+
+    def delete(url, **kwargs):
+        return request("delete", url, **kwargs)
+
+    return types.SimpleNamespace(request=request, get=get, options=options, head=head, post=post, put=put,
+                                 patch=patch, delete=delete)
 '''
 
 # --------------------------------------------------------------------------------------------
@@ -830,10 +923,15 @@ class SsrfPolicyOperator(FixOperator):
 
         policy_args, policy_note = self._policy(info, params, schemes, quote, encoding)
         suffix = "".join(", %s=%s" % kv for kv in policy_args)
-        notes: List[str] = [policy_note,
-                            "a refused destination raises ValueError before any connection is made",
-                            "the host is resolved by the helper and again by the HTTP library: no address "
-                            "pinning, a DNS-rebinding window remains"]
+        public_policy = not any(key == "allowed_hosts" for key, _value in policy_args)
+        pin = spec.kind == "requests" and public_policy
+        notes: List[str] = [policy_note, "a refused destination raises ValueError before any connection is made"]
+        if pin:
+            notes.append("every connection (redirect hops included) goes to the address that was checked: the "
+                         "host is resolved once, so DNS rebinding cannot reach an internal address")
+        elif public_policy:
+            notes.append("the host is resolved by the helper and again by the HTTP library: no address "
+                         "pinning, a DNS-rebinding window remains")
         helpers: List[str] = []
         kws = cstutil.keyword_args(call)
         args = list(call.args)
@@ -879,6 +977,10 @@ class SsrfPolicyOperator(FixOperator):
                         args=append_keyword(new_call, "hooks", cst.parse_expression(guard)))
                     helpers = [GUARD_SOURCE, HELPER_SOURCE]
                     notes.append("every redirect hop is validated by a response hook before it is followed")
+                if pin:
+                    verb = (target.qname or "").rsplit(".", 1)[-1]
+                    new_call = new_call.with_changes(func=cst.parse_expression("%s().%s" % (PINNED_NAME, verb)))
+                    helpers = [PINNED_SOURCE] + helpers
             elif spec.kind == "aiohttp":
                 allow = kws.get("allow_redirects")
                 if allow is not None and _literal_false(allow[1]):
