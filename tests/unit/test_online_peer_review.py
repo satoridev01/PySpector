@@ -427,3 +427,86 @@ def test_rejected_fix_can_teach_the_reviewed_exploit_but_never_the_fix(tmp_path_
     assert result.evolution["candidates"] == 1 and result.evolution["staged"] == 1
     recipes = corpus_mod.load_corpus(corpus).all()
     assert len(recipes) == 1 and recipes[0].kind == "exploit"
+
+
+# ---- consistency: documented behavior, training projects, precedents ------------------------------------------
+
+def test_the_prompt_states_the_consistency_rules(checkout):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    for needle in ("`finding.poc.documented_usage`", "A fix that blocks the exploit but breaks that normal use is",
+                   "intentionally vulnerable or training project by the same rules",
+                   "`precedents` lists earlier reviews of this same finding"):
+        assert needle in bundle.prompt, needle
+    assert "precedents" not in bundle.evidence                         # none yet: nothing is invented
+
+
+def test_precedents_are_kept_per_repository_and_stable_finding_id(tmp_path, checkout):
+    store = PR.PrecedentStore(tmp_path / "precedents.json")
+    assert store.get("o/r", "pys1-x") == []
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    for decision in ("retry_fix", "publish_fixed", "publish_fixed", "publish_fixed"):
+        rejected = {"fix__status": "rejected", "fix__legitimate_behavior_preserved": False} \
+            if decision == "retry_fix" else {}
+        raw = normalize_controller_fields(verdict(bundle, decision=decision, **rejected), bundle, PeerReviewConfig(),
+                                          1.0)
+        store.put("o/r", "pys1-x", PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig())))
+    kept = store.get("o/r", "pys1-x")
+    assert len(kept) == PR.PrecedentStore.LIMIT and kept[-1]["decision"] == "publish_fixed"
+    assert kept[-1]["fix_diff_sha256"] == bundle.fix_diff_sha256 and kept[-1]["conclusion"] == "real and fixed"
+    assert store.get("o/other", "pys1-x") == [] and store.get("o/r", "") == []
+
+
+def test_precedent_agreement_prefers_the_same_fix():
+    precedents = [{"decision": "retry_fix", "fix_diff_sha256": "aa"}, {"decision": "publish_fixed", "fix_diff_sha256": "bb"}]
+    assert PR.precedent_agreement(precedents, "publish_fixed", "aa") == {
+        "previous_decision": "retry_fix", "same_fix": True, "agrees": False, "previous_reviewed_at": None}
+    assert PR.precedent_agreement(precedents, "publish_fixed", "cc")["same_fix"] is False
+    assert PR.precedent_agreement([], "publish_fixed", "aa") is None
+
+
+def test_a_later_pass_shows_the_reviewer_its_precedent_and_records_agreement(tmp_path, checkout):
+    store = PR.PrecedentStore(tmp_path / "precedents.json")
+    seen: List[Dict[str, Any]] = []
+
+    def reviewer(bundle):
+        seen.append(bundle.evidence)
+        first_pass = len(seen) == 1
+        over = {"fix__status": "rejected", "fix__legitimate_behavior_preserved": False} if first_pass else {}
+        raw = normalize_controller_fields(verdict(bundle, decision="retry_fix" if first_pass else "publish_fixed",
+                                                  **over), bundle, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    def document():
+        item = finding(checkout)
+        item["finding_id"] = "pys1-stable"
+        return {"issues": [item]}
+
+    first = document()
+    review_report(first, subject=checkout, repository="o/r", revision=REV, config=PeerReviewConfig(),
+                  reviewer=reviewer, precedents=store)
+    assert "precedents" not in seen[0] and "precedent" not in first["issues"][0]["peer_review"]
+    second = document()
+    review_report(second, subject=checkout, repository="o/r", revision=REV, config=PeerReviewConfig(),
+                  reviewer=reviewer, precedents=store)
+    assert seen[1]["precedents"][0]["decision"] == "retry_fix" and seen[1]["precedents"][0]["same_fix"] is True
+    assert second["issues"][0]["peer_review"]["precedent"] == {
+        "previous_decision": "retry_fix", "same_fix": True, "agrees": False,
+        "previous_reviewed_at": seen[1]["precedents"][0]["reviewed_at"]}
+
+
+def test_concurrent_workers_with_their_own_stores_do_not_lose_precedents(tmp_path, checkout):
+    """Each online worker builds its own store over the same file: no write may drop another's entry."""
+    import threading
+
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 1.0)
+    run = PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+    path = tmp_path / "precedents.json"
+    threads = [threading.Thread(target=lambda i=i: [PR.PrecedentStore(path).put("o/r%d" % i, "pys1-%d" % n, run)
+                                                     for n in range(5)]) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    stored = json.loads(path.read_text())
+    assert len(stored) == 40 and not list(tmp_path.glob("*.tmp"))

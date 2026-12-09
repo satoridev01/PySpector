@@ -1522,7 +1522,7 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     """Opus peer review of every verified finding (``online.peer_review``): each verdict (or error) is written
     into ``report.json`` and the findings it allows to publish into ``approved.json``.  Returns the reviewed
     document and the approved findings (``None`` when nothing was reviewed)."""
-    from pyspector.online.peer_review import ReviewCache, review_report
+    from pyspector.online.peer_review import PrecedentStore, ReviewCache, review_report
 
     reviewer = ctx.options.reviewer()
     if reviewer is None:
@@ -1542,7 +1542,7 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     summary = review_report(document, subject=checkout, repository=name, revision=result.revision or "unknown",
                             config=ctx.options.peer_review_config(), reviewer=reviewer,
                             cache=ReviewCache(ctx.run_dir.root / "peer-reviews.json"),
-                            bundles_dir=bundles_dir, cancelled=ctx.cancelled)
+                            bundles_dir=bundles_dir, cancelled=ctx.cancelled, precedents=PrecedentStore())
     result.peer_review = summary.counts()
     atomic_write_json(report_path, document)
     atomic_write_json(repo_dir / "approved.json", {"repository": name, "revision": result.revision,

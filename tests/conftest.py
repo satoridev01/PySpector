@@ -27,3 +27,10 @@ def _no_real_model_calls(monkeypatch):
     claude.reset_gate()
     yield
     claude.reset_gate()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_peer_precedents(tmp_path_factory, monkeypatch):
+    """Peer-review precedents (``online.peer_review.PrecedentStore``) default to ``~/.cache``: nothing a test runs
+    may write to the developer's home directory, so each test gets a temporary file instead."""
+    monkeypatch.setenv("PYSPECTOR_PEER_PRECEDENTS", str(tmp_path_factory.mktemp("precedents") / "peer-precedents.json"))

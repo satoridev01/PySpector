@@ -21,6 +21,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -28,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 POLICY = "pyspector-peer-review"
 DECISIONS = frozenset({"publish_fixed", "publish_unfixed", "retry_fix", "hold_inconclusive",
@@ -235,6 +236,19 @@ Rules:
   the exploit blocked, the controls preserved, the original restored and the exploit reproduced again). Such a fix
   needs no second dynamic run when source inspection supports the claimed cause and a small CWE-specific bypass
   matrix finds no bypass; otherwise reject it (retry_fix) or hold_inconclusive.
+- `finding.poc.documented_usage` (with `others`) is the application's own documented use of the attacked input (a
+  test, a form example, a schema example, a default), replayed as legitimate controls named `documented*` whose full
+  response the fix proof compared before and after the fix: `fix.outcome=proven` means that response did not
+  change. When none is listed, derive the input's normal use from the source contexts (templates, defaults,
+  docstrings) and check the fix keeps it working. A fix that blocks the exploit but breaks that normal use is
+  retry_fix.
+- `finding.poc` also gives the payload in words, the observed effect, the negative control and, where the sink runs
+  code, a harmless `id` demonstration; use them to read the attestation, not as a substitute for it.
+- Judge an intentionally vulnerable or training project by the same rules as any other: say so in `dissent` when it
+  matters, but it is never the reason for a different decision.
+- `precedents` lists earlier reviews of this same finding (by its stable finding id). For the same fix
+  (`same_fix=true`) keep the earlier decision unless the staged evidence differs; whenever your decision differs
+  from a precedent, name in `dissent` the staged evidence that differs.
 - A timeout or build failure is hold_inconclusive, never delete_false_positive.
 - delete_false_positive requires a concrete refutation and at least two independent negative controls.
 - Do not publish or mutate anything. Return only JSON matching the supplied schema.
@@ -326,7 +340,8 @@ def source_contexts(subject: Path, finding: Mapping[str, Any]) -> Tuple[List[Dic
 
 
 def prepare_review_bundle(*, subject: Path, repository: str, revision: str, finding: Mapping[str, Any],
-                          config: Optional[PeerReviewConfig] = None, root: Optional[Path] = None) -> ReviewBundle:
+                          config: Optional[PeerReviewConfig] = None, root: Optional[Path] = None,
+                          precedents: Optional[Sequence[Mapping[str, Any]]] = None) -> ReviewBundle:
     """Stage one finding.  ``root`` (optional, must not exist) receives ``evidence.json`` and ``prompt.md``."""
     fingerprint = finding.get("fingerprint")
     if not isinstance(fingerprint, str) or not fingerprint:
@@ -348,6 +363,9 @@ def prepare_review_bundle(*, subject: Path, repository: str, revision: str, find
         "finding_fingerprint": fingerprint, "fix_diff_sha256": fix_diff_sha256,
         "source_contexts": contexts, "source_context_omissions": omissions, "finding": selected,
     }
+    if precedents:
+        evidence["precedents"] = [dict(p, same_fix=bool(fix_diff_sha256 and p.get("fix_diff_sha256") == fix_diff_sha256))
+                                  for p in precedents]
     digest = sha256_of(evidence)
     bundle = ReviewBundle(repository=repository, revision=revision, fingerprint=fingerprint, artifact_sha256=digest,
                           fix_diff_sha256=fix_diff_sha256, evidence=evidence, prompt="", root=root)
@@ -528,13 +546,49 @@ def reviewed_finding(finding: Mapping[str, Any], verdict: PeerReviewVerdict) -> 
     return out
 
 
+_PATH_LOCKS: Dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Serialize the read-modify-write of one JSON file: across threads (one lock per path, shared by every
+    instance - the online workers each build their own cache objects) and across processes (an advisory lock on
+    ``<path>.lock`` where ``fcntl`` exists)."""
+    key = os.path.abspath(str(path))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        handle = None
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(key), exist_ok=True)
+            handle = open(key + ".lock", "a")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            if handle is not None:
+                handle.close()
+            handle = None
+        try:
+            yield
+        finally:
+            if handle is not None:
+                handle.close()
+
+
+def _write_json(path: Path, data: Any) -> None:
+    tmp = path.with_name("%s.%d.%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
 class ReviewCache:
     """Verdicts by evidence digest (a JSON file), so the same finding at the same revision is reviewed once.
     A cached verdict is accepted only when it validates again against the freshly staged evidence."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self.lock = threading.Lock()
 
     def _load(self) -> Dict[str, Any]:
         try:
@@ -544,7 +598,7 @@ class ReviewCache:
         return data if isinstance(data, dict) else {}
 
     def get(self, bundle: ReviewBundle, config: PeerReviewConfig) -> Optional[PeerReviewVerdict]:
-        with self.lock:
+        with _locked(self.path):
             entry = self._load().get(bundle.artifact_sha256)
         if not isinstance(entry, dict) or entry.get("policy") != POLICY:
             return None
@@ -556,16 +610,77 @@ class ReviewCache:
     def put(self, run: PeerReviewRun) -> None:
         if run.verdict is None:
             return
-        with self.lock:
+        with _locked(self.path):
             data = self._load()
             data[run.bundle.artifact_sha256] = {
                 "policy": POLICY, "repository": run.bundle.repository, "revision": run.bundle.revision,
                 "fingerprint": run.bundle.fingerprint, "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "elapsed_s": run.elapsed_s, "verdict": run.verdict.raw}
-            tmp = self.path.with_suffix(".tmp")
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(str(tmp), str(self.path))
+            _write_json(self.path, data)
+
+
+class PrecedentStore:
+    """Earlier verdicts by repository and stable finding id, across runs and state directories (a JSON file), so
+    the same finding - and the same fix of it - is not decided one way in one pass and the other way in the next
+    without the reviewer naming the evidence that differs.  Default location: ``$PYSPECTOR_PEER_PRECEDENTS``, else
+    ``~/.cache/pyspector/peer-precedents.json``."""
+
+    LIMIT = 3
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        default = os.environ.get("PYSPECTOR_PEER_PRECEDENTS") or os.path.join(
+            os.path.expanduser("~"), ".cache", "pyspector", "peer-precedents.json")
+        self.path = Path(path) if path is not None else Path(default)
+
+    @staticmethod
+    def key(repository: str, finding_id: str) -> str:
+        return "%s#%s" % (repository, finding_id)
+
+    def _load(self) -> Dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def get(self, repository: str, finding_id: str) -> List[Dict[str, Any]]:
+        if not finding_id:
+            return []
+        with _locked(self.path):
+            entries = self._load().get(self.key(repository, finding_id))
+        return [dict(e) for e in entries[-self.LIMIT:]] if isinstance(entries, list) else []
+
+    def put(self, repository: str, finding_id: str, run: PeerReviewRun) -> None:
+        if run.verdict is None or not finding_id:
+            return
+        raw = run.verdict.raw
+        reason = ""
+        for agent in raw.get("agents") or []:
+            if isinstance(agent, dict) and agent.get("conclusion"):
+                reason = str(agent["conclusion"])
+                break
+        entry = {"decision": run.verdict.decision, "fix_diff_sha256": run.bundle.fix_diff_sha256,
+                 "revision": run.bundle.revision, "reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                 "conclusion": reason[:600], "dissent": [str(d)[:300] for d in (raw.get("dissent") or [])][:3]}
+        with _locked(self.path):
+            data = self._load()
+            history = data.get(self.key(repository, finding_id))
+            history = history if isinstance(history, list) else []
+            history.append(entry)
+            data[self.key(repository, finding_id)] = history[-20:]
+            _write_json(self.path, data)
+
+
+def precedent_agreement(precedents: Sequence[Mapping[str, Any]], decision: str, fix_diff_sha256: Optional[str]
+                        ) -> Optional[Dict[str, Any]]:
+    """How a verdict relates to the latest precedent for the same fix (else the latest at all)."""
+    same = [p for p in precedents if fix_diff_sha256 and p.get("fix_diff_sha256") == fix_diff_sha256]
+    latest = (same or list(precedents))[-1:] if precedents else []
+    if not latest:
+        return None
+    previous = latest[0]
+    return {"previous_decision": previous.get("decision"), "same_fix": bool(same),
+            "agrees": previous.get("decision") == decision, "previous_reviewed_at": previous.get("reviewed_at")}
 
 
 Reviewer = Callable[[ReviewBundle], PeerReviewRun]
@@ -587,8 +702,8 @@ class ReviewSummary:
 
 def review_report(document: Dict[str, Any], *, subject: Path, repository: str, revision: str,
                   config: PeerReviewConfig, reviewer: Reviewer, cache: Optional[ReviewCache] = None,
-                  bundles_dir: Optional[Path] = None, cancelled: Callable[[], bool] = lambda: False
-                  ) -> ReviewSummary:
+                  bundles_dir: Optional[Path] = None, cancelled: Callable[[], bool] = lambda: False,
+                  precedents: Optional[PrecedentStore] = None) -> ReviewSummary:
     """Review every verified finding of a JSON v2 ``document`` (its ``issues``; mutated: each reviewed finding gets
     ``peer_review``, the verdict or the error) and collect the publishable findings."""
     summary = ReviewSummary()
@@ -602,9 +717,11 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
         root = None
         if bundles_dir is not None:
             root = bundles_dir / ("%d-%s" % (index + 1, str(finding.get("fingerprint") or "x")[:16]))
+        finding_id = str(finding.get("finding_id") or "")
+        earlier = precedents.get(repository, finding_id) if precedents is not None else []
         try:
             bundle = prepare_review_bundle(subject=subject, repository=repository, revision=revision,
-                                           finding=finding, config=config, root=root)
+                                           finding=finding, config=config, root=root, precedents=earlier)
         except (ValueError, OSError) as exc:
             summary.failed += 1
             finding["peer_review"] = {"error": "cannot stage the evidence: %s" % exc}
@@ -623,6 +740,11 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
             continue
         summary.decisions[run.verdict.decision] = summary.decisions.get(run.verdict.decision, 0) + 1
         finding["peer_review"] = dict(run.verdict.raw, cached=run.cached)
+        agreement = precedent_agreement(earlier, run.verdict.decision, bundle.fix_diff_sha256)
+        if agreement is not None:
+            finding["peer_review"]["precedent"] = agreement
+        if precedents is not None and not run.cached:
+            precedents.put(repository, finding_id, run)
         approved = reviewed_finding(finding, run.verdict)
         if approved is not None:
             summary.approved.append(approved)
@@ -631,6 +753,7 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
 
 __all__ = [
     "DECISIONS", "POLICY", "PUBLISHABLE", "PeerReviewConfig", "PeerReviewRun", "PeerReviewVerdict", "ReviewBundle",
-    "ReviewCache", "ReviewSummary", "normalize_controller_fields", "prepare_review_bundle", "review_prompt",
+    "PrecedentStore", "ReviewCache", "ReviewSummary", "normalize_controller_fields", "precedent_agreement",
+    "prepare_review_bundle", "review_prompt",
     "review_report", "reviewed_finding", "run_peer_review", "source_contexts", "validate_verdict", "verdict_schema",
 ]
