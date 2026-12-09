@@ -9,7 +9,6 @@ from pyspector.findings import catalog as cat
 from pyspector.findings.model import CAUSAL_FAMILIES, CLASSIFICATIONS
 
 RULES_DIR = Path(cat.__file__).resolve().parent.parent / "rules"
-DOC = Path(__file__).resolve().parents[2] / "docs" / "online" / "rule-classification.md"
 
 
 def _rule_and_sink_ids():
@@ -261,14 +260,3 @@ def test_normalize_framework_aliases():
     assert cat.normalize_framework(" ") is None
     assert cat.normalize_framework(None) is None
     assert cat.normalize_framework("tornado") == "tornado"
-
-
-# ---- documentation is generated from the catalog -------------------------------------------------
-
-def test_rule_classification_doc_is_in_sync_with_the_catalog():
-    if not DOC.exists():
-        pytest.skip("docs/ not available (installed package)")
-    text = DOC.read_text(encoding="utf-8")
-    assert cat.render_rule_classification_markdown() in text
-    for entry in cat.load_catalog().values():
-        assert "| %s |" % entry.id in text

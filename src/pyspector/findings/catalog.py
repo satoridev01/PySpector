@@ -277,25 +277,3 @@ def coverage_report(
         if not entry.sink_family:
             report.invalid.append("%s: empty sink_family" % rid)
     return report
-
-
-# --------------------------------------------------------------------------------------------
-# Documentation
-# --------------------------------------------------------------------------------------------
-
-def render_rule_classification_markdown(catalog: Optional[Dict[str, CatalogEntry]] = None) -> str:
-    """Markdown table of every catalog entry (the body of ``docs/online/rule-classification.md``)."""
-    cat = catalog if catalog is not None else load_catalog()
-    by_class: Dict[str, int] = {}
-    for e in cat.values():
-        by_class[e.classification] = by_class.get(e.classification, 0) + 1
-    lines = [
-        "| id | family | sink family | classification | verifier | reason |",
-        "|---|---|---|---|---|---|",
-    ]
-    for e in cat.values():
-        lines.append("| %s | %s | %s | %s | %s | %s |" % (
-            e.id, e.family, e.sink_family, e.classification, e.verifier or "-",
-            e.reason.replace("|", "/")))
-    summary = ", ".join("%d %s" % (n, c) for c, n in sorted(by_class.items()))
-    return "%d entries: %s.\n\n%s\n" % (len(cat), summary, "\n".join(lines))

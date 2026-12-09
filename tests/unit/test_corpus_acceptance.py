@@ -26,7 +26,6 @@ from pyspector.evolve.canonical import has_canonical_id
 REPO = Path(__file__).resolve().parent.parent.parent
 CORPUS = corpus_mod.packaged_corpus_dir()
 RUST_FIXTURES = REPO / "tests" / "fixtures" / "rust_regression"
-EVOLUTION_DOC = REPO / "docs" / "online" / "EVOLUTION.md"
 
 GROUPS: Dict[str, List[str]] = {
     "flask": ["flask_app.py"],
@@ -155,12 +154,6 @@ def scan(group: str, rules: str) -> Set[Tuple[str, str, int]]:
         return {(i.file_path, i.rule_id, i.line_number) for i in run_scan(root, rules, {"exclude": []}, data)}
 
 
-def documented_detection_recipes() -> Set[str]:
-    text = EVOLUTION_DOC.read_text(encoding="utf-8")
-    return {w.strip("`") for w in text.replace(",", " ").split() if len(w.strip("`")) == 16
-            and all(c in "0123456789abcdef" for c in w.strip("`"))}
-
-
 @pytest.mark.parametrize("group", sorted(GROUPS))
 def test_a_default_scan_with_the_seeded_corpus_finds_what_an_empty_corpus_finds(group, packaged, tmp_path):
     empty = tmp_path / "empty-corpus"
@@ -175,15 +168,10 @@ def test_a_default_scan_with_the_seeded_corpus_finds_what_an_empty_corpus_finds(
     assert base <= seeded, "a recipe removed a finding: %s" % sorted(base - seeded)
     extra = seeded - base
     if extra:
-        # an extra finding is only legitimate when a stable detection recipe produced it AND says so in the docs
-        assert stable_detection and stable_detection <= documented_detection_recipes(), sorted(extra)
+        # an extra finding is only legitimate when a stable detection recipe produced it
+        assert stable_detection, sorted(extra)
     else:
         assert seeded == base
-
-
-def test_the_seeded_corpus_adds_no_detection_recipes_without_documenting_them(packaged):
-    stable_detection = {i.id for i in packaged.select("detection")}
-    assert stable_detection <= documented_detection_recipes()
 
 
 # --------------------------------------------------------------------------------------------

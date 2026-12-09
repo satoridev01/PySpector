@@ -135,13 +135,6 @@ class TestCriterion01RuleCoverage:
         for rule_id in ("G101", "G110", "HASH807", "TLS001"):
             assert cat.classify(rule_id).classification == "static-only", rule_id
 
-    def test_the_documentation_table_is_generated_from_the_catalog(self):
-        cat = self.catalog_module()
-        doc = (REPO / "docs" / "online" / "rule-classification.md").read_text(encoding="utf-8")
-        assert cat.render_rule_classification_markdown() in doc, "docs/online/rule-classification.md is stale"
-        for entry in cat.load_catalog().values():
-            assert "| %s | %s |" % (entry.id, entry.family) in doc, entry.id
-
     def test_control_a_catalog_with_a_gap_is_rejected(self):
         """The coverage check can fail: drop an entry / name a bogus verifier / drop a reason."""
         cat = self.catalog_module()
@@ -1636,7 +1629,7 @@ class TestCriterion09JsonConsumers:
 CUSTOM_PATHS = [
     "src/pyspector/online", "src/pyspector/verify", "src/pyspector/fix", "src/pyspector/evolve",
     "src/pyspector/findings", "src/pyspector/schemas", "src/pyspector/corpus", "src/pyspector/telemetry.py",
-    "docs/online", "tests/acceptance", "tests/integration", "scripts/release", "packaging", "satori",
+    "tests/acceptance", "tests/integration", "scripts/release", "packaging", "satori",
     ".github/workflows/satori-release.yml", ".github/workflows/satori-ci.yml", "PLAN.txt",
     "corpus/regressions",
 ]

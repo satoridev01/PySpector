@@ -598,7 +598,7 @@ The JSON report is **v2: purely additive**. `{"summary": {"issue_count": N}, "is
 `verified` always means causal proof (the malicious input produced the effect, the negative control did not, the planned
 sink was observed with this run's canary); an HTTP 4xx/5xx alone is never proof, and infrastructure trouble is
 `inconclusive`, never a security result. Static-only findings (embedded secrets, weak crypto, dependency advisories,
-configuration smells) are never claimed exploitable. Full field reference: [docs/online/USER_GUIDE.md](docs/online/USER_GUIDE.md).
+configuration smells) are never claimed exploitable.
 
 ### Runtimes
 
@@ -621,7 +621,7 @@ PYSPECTOR_DISPOSABLE=1 pyspector online --repos repos.txt --local-only --runtime
 
 `pyspector online` discovers recently pushed Python repositories (needs `GITHUB_TOKEN`/`GH_TOKEN` for a useful rate
 limit), clones the pinned commit, scans, verifies, fixes and keeps all private evidence under `--state-dir`. Unless
-`--no-evolve` is given it anonymises successful runs into recipe candidates. See [docs/online/ONLINE.md](docs/online/ONLINE.md).
+`--no-evolve` is given it anonymises successful runs into recipe candidates. `pyspector online --help` lists every option.
 
 ### Recipes
 
@@ -640,7 +640,6 @@ pyspector recipes stage|review|promote|publish ...   # the maintainer promotion 
 
 Satori jobs only *consume* stable recipes. Evolution runs from a trusted checkout and may only commit recipe files under
 `src/pyspector/corpus/` to `satori` (branch lease and promotion attestation required; `main` is never touched).
-Details: [docs/online/EVOLUTION.md](docs/online/EVOLUTION.md).
 
 ### Safety model
 
@@ -653,10 +652,3 @@ Details: [docs/online/EVOLUTION.md](docs/online/EVOLUTION.md).
   GitHub discovery calls of `pyspector online`.
 * **Self-modification is impossible by construction:** recipes can only choose and parameterise operators; scanner code
   and compiled operators are human-reviewed; automated pushes are limited to validated recipe files.
-
-### Documentation
-
-[ARCHITECTURE](docs/online/ARCHITECTURE.md) (contract) · [USER_GUIDE](docs/online/USER_GUIDE.md) ·
-[ONLINE](docs/online/ONLINE.md) · [EVOLUTION](docs/online/EVOLUTION.md) · [RELEASE](docs/online/RELEASE.md) ·
-[ACCEPTANCE](docs/online/ACCEPTANCE.md) (PLAN criterion to test) · [rule classification](docs/online/rule-classification.md) ·
-[request sources](docs/online/SOURCES.md) · [STATUS](docs/online/STATUS.md)

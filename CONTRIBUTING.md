@@ -188,7 +188,7 @@ We'll review your contribution as soon as we can. Thank you again for considerin
 ## 🧪 Testing the `satori` additions
 
 This section only applies to the long-lived `satori` branch (PySpector Online: runtime verification, fixes and
-recipe evolution; see `docs/online/`). The upstream instructions above are unchanged and the upstream unit tests still
+recipe evolution). The upstream instructions above are unchanged and the upstream unit tests still
 run the same way. `pytest` is the runner for the new suites (`pip install pytest jsonschema libcst flask fastapi
 starlette uvicorn django djangorestframework aiohttp httpx beautifulsoup4 pyyaml` next to the project's own
 requirements; `pip install -e . --no-build-isolation` rebuilds the Rust core after changing `src/pyspector/_rust_core`).
@@ -197,7 +197,7 @@ requirements; `pip install -e . --no-build-isolation` rebuilds the Rust core aft
 |---|---|---|---|
 | unit (offline, includes the upstream tests) | `python -m pytest tests/unit -q -p no:cacheprovider` | nothing external | 2-3 min |
 | integration (real sandbox, real CLI, real fixes) | `PYSPECTOR_DISPOSABLE=1 python -m pytest tests/integration -q -p no:cacheprovider` | local runtime (loopback only); Docker tests skip without a daemon | several min |
-| acceptance (one executed check per `PLAN.txt` criterion) | `python -m pytest tests/acceptance -q -p no:cacheprovider` | git, bash, curl; sets `PYSPECTOR_DISPOSABLE=1` itself | see `docs/online/ACCEPTANCE.md` |
+| acceptance (one executed check per `PLAN.txt` criterion) | `python -m pytest tests/acceptance -q -p no:cacheprovider` | git, bash, curl; sets `PYSPECTOR_DISPOSABLE=1` itself | several min |
 
 * **Disposable environment.** Tests that run fixture applications use the *local* sandbox, which refuses to run unless
   `PYSPECTOR_DISPOSABLE=1` (or `/.dockerenv`). Set it only in a throw-away container, VM or CI job; the integration
@@ -217,4 +217,4 @@ requirements; `pip install -e . --no-build-isolation` rebuilds the Rust core aft
 * **Python 3.9.** Source under `src/` must stay Python 3.9 compatible (`from __future__ import annotations`, no `match`,
   no `X | Y` at runtime) and importable on Windows; the probe runtime shipped into sandboxes is stdlib-only.
 * **Corpus.** Recipes under `src/pyspector/corpus/` are data, not code, and are normally changed only by the guarded
-  promotion workflow (`docs/online/EVOLUTION.md`); scanner code and compiled operators change through reviewed PRs.
+  promotion workflow (`pyspector recipes stage|review|promote|publish`); scanner code and compiled operators change through reviewed PRs.
