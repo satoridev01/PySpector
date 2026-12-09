@@ -196,6 +196,24 @@ def test_benign_status_comes_from_the_legitimate_control_after_the_fix(project, 
     assert result.benign_status == 302
 
 
+def test_fix_cannot_turn_a_successful_legitimate_control_into_a_refusal(project, tmp_path):
+    class StatusChangingRunner(FakeRunner):
+        def run(self, tree, plan, descriptor):
+            outcome = super().run(tree, plan, descriptor)
+            if len(self.calls) == 2:
+                legitimate = next(c for c in outcome.controls if c.kind == "legitimate")
+                legitimate.status = 422
+                legitimate.passed = False
+                legitimate.detail = "unexpected status 422"
+            return outcome
+
+    result, _ = prove(project, tmp_path, StatusChangingRunner())
+
+    assert result.outcome == "regressed"
+    assert "changed HTTP status after the fix (200 to 422)" in result.reason
+    assert result.steps[-1].name == "controls-preserved" and not result.steps[-1].passed
+
+
 # -- failures --------------------------------------------------------------------------------
 
 def test_exploit_not_blocked_is_unproven(project, tmp_path):

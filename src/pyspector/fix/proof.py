@@ -164,6 +164,8 @@ def prove_fix(
                     raise _Failed("unproven", "controls misbehave on the vulnerable tree: %s" % err)
                 state["fingerprints"] = {c.name: c.fingerprint for c in out.controls
                                          if c.kind == "legitimate" and getattr(c, "fingerprint", None)}
+                state["statuses"] = {c.name: c.status for c in out.controls
+                                     if c.kind == "legitimate" and isinstance(c.status, int)}
                 return "effect reproduced; controls behave", {"sink_observed": out.sink_observed,
                                                               "controls": len(out.controls)}
 
@@ -226,12 +228,18 @@ def prove_fix(
                     raise _Failed("regressed", "controls broke after the fix: %s" % err,
                                   {"controls": [c.to_dict() for c in out.controls]})
                 before = state.get("fingerprints") or {}
+                statuses = state.get("statuses") or {}
                 for c in out.controls:
                     was = before.get(c.name) if c.kind == "legitimate" else None
                     now = getattr(c, "fingerprint", None)
                     if was and now and was != now:
                         raise _Failed("regressed", "the legitimate control %r answers differently after the fix "
                                       "(status/content type/body changed)" % c.name,
+                                      {"controls": [x.to_dict() for x in out.controls]})
+                    old_status = statuses.get(c.name) if c.kind == "legitimate" else None
+                    if isinstance(old_status, int) and isinstance(c.status, int) and old_status != c.status:
+                        raise _Failed("regressed", "the legitimate control %r changed HTTP status after the fix "
+                                      "(%d to %d)" % (c.name, old_status, c.status),
                                       {"controls": [x.to_dict() for x in out.controls]})
                 legit = [c for c in out.controls if c.kind == "legitimate" and c.status is not None]
                 if legit:
