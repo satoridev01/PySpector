@@ -1046,13 +1046,20 @@ class VerificationEngine:
             response = running.request(plan.request)
         authenticated = bool(session and (session.cookies or set(session.headers) - {"Host"} - set(
             k for k in session.headers if k.lower().startswith("x-"))))
+        signin = ""
         if not authenticated and is_auth_challenge(response.status, response.headers):
             # the route wants a logged-in visitor: register and log in a sandbox-only account through the app's
             # own routes, keep the login steps in the plan (the fix proof replays them) and send it again
             steps = login_steps(app)
             host = {k: v for k, v in (session.headers if session else {}).items() if k == "Host"}
             steps = [apply_session(step, Session(headers=host)) for step in steps]
-            minted = self._run_setup(steps, running) if steps else None
+            trace: List[str] = []
+            minted = self._run_setup(steps, running, trace) if steps else None
+            self.events.emit("verify.signin", route=plan.request.path, signed_in=bool(minted), steps=trace)
+            if not minted:
+                # why the visitor stays anonymous: the next improvement needs what the app answered
+                signin = ("signing in as a sandbox-only user failed (%s); " % "; ".join(trace) if trace
+                          else "the app has no login route the sandbox could use; ")
             if minted:
                 session = minted
                 plan.setup = list(plan.setup) + steps
@@ -1090,7 +1097,7 @@ class VerificationEngine:
             error=response.error, recipe_id=plan.recipes[0] if plan.recipes else None,
             request="%s %s (%s)" % (plan.request.method, plan.request.path, plan.request.encoding),
             carries_canary=bool(observation and observation.matched_planned_sink and observation.carries_canary),
-            detail=("authenticated as a sandbox-only user; " if authenticated else "") + _short(
+            detail=("authenticated as a sandbox-only user; " if authenticated else signin) + _short(
                 getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
             body_excerpt=_error_excerpt(response), authenticated=bool(authenticated),
         )
@@ -1121,8 +1128,10 @@ class VerificationEngine:
         except Exception:
             return True   # cannot judge: the proof must not call the exploit blocked
 
-    def _run_setup(self, steps: Sequence[RequestSpec], running: RunningApp) -> Session:
-        """Send the plan's setup requests in order, carrying the session each one hands out to the next."""
+    def _run_setup(self, steps: Sequence[RequestSpec], running: RunningApp,
+                   trace: Optional[List[str]] = None) -> Session:
+        """Send the plan's setup requests in order, carrying the session each one hands out to the next; ``trace``
+        receives what the app answered to each one (``POST /auth/login -> 401: {"detail": ...}``)."""
         session = Session()
         for step in steps:
             self._check_cancelled()
@@ -1135,9 +1144,15 @@ class VerificationEngine:
                     field, token = csrf_token(page, session)
                     if token:
                         step = with_csrf(step, field or "csrfmiddlewaretoken", token)
-                session.merge(capture(running.request(apply_session(step, session))))
-            except Exception:
-                pass
+                answer = running.request(apply_session(step, session))
+                session.merge(capture(answer))
+                if trace is not None:
+                    refused = _error_excerpt(answer, 120)
+                    trace.append("%s %s -> %s%s" % (step.method.upper(), step.path, answer.status,
+                                                    ": " + refused if refused else ""))
+            except Exception as exc:  # noqa: BLE001 - one failing setup request leaves the session as it is
+                if trace is not None:
+                    trace.append("%s %s -> %s" % (step.method.upper(), step.path, type(exc).__name__))
         return session
 
     @staticmethod

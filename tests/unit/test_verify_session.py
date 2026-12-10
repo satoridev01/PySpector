@@ -62,6 +62,22 @@ def test_the_engine_logs_in_and_replays_the_request_when_the_route_wants_a_sessi
     assert plan.controls[0].request.headers["Authorization"].startswith("Bearer ")
 
 
+def test_what_the_app_answered_to_each_sign_in_request_is_kept():
+    from pyspector.verify.engine import VerificationEngine
+
+    class App:
+        def request(self, spec):
+            if spec.path == "/register":
+                return response(201, {"id": 1})
+            return response(401, {"detail": "Not authenticated"})          # as the run's apps answered
+
+    trace = []
+    steps = [RequestSpec(method="POST", path="/register"), RequestSpec(method="POST", path="/login")]
+    session = VerificationEngine(Path("."))._run_setup(steps, App(), trace)
+    assert not session
+    assert trace == ["POST /register -> 201", 'POST /login -> 401: {"detail": "Not authenticated"}']
+
+
 def test_a_refused_host_is_recognised():
     from pyspector.verify.session import host_refused
 
