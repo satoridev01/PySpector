@@ -740,6 +740,27 @@ def test_cleanup_stale_only_touches_old_labelled_pyspector_resources() -> None:
     assert all(any("label=pyspector" in a for a in c) for c in fake.calls if c[1] in ("ps",) or c[1:3] in (["network", "ls"], ["image", "ls"]))
 
 
+def test_cleanup_stale_removes_a_recent_container_that_never_ran() -> None:
+    """A container created and never started (a start that failed half-way) keeps its image from being removed: it
+    goes after minutes; a running one keeps the long grace that protects other live runs."""
+    fake = FakeDocker()
+    now = 1_700_000_000.0
+    recent = "2023-11-14T21:33:20Z"           # 20 minutes before ``now``
+    lab = {"pyspector.run": "r1"}
+    fake.table = {
+        "container": {
+            "c-created": {"Name": "/pyspector-oracle-r1", "Created": recent, "Config": {"Labels": lab},
+                          "State": {"Status": "created"}},
+            "c-running": {"Name": "/pyspector-app-r1", "Created": recent, "Config": {"Labels": lab},
+                          "State": {"Status": "running"}},
+        },
+        "network": {}, "image": {},
+    }
+    removed = cleanup_stale(6 * 3600, DockerCLI(runner=fake, env={}), now=now)
+    assert removed["containers"] == ["pyspector-oracle-r1"]
+    assert [c[-1] for c in fake.calls if c[1] == "rm"] == ["c-created"]
+
+
 def test_parse_docker_time() -> None:
     assert docker_mod.parse_docker_time("1970-01-01T00:00:10Z") == 10.0
     assert docker_mod.parse_docker_time("1970-01-01T01:00:00+01:00") == 0.0

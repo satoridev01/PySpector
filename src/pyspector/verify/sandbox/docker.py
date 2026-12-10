@@ -692,10 +692,12 @@ def parse_docker_time(value: str) -> Optional[float]:
 
 
 def cleanup_stale(older_than_s: float = 6 * 3600, cli: Optional[DockerCLI] = None,
-                  now: Optional[float] = None) -> Dict[str, List[str]]:
+                  now: Optional[float] = None, idle_after_s: float = 15 * 60) -> Dict[str, List[str]]:
     """Remove ``pyspector-*`` containers, networks and probe images carrying the ``pyspector.run``
-    label that are older than ``older_than_s``.  Nothing without both the name prefix and the label
-    is ever touched; the cached ``pyspector-verify``/``pyspector-oracle`` images are kept."""
+    label that are older than ``older_than_s``; a container that is not running (created and never started, or
+    stopped) goes after ``idle_after_s`` - a live sandbox starts its containers as soon as it creates them, and a
+    left-over one keeps its image from being removed.  Nothing without both the name prefix and the label is ever
+    touched."""
     cli = cli or DockerCLI()
     now = time.time() if now is None else now
     removed: Dict[str, List[str]] = {"containers": [], "networks": [], "images": []}
@@ -710,7 +712,10 @@ def cleanup_stale(older_than_s: float = 6 * 3600, cli: Optional[DockerCLI] = Non
             continue
         name = str(info.get("Name", "")).lstrip("/")
         labels = (info.get("Config") or {}).get("Labels") or {}
-        if name.startswith("pyspector-") and RUN_LABEL in labels and old(info.get("Created")):
+        state = str(((info.get("State") or {}).get("Status")) or "")
+        created = parse_docker_time(str(info.get("Created") or ""))
+        idle = state in ("created", "exited", "dead") and created is not None and now - created >= idle_after_s
+        if name.startswith("pyspector-") and RUN_LABEL in labels and (old(info.get("Created")) or idle):
             if cli.run(["rm", "-f", "--volumes", cid], timeout=60, check=False).returncode == 0:
                 removed["containers"].append(name)
     for nid in cli.run(["network", "ls", "-q", "--no-trunc", "--filter", "label=" + RUN_LABEL], timeout=30, check=False).out.split():
