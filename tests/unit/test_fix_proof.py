@@ -294,6 +294,7 @@ def test_failing_tests_regress(project, tmp_path):
     (["tests/test_api.py::test_traversal_returns_secret"], True),
     (["tests/test_api.py::test_traversal_is_blocked"], False),                 # a protection the fix must keep
     (["tests/test_payloads.py::test_reads", "tests/test_api.py::test_list_files"], False),   # a normal test too
+    (["test_plugins.py::test_the_project_also_loads_sqlite_on_purpose"], False),  # normal use of sqlite3
     ([], False),
 ])
 def test_only_tests_that_assert_the_vulnerability_may_fail_after_the_fix(project, tmp_path, failed, excused):
