@@ -430,3 +430,21 @@ def test_every_setting_a_length_rule_names_gets_a_value_and_passwords_keep_the_s
     longer = {n: kind[2:] for n, _l, kind in missing_settings("ValueError: OPS_PASSWORD must be at least 40 characters",
                                                                  None)}
     assert len(longer["OPS_PASSWORD"]) >= 40
+
+
+@pytest.mark.parametrize("detail,name", [
+    ('    raise SettingsError("Set RESEARCH_DATABASE_URL")\napp.settings.SettingsError: Set RESEARCH_DATABASE_URL',
+     "RESEARCH_DATABASE_URL"),
+    ("RuntimeError: Set SESSION_SECRET to at least 32 random characters before starting", "SESSION_SECRET"),
+])
+def test_an_imperative_naming_the_setting_is_a_missing_setting(detail, name):
+    assert [n for n, _literal, _kind in missing_settings(detail, None)] == [name]
+
+
+def test_a_sentence_starting_with_set_is_not_a_setting():
+    assert missing_settings("Settings ready. Set up done; please Set the value", None) == []
+
+
+def test_a_database_url_setting_gets_a_database_the_sandbox_has():
+    assert value_for("RESEARCH_DATABASE_URL") == value_for("APP_DB_URI") == "sqlite:////tmp/pyspector.db"
+    assert value_for("CALLBACK_URL") == "http://localhost:9"

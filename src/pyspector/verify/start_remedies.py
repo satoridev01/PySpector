@@ -155,6 +155,8 @@ _AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|/|(?i:and|or|y|e|und|
                        r"(?i:characters|chars|caracteres|zeichen|caract\u00e8res|bytes|letters)")
 _FERNET = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must be|should be|is not|isn't|debe ser|n'est pas)\b[^\n]{0,40}?"
                      r"(?i:fernet)")
+#: An imperative naming the setting: ``Set RESEARCH_DATABASE_URL``, ``Set SESSION_SECRET to at least 32 ...``.
+_SET_IMPERATIVE = re.compile(r"(?:^|[:\"'(]\s*|\.\s+)Set ([A-Z][A-Z0-9_]{2,80})\b(?!\w)", re.M)
 _NOT_SET = re.compile(
     r"(?:setting|set|provide|define|export) (?:the )?[`'\"]?([A-Z][A-Z0-9_]{2,80})[`'\"]? (?:environment|env) "
     r"var(?:iable)?|"
@@ -257,6 +259,8 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
         return "redis://redis:6379/0" if upper.endswith(("_URL", "_URI", "_DSN")) else "redis"
     if "email" in lowered or upper.endswith("EMAIL"):
         return "pyspector@example.com"
+    if re.search(r"(?:DATABASE|(?:^|_)DB)\w*_(?:URL|URI|DSN)$|^DATABASE_URL$", upper):
+        return "sqlite:////tmp/pyspector.db"          # a database the sandbox always has (/tmp is writable)
     if re.search(r"_(?:URL|URI|ENDPOINT|DSN)$", upper) or "url" in lowered or "dsn" in lowered:
         return "http://localhost:9"
     if re.search(r"_(?:HOST|HOSTNAME|SERVER|ADDR|ADDRESS)$", upper):
@@ -339,6 +343,9 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             overrides[name] = long_value(int(minimum), name)
     for name in _FERNET.findall(text):
         overrides[name] = fernet_key(name)
+    for name in _SET_IMPERATIVE.findall(text):
+        if name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
+            found.setdefault(name, (False, None))
     for match in _NOT_SET.finditer(text):
         name = next((g for g in match.groups() if g), None)
         if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
