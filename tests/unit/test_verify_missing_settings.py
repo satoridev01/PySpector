@@ -400,3 +400,22 @@ def test_a_directory_the_app_serves_but_the_repository_lacks_is_mounted_empty(tm
     assert new.writable_dirs == ["web/dist"]
     assert remedy(launch, "RuntimeError: Directory '/srv/elsewhere' does not exist", root=tmp_path) is None or \
         remedy(launch, "RuntimeError: Directory '/srv/elsewhere' does not exist", root=tmp_path)[1] != "missing-dir"
+
+
+def test_a_setting_present_but_empty_is_still_missing(tmp_path):
+    launch = LaunchSpec(command=["uvicorn", "main:app"], env={"DATA_KEY": "", "MODE": "x"})
+    new, kind, _note = remedy(launch, "RuntimeError: DATA_KEY must be set when DEV_MODE=false", root=tmp_path)
+    assert kind == "missing-env" and new.env["DATA_KEY"] and new.env["MODE"] == "x"
+
+
+@pytest.mark.parametrize("message", [
+    "app.db.session.SchemaRevisionError: Database schema is not initialized: alembic_version is missing.",
+    "SchemaOutOfDateError: Database schema is at no revision, code expects ['c1c5']",
+    "RuntimeError: Target database is not up to date.",
+])
+def test_a_schema_revision_check_runs_the_projects_migrations(tmp_path, message):
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "alembic.ini").write_text("[alembic]\nscript_location = migrations\n")
+    launch = LaunchSpec(command=["uvicorn", "main:app"], workdir="api")
+    new, kind, _note = remedy(launch, message + "\nERROR:    Application startup failed. Exiting.", root=tmp_path)
+    assert kind == "migrate-schema" and new.command[:2] == ["sh", "-c"] and "alembic upgrade head" in new.command[2]

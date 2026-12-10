@@ -59,7 +59,9 @@ _SUGGESTED_INSTALL = re.compile(r"pip3? install ((?:[A-Za-z0-9][A-Za-z0-9_.\-]*(
                                 r"(?:[<>=!~]=?[A-Za-z0-9_.*]+)? ?){1,8})")
 _DIST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*(?:\[[A-Za-z0-9_,\-]+\])?(?:[<>=!~]=?[A-Za-z0-9_.*]+)?$")
 _NO_SCHEMA = re.compile(r'relation "[^"]+" does not exist|no such table: \w+|Table \'[^\']+\' doesn\'t exist|'
-                        r"UndefinedTable")
+                        r"UndefinedTable|alembic_version is missing|schema is not initiali[sz]ed|schema is at no "
+                        r"revision|[Tt]arget database is not up to date|[Rr]un .{0,20}alembic upgrade|"
+                        r"[Dd]atabase schema is (?:out of date|behind)|pending migrations? (?:found|detected)")
 _SHADOWING = re.compile(r"partially initialized module '(\w+)' \(most likely due to a circular import\) "
                         r"\(/app/([^()\s]+)/\1(?:\.py|/__init__\.py)\)")
 _SYS_PATH_LINE = re.compile(r"^SYS_PATH = (\[.*\])$", re.M)
@@ -387,7 +389,8 @@ def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
 
 def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
     missing = [(n, lit, kind) for n, lit, kind in missing_settings(detail, root)
-               if n not in launch.env or (kind and kind.startswith("=!") and launch.env.get(n) != kind[2:])]
+               if not str(launch.env.get(n) or "").strip()      # absent, or set empty by a template
+               or (kind and kind.startswith("=!") and launch.env.get(n) != kind[2:])]
     if not missing:
         return None
     templates = _template_values(root, launch.workdir)
