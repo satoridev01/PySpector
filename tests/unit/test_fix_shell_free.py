@@ -481,7 +481,10 @@ REFUSALS = [
     ("find-exec", 'import os\ndef f(h):\n    os.system(f"find . -name {h} -exec ls \\\\;")\n', "os.system", "runs another command"),
     ("eval", 'import os\ndef f(h):\n    os.system(f"eval {h}")\n', "os.system", "builtin"),
     ("no-interpolation", 'import os\ndef f(h):\n    os.system("ls -l")\n', "os.system", "nothing to fix"),
-    ("variable-command", 'import os\ndef f(h):\n    cmd = f"ls {h}"\n    os.system(cmd)\n', "os.system", "statically reconstructible"),
+    ("variable-command-used-elsewhere", 'import os\ndef f(h):\n    cmd = f"ls {h}"\n    print(cmd)\n    os.system(cmd)\n',
+     "os.system", "used elsewhere"),
+    ("variable-command-from-a-call", 'import os\ndef f(h):\n    cmd = f"ls {h}" if h else build(h)\n    os.system(cmd)\n',
+     "os.system", "statically reconstructible"),
     ("call-result-command", 'import os\ndef f(h):\n    os.system(build(h))\n', "os.system", "statically reconstructible"),
     ("conditional-command", 'import os\ndef f(h):\n    os.system("a " + h if h else "b")\n', "os.system", "statically reconstructible"),
     ("join-expression", 'import os\ndef f(h):\n    os.system(" ".join(h))\n', "os.system", "statically reconstructible"),
@@ -515,6 +518,50 @@ REFUSALS = [
     ("os-system-extra-arg", 'import os\ndef f(h):\n    os.system(f"ls {h}", 1)\n', "os.system", "extra"),
     ("dangerous-arg-is-cwd", 'import subprocess\ndef f(h):\n    subprocess.run(f"ls {h}", shell=True, cwd=h)\n', "subprocess.run", "is not the command"),
 ]
+
+
+LOOKUP = """from flask import Flask, render_template, request
+import subprocess
+import os
+
+app = Flask(__name__)
+
+
+@app.route("/lab1", methods=["GET", "POST"])
+def lab1():
+    if request.method == "POST":
+        domain = request.form.get("domain", "")
+        os_type = request.form.get("os", "")
+
+        if os_type == "win":
+            command = f"nslookup {domain}"
+        else:
+            command = f"dig {domain}"
+
+        try:
+            process = subprocess.Popen(
+                command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            stdout, stderr = process.communicate()
+            output = stdout.decode("utf-8") + stderr.decode("utf-8")
+        except Exception as e:
+            output = str(e)
+
+        return render_template("lab1.html", output=output)
+
+    return render_template("lab1.html")
+"""
+
+
+def test_a_command_built_in_each_branch_becomes_an_argument_list_in_each():
+    # the run's lab: the program depends on a form field, the domain is interpolated, and the shell runs it
+    out = fixed(LOOKUP, "subprocess.Popen", "process = subprocess.Popen(")
+    assert '            command = ["nslookup", _reject_leading_dash(domain)]\n' in out
+    assert '            command = ["dig", _reject_leading_dash(domain)]\n' in out
+    assert "                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE\n" in out
+    assert "shell=True" not in out and HELPER in out
+    no_dash = fixed(LOOKUP, "subprocess.Popen", "process = subprocess.Popen(", **NODASH)
+    assert '            command = ["dig", str(domain)]\n' in no_dash
 
 
 @pytest.mark.parametrize("name,source,call,fragment", REFUSALS, ids=[r[0] for r in REFUSALS])
