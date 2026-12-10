@@ -286,6 +286,19 @@ def test_discover_auth_endpoints_finds_login_route():
     assert found_register is None
 
 
+@pytest.mark.parametrize("paths,login,register", [
+    (["/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/logout"], "/api/v1/auth/login",
+     "/api/v1/auth/register"),                                         # registration under /auth stays registration
+    (["/auth/token", "/auth/login", "/users"], "/auth/login", "/users"),  # an explicit login wins over a token route
+    (["/session", "/signup"], "/session", "/signup"),
+    (["/auth/refresh", "/auth/password/reset", "/auth/logout"], None, None),
+])
+def test_auth_endpoints_are_judged_by_their_most_specific_segment(paths, login, register):
+    found_login, found_register = discover_auth_endpoints(FakeApp([FakeRoute(path=p, methods=["POST"]) for p in paths]))
+    assert (found_login.path if found_login else None, found_register.path if found_register else None) == (
+        login, register)
+
+
 def test_discover_auth_endpoints_refuses_when_none_found():
     app = FakeApp([FakeRoute(path="/users/<id>", methods=["POST"])])
     login, register = discover_auth_endpoints(app)

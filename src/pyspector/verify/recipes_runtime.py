@@ -458,16 +458,51 @@ SANDBOX_EMAIL = "pyspector@example.com"
 SANDBOX_PASSWORD = "Pyspector-Pass-1"
 
 
+#: Last path segments of a registration route, of an explicit login, of a token or session endpoint, and of
+#: account routes that are neither (``/auth/logout``, ``/auth/refresh``, ``/password/reset`` ...).
+_REGISTER_LAST = re.compile(r"regist|sign-?up", re.I)
+_LOGIN_LAST = re.compile(r"^(?:log-?in|sign-?in)$|log-?in|sign-?in", re.I)
+_TOKEN_LAST = re.compile(r"^(?:authenticate|auth|token|tokens|session|sessions|jwt|access-token|access_token)$", re.I)
+_NOT_LOGIN = re.compile(r"log-?out|sign-?out|refresh|reset|forgot|verif|confirm|revoke|password|me$", re.I)
+
+
+def _auth_role(path: str) -> Tuple[Optional[str], int]:
+    """``(role, rank)`` of a POST route without parameters: ``register`` or ``login`` judged by its last segment
+    (``/auth/register`` registers even under ``/auth``), else by the whole path; a higher rank is a clearer name."""
+    segments = [s for s in (path or "").strip("/").split("/") if s]
+    last = segments[-1] if segments else ""
+    if _REGISTER_LAST.search(last):
+        return "register", 3
+    if _NOT_LOGIN.search(last):
+        return None, 0
+    if _LOGIN_LAST.search(last):
+        return "login", 3
+    if _TOKEN_LAST.match(last):
+        return "login", 2
+    if re.fullmatch(r"users?|accounts?", last, re.I):
+        return "register", 1
+    if _REGISTER_RE.search(path or "") and not _LOGIN_RE.search(path or ""):
+        return "register", 1
+    if _LOGIN_RE.search(path or "") and not _REGISTER_LAST.search(path or ""):
+        return "login", 1
+    return None, 0
+
+
 def discover_auth_endpoints(app: "AppModel") -> Tuple[Optional["RouteSpec"], Optional["RouteSpec"]]:
-    """``(login_route, register_route)`` among the discovered POST routes without path parameters."""
-    login = register = None
-    for route in app.routes:
+    """``(login_route, register_route)`` among the discovered POST routes without path parameters: the most clearly
+    named of each (``/auth/login`` over ``/auth/token`` over ``/session``), registration judged by the last path
+    segment so ``/auth/register`` is never taken for the login."""
+    best: Dict[str, Tuple[int, int, Any]] = {}
+    for order, route in enumerate(app.routes):
         if "POST" not in _route_methods(route) or _PLACEHOLDER_RE.search(route.path or ""):
             continue
-        if register is None and _REGISTER_RE.search(route.path or "") and not _LOGIN_RE.search(route.path or ""):
-            register = route
-        elif login is None and _LOGIN_RE.search(route.path or ""):
-            login = route
+        role, rank = _auth_role(route.path or "")
+        if role is None:
+            continue
+        if role not in best or (rank, -order) > (best[role][0], -best[role][1]):
+            best[role] = (rank, order, route)
+    login = best["login"][2] if "login" in best else None
+    register = best["register"][2] if "register" in best else None
     return login, register
 
 
