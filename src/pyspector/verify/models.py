@@ -183,6 +183,10 @@ class ControlSpec:
     #: the response itself (not only its status) must survive a fix: a legitimate control that replays the app's
     #: own documented usage of the input (``verify.presentation.documented_examples``)
     compare_response: bool = False
+    #: ``False``: the control shows how the original app behaves but a correct fix may change its answer (the SSRF
+    #: control's destination is the sandbox's internal oracle, the only one reachable offline, which a destination
+    #: policy rightly refuses); the fix proof records it without requiring it to be preserved
+    preserve: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -195,6 +199,7 @@ class ControlSpec:
             request=RequestSpec.from_dict(data.get("request") or {}),
             expect_status=data.get("expect_status"),
             compare_response=bool(data.get("compare_response", False)),
+            preserve=bool(data.get("preserve", True)),
         )
 
 

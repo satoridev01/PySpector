@@ -68,9 +68,12 @@ def controls_error(outcome: ReplayOutcome, plan: ExploitPlan) -> Optional[str]:
             return "control %r was not evaluated" % spec.name
     if not any(c.kind == "negative" for c in outcome.controls):
         return "no negative control was evaluated"
+    informational = {s.name for s in plan.controls if not getattr(s, "preserve", True)}
     for c in outcome.controls:
         if c.kind == "negative" and c.effect_observed:
             return "negative control %r produced the effect" % c.name
+        if c.name in informational:
+            continue                    # a correct fix may change its answer (``ControlSpec.preserve``)
         if not c.passed and not _uninformative_legitimate(c):
             # a legitimate sample the app refuses as invalid input is uninformative; step 5 still requires the fix
             # to leave its answer unchanged (fingerprint), so a fix cannot hide behind it
@@ -229,7 +232,10 @@ def prove_fix(
                                   {"controls": [c.to_dict() for c in out.controls]})
                 before = state.get("fingerprints") or {}
                 statuses = state.get("statuses") or {}
+                informational = {s.name for s in plan.controls if not getattr(s, "preserve", True)}
                 for c in out.controls:
+                    if c.name in informational:
+                        continue
                     was = before.get(c.name) if c.kind == "legitimate" else None
                     now = getattr(c, "fingerprint", None)
                     if was and now and was != now:

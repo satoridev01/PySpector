@@ -452,3 +452,24 @@ def test_broken_suite_before_the_fix_is_recorded_not_blocking_with_the_real_runn
     runner = TestsRunner(HostExecutor(allow_host=True), timeout_s=120)
     result, _ = prove(root, tmp_path, FakeRunner(), runner)
     assert result.outcome == "proven" and "already fail" in result.steps[2].detail
+
+
+def test_an_informational_control_is_recorded_but_not_held_against_the_fix():
+    """The SSRF legitimate control requests the sandbox's internal oracle (the only destination reachable offline):
+    a correct destination policy refuses it, so its failure after the fix is not a regression."""
+    plan = make_plan()
+    plan.controls[1].preserve = False
+    refused = ReplayOutcome(False, controls=[ControlResult("benign-host", "negative", True),
+                                             ControlResult("normal-use", "legitimate", False, status=500,
+                                                           detail="destination refused")])
+    assert controls_error(refused, plan) is None
+    plan.controls[1].preserve = True
+    assert "destination refused" in controls_error(refused, plan)
+
+
+def test_the_ssrf_verifier_marks_its_legitimate_control_informational():
+    from pyspector.verify.models import ControlSpec
+
+    spec = ControlSpec("legitimate", "legitimate", RequestSpec(path="/fetch"), preserve=False)
+    assert ControlSpec.from_dict(spec.to_dict()).preserve is False
+    assert ControlSpec.from_dict({"name": "x", "kind": "legitimate"}).preserve is True

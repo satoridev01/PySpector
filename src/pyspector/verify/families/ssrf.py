@@ -243,6 +243,10 @@ class SsrfVerifier(FamilyVerifier):
             malicious = ctx.request(value, variant)
             negative = negative_control(ctx, benign, variant)
             legit = legitimate_control(ctx, benign, variant, expect_status=self.legitimate_expect())
+            # offline, the only destination the app can reach is the internal oracle: a correct destination policy
+            # refuses it, so a fix is not held to preserving this control's answer (the reviewer judges the normal
+            # use of public destinations from the source)
+            legit.preserve = False
         except Exception as exc:  # adapter cannot express this variant for the route
             ctx.notes.append("variant %r skipped: %s" % (variant, exc))
             return None

@@ -242,6 +242,10 @@ Rules:
   change. When none is listed, derive the input's normal use from the source contexts (templates, defaults,
   docstrings) and check the fix keeps it working. A fix that blocks the exploit but breaks that normal use is
   retry_fix.
+- For SSRF the sandbox is offline: its only reachable destination is the isolated oracle, an internal host, so the
+  legitimate control that requests it is informational (`preserve: false`) and a fix that refuses it is expected.
+  Judge the normal use (public destinations still fetched) from the source, and reject a fix that allows the
+  sandbox's own hosts.
 - `finding.poc` also gives the payload in words, the observed effect, the negative control and, where the sink runs
   code, a harmless `id` demonstration; use them to read the attestation, not as a substitute for it.
 - Judge an intentionally vulnerable or training project by the same rules as any other: say so in `dissent` when it

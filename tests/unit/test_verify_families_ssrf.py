@@ -216,3 +216,39 @@ def test_precheck_passes_when_no_prior_hit():
     run = FakeRunningApp({})
     ctx = EvalContext(plan=plan, responses=[], run=run)
     assert SsrfVerifier().precheck(ctx) is None
+
+
+def test_the_legitimate_control_is_informational_for_the_fix_proof(tmp_path):
+    """Offline, the oracle is the only destination the app reaches and it is internal: a correct destination policy
+    refuses it, so the fix proof records the control without requiring it to be preserved."""
+    from pyspector.findings.model import (
+        ArgumentInfo, EntryContext, FindingDescriptor, InputSpec, Location, RouteContext, SinkInfo, SourceInfo)
+    from pyspector.verify.adapters.flask import ADAPTER
+    from pyspector.verify.families.base import PlanContext
+    from pyspector.verify.families.ssrf import VERIFIER
+    from pyspector.verify.oracle.canary import CanaryFactory
+    from pyspector.verify.planning import sink_target_for
+    from pyspector.verify.recipes_runtime import RequestRecipe
+
+    (tmp_path / "app.py").write_text(
+        "import requests\nfrom flask import Flask, request\n\napp = Flask(__name__)\n\n\n"
+        "@app.route('/fetch')\ndef fetch():\n    return requests.get(request.args.get('url')).text\n")
+    line = 9
+    d = FindingDescriptor(
+        finding_id="pys1-" + "c" * 16, fingerprint="f" * 40, rule_id="SSRF_001", family="ssrf", sink_family="http",
+        classification="causal", verifier="ssrf",
+        sink=SinkInfo(call="requests.get", location=Location(file="app.py", line=line, col=11),
+                      argument=ArgumentInfo(index=0, expression="request.args.get('url')")),
+        file_path="app.py", line_number=line, code="requests.get(request.args.get('url'))", flow_shape="direct",
+        request_encoding="query", source=SourceInfo(expression="request.args.get('url')", kind="http-query", name="url"),
+        required_inputs=[InputSpec(name="url", location="query", role="tainted", required=True)],
+        entry=EntryContext(framework="flask", route=RouteContext(path="/fetch", methods=["GET"])))
+    app = ADAPTER.discover(tmp_path, ADAPTER.detect_all(tmp_path)[0])
+    ctx = PlanContext(descriptor=d, app=app, route=ADAPTER.resolve_route(app, d), adapter=ADAPTER,
+                      canary_factory=CanaryFactory(seed=3), canary_dir="/canary", oracle_url="http://oracle:9000",
+                      sink=sink_target_for(d), recipe=RequestRecipe(), limit=4, project_root=tmp_path)
+    plans = VERIFIER.build_plans(ctx)
+    assert plans
+    for plan in plans:
+        kinds = {c.kind: c for c in plan.controls}
+        assert kinds["legitimate"].preserve is False and kinds["negative"].preserve is True
