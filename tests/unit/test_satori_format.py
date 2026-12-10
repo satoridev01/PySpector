@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from cvss import CVSS4
+
 from pyspector.satori_format import jsspector_findings
 
 VERIFIED = {
@@ -33,7 +35,12 @@ VERIFIED = {
 def test_a_verified_finding_carries_its_proof_reproduction_and_fix():
     (f,) = jsspector_findings({"issues": [VERIFIED]})
     assert f["title"] == "SQL injection in GET /search"
-    assert f["class"] == "PY-SQLI-001" and f["severity"] == "critical" and f["cwe"] == "CWE-89"
+    assert f["class"] == "PY-SQLI-001" and f["cwe"] == "CWE-89"
+    # PySpector's own CVSS 4.0 rating travels with the finding: an injection into a query that reads, reached without
+    # signing in, and the severity the vector derives (not the rule's)
+    assert f["cvss_vector"] == "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:N/SC:N/SI:N/SA:N"
+    computed = CVSS4(f["cvss_vector"])
+    assert f["severity"] == computed.severity.lower() and f["security_severity"] == "%.1f" % computed.base_score
     assert f["sink"] == {"file": "app.py", "line": 12} and f["resource"] == "app.py:12"
     assert f["source"] == {"expr": "request.args['name']"} and f["function"] == "search"
     assert f["entry"] == "GET /search" and f["fingerprint"] == "fp-1"
@@ -42,8 +49,10 @@ def test_a_verified_finding_carries_its_proof_reproduction_and_fix():
     assert f["poc"]["stdout"].startswith("HTTP/1.1 200 OK") and f["poc"]["exit_code"] == 0
     assert f["fix"]["outcome"] == "proven" and f["fix"]["diff"] == VERIFIED["fix"]["diff"]
     assert "validation" not in f["fix"]
-    # Satori renders the structured PoC and fix panels; the description must not duplicate either one.
-    assert f["description"] == VERIFIED["description"]
+    # Satori renders the structured PoC and fix panels; the description must not duplicate either one. It states the
+    # rating, so the issue carries its vector from the moment Satori creates it.
+    assert f["description"].startswith(VERIFIED["description"] + "\n\n**Severity:** ")
+    assert f["description"].count(f["cvss_vector"]) == 1
     assert "PySpector" not in f["title"] and "Verified by" not in f["description"]
     assert "Proven fix" not in f["description"] and "```diff" not in f["description"]
 
@@ -115,6 +124,9 @@ def test_unverified_outcomes_map_to_the_parser_scale_and_static_findings_have_no
     assert one("skipped")["exploitation"] == {"outcome": "skipped", "tried": 2, "reason": "skipped"}
     static = one("static-only")
     assert "exploitation" not in static and "poc" not in static and "Verified by" not in static["description"]
+    # only a verified finding is rated; the others keep the rule's severity
+    assert "cvss_vector" not in one("not-reproduced") and static["severity"] == "critical"
+    assert "**Severity:**" not in static["description"]
 
 
 def test_a_plain_static_issue_is_located_by_its_v1_fields_and_unlocated_issues_are_dropped():

@@ -524,6 +524,10 @@
         "runtime": {
           "type": "string"
         },
+        "authenticated": {
+          "type": "boolean",
+          "description": "the exploit needed the sandbox's signed-in ordinary user"
+        },
         "plan": {
           "type": "object",
           "properties": {

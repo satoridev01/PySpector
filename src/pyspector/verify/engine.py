@@ -1065,7 +1065,7 @@ class VerificationEngine:
             carries_canary=bool(observation and observation.matched_planned_sink and observation.carries_canary),
             detail=("authenticated as a sandbox-only user; " if authenticated else "") + _short(
                 getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
-            body_excerpt=_error_excerpt(response),
+            body_excerpt=_error_excerpt(response), authenticated=bool(authenticated),
         )
         attempt.stdout, attempt.stderr, attempt.exit_code = _http_transcript(response)
         controls: List[ControlResult] = []

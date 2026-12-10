@@ -44,6 +44,7 @@ setup(
         "watchdog>=3.0",
         "libcst>=1.1",
         "jsonschema>=4.0",
+        "cvss>=3.1",
         'importlib_resources; python_version < "3.9"',
     ],
     extras_require={

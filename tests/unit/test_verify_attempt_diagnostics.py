@@ -51,6 +51,22 @@ def test_a_verified_finding_keeps_its_proof_without_the_attempt_list():
     assert "out of band" in fields["poc"]["evidence"]
 
 
+def test_a_verified_finding_says_whether_its_exploit_needed_the_signed_in_user():
+    from dataclasses import replace
+
+    result = verified_result("pys1-0123456789abcdef")
+    assert "authenticated" not in result.to_report_fields()["exploitation"]
+    signed_in = replace(result, attempts=[AttemptRecord(strategy="native:query", status=401),
+                                          AttemptRecord(strategy="native:query", status=200, effect_observed=True,
+                                                        authenticated=True)])
+    assert signed_in.to_report_fields()["exploitation"]["authenticated"] is True
+    # a session used only by an attempt that proved nothing does not count
+    probing = replace(result, attempts=[AttemptRecord(strategy="native:query", status=403, authenticated=True),
+                                        AttemptRecord(strategy="native:query", status=200, effect_observed=True)])
+    assert "authenticated" not in probing.to_report_fields()["exploitation"]
+    assert AttemptRecord.from_dict(signed_in.attempts[1].to_dict()).authenticated is True
+
+
 def test_out_of_band_callback_and_visible_system_file_explain_their_output():
     callback = verified_result("pys1-0123456789abcdef")
     callback.oracle.kind = "http-callback"

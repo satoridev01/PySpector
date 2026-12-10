@@ -20,6 +20,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from pyspector.cvss_rating import rate, severity_line
+
 _TITLES = {
     "command-injection": "OS command injection", "code-injection": "Code injection", "ssti": "Server-side template "
     "injection", "deserialization": "Unsafe deserialization", "dynamic-import": "Dynamic import of attacker input",
@@ -222,6 +224,14 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
         if entry:
             finding["entry"] = entry
         finding["affected"] = _render_affected(issue, file, line)
+        rating = rate(issue)
+        if rating is not None:
+            # PySpector's own CVSS 4.0 rating: the severity Satori shows and every advisory starts from is the one
+            # the vector derives, and the vector travels with the finding (in its text, where Satori keeps it)
+            finding["severity"] = rating.severity.lower()
+            finding["cvss_vector"] = rating.vector
+            finding["security_severity"] = "%.1f" % rating.score
+            finding["description"] = "%s\n\n%s" % (finding["description"].rstrip(), severity_line(rating))
         exploitation = _exploitation(issue)
         if exploitation is not None:
             finding["exploitation"] = exploitation

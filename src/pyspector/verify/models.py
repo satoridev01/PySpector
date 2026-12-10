@@ -343,6 +343,7 @@ class AttemptRecord:
     request: str = ""                     # "POST /api/items (json)": method, path and where the value went
     carries_canary: bool = False          # the planned sink was reached WITH this run's payload
     detail: str = ""                      # the oracle's verdict ("rows 0 vs baseline 0")
+    authenticated: bool = False           # the request carried the sandbox's signed-in session
     body_excerpt: str = ""                # first characters of an error response (4xx/5xx), why it was refused
     stdout: str = ""                      # bounded HTTP transcript of this request (winning attempt -> PoC)
     stderr: str = ""                      # transport error when no response was received
@@ -369,6 +370,7 @@ class AttemptRecord:
             status=data.get("status"),
             effect_observed=bool(data.get("effect_observed", False)),
             sink_observed=bool(data.get("sink_observed", False)),
+            authenticated=bool(data.get("authenticated", False)),
             duration_s=float(data.get("duration_s", 0.0)),
             error=data.get("error"),
             recipe_id=data.get("recipe_id"),
@@ -557,6 +559,8 @@ class VerificationResult:
             value = getattr(self, key)
             if value:
                 exploitation[key] = value
+        if outcome == "verified" and any(a.authenticated and a.effect_observed for a in self.attempts):
+            exploitation["authenticated"] = True     # the exploit needed the sandbox's signed-in ordinary user
         if self.plan is not None:
             exploitation["plan"] = {
                 "plan_id": self.plan.plan_id,
