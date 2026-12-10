@@ -334,3 +334,65 @@ def test_compose_settings_are_interpolated_the_same_for_the_app_and_its_database
     plan = plan_services(tmp_path, ".")
     db = [s for s in plan.services if s.kind == "postgres"][0]
     assert db.env["POSTGRES_PASSWORD"] == "pyspector"                 # the same stand-in the app's URL carries
+
+
+# ---- the init steps the project runs before its server -----------------------------------------------------------
+
+COMPOSE_WITH_INIT = """
+x-app: &app
+  build: ./api
+  environment:
+    MODE: local
+services:
+  db:
+    image: postgres:16
+  migrate:
+    <<: *app
+    restart: "no"
+    command: [sh, -c, "python -m api.migrate && python -m api.seed"]
+    depends_on:
+      db: {condition: service_healthy}
+  fixtures:
+    <<: *app
+    command: ["python", "load.py", "--all"]
+  web:
+    <<: *app
+    command: [uvicorn, api.main:app]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      fixtures: {condition: service_completed_successfully}
+      db: {condition: service_healthy}
+  other:
+    build: ./other
+    command: [python, other.py]
+  admin:
+    build: ./admin
+    depends_on:
+      other: {condition: service_completed_successfully}
+"""
+
+
+def test_the_one_shot_services_the_app_waits_for_run_before_its_server(tmp_path):
+    write(tmp_path, "docker-compose.yml", COMPOSE_WITH_INIT)
+    write(tmp_path, "api/main.py", "app = None\n")
+    assert E.declared_init_commands(tmp_path, "api") == [
+        ("python -m api.migrate && python -m api.seed", "docker-compose.yml:migrate"),
+        ("python load.py --all", "docker-compose.yml:fixtures")]
+    # a service the app does not wait for, or one built from another directory, is not an init step
+    assert E.declared_init_commands(tmp_path, "admin") == []
+    app = _app(tmp_path, "api")
+    app.launch.command = ["python", "-m", "uvicorn", "api.main:app", "--port", "{port}"]
+    assert E.apply_declared_init(app, tmp_path) == ["docker-compose.yml:migrate", "docker-compose.yml:fixtures"]
+    assert app.launch.command == ["sh", "-c", "(python -m api.migrate && python -m api.seed); (python load.py --all); "
+                                  "exec python -m uvicorn api.main:app --port '{port}'"]
+    assert app.launch.health_timeout_s > 60
+    assert any("runs the project's init steps" in n for n in app.notes)
+
+
+def test_a_launch_already_run_through_a_shell_is_left_alone(tmp_path):
+    write(tmp_path, "docker-compose.yml", COMPOSE_WITH_INIT)
+    app = _app(tmp_path, "api")
+    app.launch.command = ["sh", "-c", "alembic upgrade head; exec uvicorn api.main:app"]
+    app.alt_launches = []
+    E.apply_declared_init(app, tmp_path)
+    assert app.launch.command == ["sh", "-c", "alembic upgrade head; exec uvicorn api.main:app"]

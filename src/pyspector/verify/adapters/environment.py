@@ -338,6 +338,101 @@ def _compose_dockerfiles_for(compose: Path, app: Path, root: Path) -> List[Path]
     return found
 
 
+def _service_context(service: Any, compose: Path) -> Optional[Path]:
+    build = service.get("build") if isinstance(service, dict) else None
+    context = build if isinstance(build, str) else (str(build.get("context") or ".") if isinstance(build, dict) else None)
+    if context is None or "://" in context:
+        return None
+    try:
+        return (compose.parent / context).resolve()
+    except OSError:
+        return None
+
+
+def _shell_text(command: Any) -> Optional[str]:
+    """A Compose ``command`` as shell text (``[sh, -c, "a && b"]`` -> ``a && b``)."""
+    import shlex
+
+    if isinstance(command, str):
+        return command.strip() or None
+    if isinstance(command, list) and command and all(isinstance(c, (str, int, float)) for c in command):
+        words = [str(c) for c in command]
+        if len(words) == 3 and words[0] in ("sh", "bash", "/bin/sh", "/bin/bash") and words[1] == "-c":
+            return words[2].strip() or None
+        return " ".join(shlex.quote(w) for w in words)
+    return None
+
+
+def declared_init_commands(project_root: Path, app_dir: str = ".") -> List[Tuple[str, str]]:
+    """``(shell command, source)`` of the one-shot services the app's Compose service waits for
+    (``depends_on: {migrate: {condition: service_completed_successfully}}``) when they run from the app's own build:
+    the migrations and seeding the project runs before its server, in that order."""
+    root = Path(project_root).resolve()
+    app = (root / app_dir).resolve() if app_dir not in ("", ".") else root
+    found: List[Tuple[str, str]] = []
+    for directory in _chain(root, app_dir):
+        for name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+            compose = directory / name
+            text = C.read_text(compose)
+            if text is None:
+                continue
+            try:
+                import yaml
+
+                data = yaml.safe_load(text)
+            except Exception:  # noqa: BLE001 - malformed yaml declares nothing
+                continue
+            services = data.get("services") if isinstance(data, dict) else None
+            if not isinstance(services, dict):
+                continue
+            for service_name in sorted(services, key=str):
+                service = services[service_name]
+                if not isinstance(service, dict) or _service_context(service, compose) != app:
+                    continue
+                depends = service.get("depends_on")
+                if not isinstance(depends, dict):
+                    continue
+                for init_name, rule in depends.items():
+                    init = services.get(init_name)
+                    if not (isinstance(rule, dict) and rule.get("condition") == "service_completed_successfully"
+                            and isinstance(init, dict) and _service_context(init, compose) == app):
+                        continue
+                    text_command = _shell_text(init.get("command"))
+                    source = "%s:%s" % (_rel(compose, root), init_name)
+                    if text_command and all(src != source for _cmd, src in found):
+                        found.append((text_command, source))
+            if found:
+                return found
+    return found
+
+
+def apply_declared_init(app: Any, project_root: Path) -> List[str]:
+    """Run the project's declared one-shot init services (``declared_init_commands``) in the app's container right
+    before its server: ``sh -c "<init>; exec <server>"``.  A failing init does not keep the server from starting."""
+    import shlex
+
+    try:
+        commands = declared_init_commands(Path(project_root), getattr(app, "app_dir", ".") or ".")
+    except Exception:  # noqa: BLE001 - reading declarations must never block verification
+        return []
+    if not commands:
+        return []
+    launches = [getattr(app, "launch", None)] + list(getattr(app, "alt_launches", []) or [])
+    for launch in launches:
+        command = list(getattr(launch, "command", None) or [])
+        if not command or command[:2] == ["sh", "-c"]:
+            continue
+        chained = "; ".join("(%s)" % text for text, _source in commands)
+        launch.command = ["sh", "-c", "%s; exec %s" % (chained, " ".join(shlex.quote(c) for c in command))]
+        launch.health_timeout_s = int(getattr(launch, "health_timeout_s", 60) or 60) + 120
+    sources = [source for _text, source in commands]
+    notes = getattr(app, "notes", None)
+    if isinstance(notes, list):
+        notes.append("launch: runs the project's init step%s %s before the server" % (
+            "s" if len(sources) > 1 else "", ", ".join(sources)))
+    return sources
+
+
 def _version_file_declarations(root: Path, app_dir: str) -> List[Declaration]:
     out: List[Declaration] = []
     for directory in _chain(root, app_dir):

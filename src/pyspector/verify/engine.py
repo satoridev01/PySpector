@@ -96,6 +96,7 @@ from pyspector.verify.recipes_runtime import (
 )
 from pyspector.verify.adapters.environment import (
     apply_declared_environment,
+    apply_declared_init,
     describe_alternative,
     runtime_choice,
 )
@@ -281,6 +282,7 @@ class VerificationEngine:
         augment_app_dependencies(app, self.project_root)
         apply_declared_environment(app, self.project_root)
         apply_seeded_accounts(app, self.project_root)       # the account the app seeds signs in with our credentials
+        apply_declared_init(app, self.project_root)         # the init steps the project runs before its server
         self._attach_services(app, self.project_root)
         self._app_cache[key] = (adapter, detection, app)
         return app
@@ -445,6 +447,7 @@ class VerificationEngine:
             augment_app_dependencies(app, root)
             apply_declared_environment(app, root)   # the replay builds on the same declared runtime
             apply_seeded_accounts(app, root)        # and seeds the same sandbox account
+            apply_declared_init(app, root)          # after the same init steps
             self._attach_services(app, root)        # the replay starts the same backing services
         except Exception as exc:
             empty.reason = "discover() failed on the replay tree: %s" % exc
