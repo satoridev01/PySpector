@@ -281,15 +281,18 @@ def advisory_markdown(finding: Mapping[str, Any], link: Optional[str] = None) ->
                  "isolated sandbox:", _fence(str(poc["command"]), "bash")]
         bullets: List[str] = []
         loose: List[str] = []
+        summary = ""
         for number, line in enumerate(str(poc.get("evidence") or "").splitlines()):
             line = line.strip()
             labelled = _EVIDENCE_LABEL.match(line)
             if labelled:
                 bullets.append("- **%s:** %s" % (labelled.group(1), labelled.group(2)))
-            elif number == 0 and line:
-                bullets.append("- **Verification:** %s" % line)
+            elif number == 0:
+                summary = line                # the verifier's own wording: only when nothing plainer says it
             elif line:
                 loose.append(line)            # an excerpt of the output: the response below shows it in full
+        if summary and not bullets:
+            bullets.append("- **Verification:** %s" % summary)
         if bullets:
             proof.append("\n".join(bullets[:12]))
         if poc.get("stdout"):

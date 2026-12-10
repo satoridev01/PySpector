@@ -164,11 +164,18 @@ def test_an_advisory_reads_as_the_issue_summary_proof_fix_and_code():
     assert sections == ["### Summary", PROOF_HEADING, "### Fix", "### Affected code"]
     assert "**%s**" % f["title"] in body and f["cvss_vector"] in body
     assert "```bash\n" + f["poc"]["command"] + "\n```" in body and "```http\nHTTP/1.1 200 OK" in body
-    assert "- **Payload:** the query parameter" in body and "- **Verification:** differential oracle" in body
+    # the plain-language lines explain the proof; the verifier's own wording would only repeat it in jargon
+    assert "- **Payload:** the query parameter" in body and "differential oracle" not in body
     assert "- **Negative control (the same request with a benign value):** one row" in body
     assert '[{"id":1}]\n```' not in body.split("Response:")[0]          # the excerpt is the response, shown once
     assert "```diff\n" + VERIFIED["fix"]["diff"].rstrip("\n") + "\n```" in body and "(HTTP 200)" in body
     assert body.rstrip().endswith("Satori finding: https://dashboard.example/reports/r/issue/i")
+
+
+def test_an_advisory_keeps_the_verifiers_summary_when_nothing_plainer_explains_the_proof():
+    (f,) = jsspector_findings({"issues": [dict(VERIFIED, poc=dict(VERIFIED["poc"], evidence="the injected predicate "
+                                                                                          "returned every row"))]})
+    assert "- **Verification:** the injected predicate returned every row" in advisory_markdown(f)
 
 
 def test_an_advisory_fences_text_with_backticks_and_bounds_long_outputs():
