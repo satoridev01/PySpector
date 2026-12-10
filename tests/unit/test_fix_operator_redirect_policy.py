@@ -133,152 +133,152 @@ EXACT = [
     pytest.param(
         flask_src('    target = request.args.get("next", "/")\n    return redirect(target)\n'),
         "redirect", None, {}, {},
-        flask_exp('    target = request.args.get("next", "/")\n    return redirect(_pyspector_safe_redirect(target, own_host=request.host))\n'),
+        flask_exp('    target = request.args.get("next", "/")\n    return redirect(_safe_redirect_target(target, own_host=request.host))\n'),
         id="flask-name-default-slash"),
     pytest.param(
         flask_src('    target = request.args.get("next", "/home")\n    return redirect(target)\n'),
         "redirect", None, {}, {},
-        flask_exp('    target = request.args.get("next", "/home")\n    return redirect(_pyspector_safe_redirect(target, fallback="/home", own_host=request.host))\n'),
+        flask_exp('    target = request.args.get("next", "/home")\n    return redirect(_safe_redirect_target(target, fallback="/home", own_host=request.host))\n'),
         id="flask-fallback-derived-from-get-default"),
     pytest.param(
         flask_src('    return redirect(request.args.get("next") or "/dash")\n'),
         "redirect", None, {}, {},
-        flask_exp('    return redirect(_pyspector_safe_redirect(request.args.get("next") or "/dash", fallback="/dash", own_host=request.host))\n'),
+        flask_exp('    return redirect(_safe_redirect_target(request.args.get("next") or "/dash", fallback="/dash", own_host=request.host))\n'),
         id="flask-fallback-derived-from-or"),
     pytest.param(
         flask_src('    return redirect(request.args.get("next"))\n'),
         "redirect", None, {"fallback": "/welcome"}, {},
-        flask_exp('    return redirect(_pyspector_safe_redirect(request.args.get("next"), fallback="/welcome", own_host=request.host))\n'),
+        flask_exp('    return redirect(_safe_redirect_target(request.args.get("next"), fallback="/welcome", own_host=request.host))\n'),
         id="flask-fallback-param"),
     pytest.param(
         flask_src('    target = request.args.get("next", "/home")\n    return redirect(target)\n'),
         "redirect", None, {"fallback": "/other"}, {},
-        flask_exp('    target = request.args.get("next", "/home")\n    return redirect(_pyspector_safe_redirect(target, fallback="/other", own_host=request.host))\n'),
+        flask_exp('    target = request.args.get("next", "/home")\n    return redirect(_safe_redirect_target(target, fallback="/other", own_host=request.host))\n'),
         id="flask-fallback-param-beats-derived"),
     pytest.param(
         flask_src('    return redirect(request.args["next"])\n'),
         "redirect", None, {"allowed_hosts": ["Accounts.Example.com", ".partner.example.org"]}, {},
-        flask_exp('    return redirect(_pyspector_safe_redirect(request.args["next"], allowed_hosts=("accounts.example.com", ".partner.example.org"), own_host=request.host))\n'),
+        flask_exp('    return redirect(_safe_redirect_target(request.args["next"], allowed_hosts=("accounts.example.com", ".partner.example.org"), own_host=request.host))\n'),
         id="flask-allowed-hosts-param"),
     pytest.param(
         flask_src('    return redirect(request.args["next"])\n', extra='\nALLOWED_REDIRECT_HOSTS = ("a.example", "b.example")\n'),
         "redirect", None, {}, {},
-        flask_exp('    return redirect(_pyspector_safe_redirect(request.args["next"], allowed_hosts=ALLOWED_REDIRECT_HOSTS, own_host=request.host))\n',
+        flask_exp('    return redirect(_safe_redirect_target(request.args["next"], allowed_hosts=ALLOWED_REDIRECT_HOSTS, own_host=request.host))\n',
                   extra='\nALLOWED_REDIRECT_HOSTS = ("a.example", "b.example")\n'),
         id="flask-allowlist-constant"),
     pytest.param(
         flask_src('    return redirect(request.args["next"])\n'),
         "redirect", None, {"same_origin": False}, {},
-        flask_exp('    return redirect(_pyspector_safe_redirect(request.args["next"]))\n'),
+        flask_exp('    return redirect(_safe_redirect_target(request.args["next"]))\n'),
         id="flask-same-origin-off"),
     pytest.param(
         "import flask\n\napp = flask.Flask(__name__)\n\n\n@app.route(\"/go\")\ndef go():\n    return flask.redirect(flask.request.args[\"next\"])\n",
         "flask.redirect", None, {}, {},
-        build("import flask\n", "app = flask.Flask(__name__)\n\n\n@app.route(\"/go\")\ndef go():\n    return flask.redirect(_pyspector_safe_redirect(flask.request.args[\"next\"], own_host=flask.request.host))\n", HELPER),
+        build("import flask\n", "app = flask.Flask(__name__)\n\n\n@app.route(\"/go\")\ndef go():\n    return flask.redirect(_safe_redirect_target(flask.request.args[\"next\"], own_host=flask.request.host))\n", HELPER),
         id="flask-module-attribute-form"),
     pytest.param(
         "from flask import Flask, redirect, request as req\n\napp = Flask(__name__)\n\n\n@app.route(\"/go\")\ndef go():\n    return redirect(req.args[\"next\"])\n",
         "redirect", None, {}, {},
-        build("from flask import Flask, redirect, request as req\n", "app = Flask(__name__)\n\n\n@app.route(\"/go\")\ndef go():\n    return redirect(_pyspector_safe_redirect(req.args[\"next\"], own_host=req.host))\n", HELPER),
+        build("from flask import Flask, redirect, request as req\n", "app = Flask(__name__)\n\n\n@app.route(\"/go\")\ndef go():\n    return redirect(_safe_redirect_target(req.args[\"next\"], own_host=req.host))\n", HELPER),
         id="flask-request-alias"),
     pytest.param(
         "from flask import redirect, request\n\n\ndef go(request):\n    return redirect(request.args[\"next\"])\n",
         "redirect", None, {}, {},
-        build("from flask import redirect, request\n", "def go(request):\n    return redirect(_pyspector_safe_redirect(request.args[\"next\"]))\n", HELPER),
+        build("from flask import redirect, request\n", "def go(request):\n    return redirect(_safe_redirect_target(request.args[\"next\"]))\n", HELPER),
         id="flask-request-shadowed-by-a-parameter-no-same-origin"),
     pytest.param(
         "from werkzeug.utils import redirect\n\n\ndef go(environ, nxt):\n    return redirect(nxt)\n",
         "redirect", None, {}, {},
-        build("from werkzeug.utils import redirect\n", "def go(environ, nxt):\n    return redirect(_pyspector_safe_redirect(nxt))\n", HELPER),
+        build("from werkzeug.utils import redirect\n", "def go(environ, nxt):\n    return redirect(_safe_redirect_target(nxt))\n", HELPER),
         id="werkzeug-no-request-object-visible"),
     pytest.param(
         flask_src('    nxt = request.args.get("next", "/dashboard")\n    return redirect(nxt, code=303)  # back where the user came from\n'),
         "redirect", None, {}, {},
-        flask_exp('    nxt = request.args.get("next", "/dashboard")\n    return redirect(_pyspector_safe_redirect(nxt, fallback="/dashboard", own_host=request.host), code=303)  # back where the user came from\n'),
+        flask_exp('    nxt = request.args.get("next", "/dashboard")\n    return redirect(_safe_redirect_target(nxt, fallback="/dashboard", own_host=request.host), code=303)  # back where the user came from\n'),
         id="flask-extra-args-and-comment-preserved"),
     pytest.param(
         flask_src('    return redirect(location=request.args["next"], code=301)\n'),
         "redirect", None, {}, {"arg_index": None, "arg_keyword": "location"},
-        flask_exp('    return redirect(location=_pyspector_safe_redirect(request.args["next"], own_host=request.host), code=301)\n'),
+        flask_exp('    return redirect(location=_safe_redirect_target(request.args["next"], own_host=request.host), code=301)\n'),
         id="flask-location-keyword"),
     pytest.param(
         flask_src('    return redirect(\n        request.args["next"],\n        code=302,\n    )\n'),
         "redirect", None, {}, {},
-        flask_exp('    return redirect(\n        _pyspector_safe_redirect(request.args["next"], own_host=request.host),\n        code=302,\n    )\n'),
+        flask_exp('    return redirect(\n        _safe_redirect_target(request.args["next"], own_host=request.host),\n        code=302,\n    )\n'),
         id="flask-multiline-call-layout-preserved"),
     pytest.param(
         flask_src('    label = "héllo"; return redirect(request.args["next"])\n'),
         "redirect", None, {}, {},
-        flask_exp('    label = "héllo"; return redirect(_pyspector_safe_redirect(request.args["next"], own_host=request.host))\n'),
+        flask_exp('    label = "héllo"; return redirect(_safe_redirect_target(request.args["next"], own_host=request.host))\n'),
         id="flask-non-ascii-before-call-on-the-line"),
     pytest.param(
         flask_src("    return redirect(request.args['next'])\n", head="from flask import Flask, redirect, request\n"
                   ).replace('@app.route("/go")', "@app.route('/go')"),
         "redirect", None, {"allowed_hosts": ["a.example"]}, {},
-        build(FLASK_HEAD, "app = Flask(__name__)\n\n\n@app.route('/go')\ndef go():\n    return redirect(_pyspector_safe_redirect(request.args['next'], allowed_hosts=('a.example',), own_host=request.host))\n", HELPER),
+        build(FLASK_HEAD, "app = Flask(__name__)\n\n\n@app.route('/go')\ndef go():\n    return redirect(_safe_redirect_target(request.args['next'], allowed_hosts=('a.example',), own_host=request.host))\n", HELPER),
         id="flask-single-quote-style"),
     pytest.param(
         flask_src('    host = request.args["host"]\n    return redirect("https://" + host)\n', extra='\nALLOWED_HOSTS = {"docs.example.com"}\n'),
         "redirect", None, {}, {},
-        flask_exp('    host = request.args["host"]\n    return redirect(_pyspector_safe_redirect("https://" + host, allowed_hosts=ALLOWED_HOSTS, own_host=request.host))\n',
+        flask_exp('    host = request.args["host"]\n    return redirect(_safe_redirect_target("https://" + host, allowed_hosts=ALLOWED_HOSTS, own_host=request.host))\n',
                   extra='\nALLOWED_HOSTS = {"docs.example.com"}\n'),
         id="flask-scheme-plus-host-with-allowlist"),
     pytest.param(
         flask_src('    host = request.args["host"]\n    return redirect(f"https://{host}")\n'),
         "redirect", None, {"allowed_hosts": ["docs.example.com"]}, {},
-        flask_exp('    host = request.args["host"]\n    return redirect(_pyspector_safe_redirect(f"https://{host}", allowed_hosts=("docs.example.com",), own_host=request.host))\n'),
+        flask_exp('    host = request.args["host"]\n    return redirect(_safe_redirect_target(f"https://{host}", allowed_hosts=("docs.example.com",), own_host=request.host))\n'),
         id="flask-fstring-authority-with-param-allowlist"),
     # Django ----------------------------------------------------------------------------------
     pytest.param(
         "from django.http import HttpResponseRedirect\n\n\ndef after_login(request):\n    return HttpResponseRedirect(request.GET.get(\"next\", \"/account/\"))\n",
         "HttpResponseRedirect", None, {}, {},
-        build("from django.http import HttpResponseRedirect\n", "def after_login(request):\n    return HttpResponseRedirect(_pyspector_safe_redirect(request.GET.get(\"next\", \"/account/\"), fallback=\"/account/\", own_host=request.get_host()))\n", DJANGO_HELPER),
+        build("from django.http import HttpResponseRedirect\n", "def after_login(request):\n    return HttpResponseRedirect(_safe_redirect_target(request.GET.get(\"next\", \"/account/\"), fallback=\"/account/\", own_host=request.get_host()))\n", DJANGO_HELPER),
         id="django-http-response-redirect"),
     pytest.param(
         "from django.http import HttpResponsePermanentRedirect\n\n\ndef moved(request):\n    return HttpResponsePermanentRedirect(request.GET[\"to\"])\n",
         "HttpResponsePermanentRedirect", None, {}, {},
-        build("from django.http import HttpResponsePermanentRedirect\n", "def moved(request):\n    return HttpResponsePermanentRedirect(_pyspector_safe_redirect(request.GET[\"to\"], own_host=request.get_host()))\n", DJANGO_HELPER),
+        build("from django.http import HttpResponsePermanentRedirect\n", "def moved(request):\n    return HttpResponsePermanentRedirect(_safe_redirect_target(request.GET[\"to\"], own_host=request.get_host()))\n", DJANGO_HELPER),
         id="django-permanent-redirect"),
     pytest.param(
         "from django.shortcuts import redirect\n\n\ndef shortcut(request):\n    return redirect(request.POST.get(\"next\"))\n",
         "redirect", None, {}, {},
-        build("from django.shortcuts import redirect\n", "def shortcut(request):\n    return redirect(_pyspector_safe_redirect(request.POST.get(\"next\"), own_host=request.get_host()))\n", DJANGO_HELPER),
+        build("from django.shortcuts import redirect\n", "def shortcut(request):\n    return redirect(_safe_redirect_target(request.POST.get(\"next\"), own_host=request.get_host()))\n", DJANGO_HELPER),
         id="django-shortcuts-redirect"),
     pytest.param(
         "from django.http import HttpResponseRedirect\nfrom django.views import View\n\n\nclass Landing(View):\n    def get(self, *args, **kwargs):\n        return HttpResponseRedirect(self.request.GET.get(\"next\") or \"/\")\n",
         "HttpResponseRedirect", None, {}, {},
-        build("from django.http import HttpResponseRedirect\nfrom django.views import View\n", "class Landing(View):\n    def get(self, *args, **kwargs):\n        return HttpResponseRedirect(_pyspector_safe_redirect(self.request.GET.get(\"next\") or \"/\", own_host=self.request.get_host()))\n", DJANGO_HELPER),
+        build("from django.http import HttpResponseRedirect\nfrom django.views import View\n", "class Landing(View):\n    def get(self, *args, **kwargs):\n        return HttpResponseRedirect(_safe_redirect_target(self.request.GET.get(\"next\") or \"/\", own_host=self.request.get_host()))\n", DJANGO_HELPER),
         id="django-class-based-view-self-request"),
     pytest.param(
         "from django.http import HttpResponseRedirect\n\n\ndef helper(url):\n    return HttpResponseRedirect(url)\n",
         "HttpResponseRedirect", None, {}, {},
-        build("from django.http import HttpResponseRedirect\n", "def helper(url):\n    return HttpResponseRedirect(_pyspector_safe_redirect(url))\n", DJANGO_HELPER),
+        build("from django.http import HttpResponseRedirect\n", "def helper(url):\n    return HttpResponseRedirect(_safe_redirect_target(url))\n", DJANGO_HELPER),
         id="django-no-request-in-scope"),
     pytest.param(
         "from django.http import HttpResponseRedirect\n\n\ndef v(request):\n    return HttpResponseRedirect(request.GET[\"n\"])\n",
         "HttpResponseRedirect", None, {"allowed_hosts": ["Accounts.Example.com:8443"], "same_origin": False}, {},
-        build("from django.http import HttpResponseRedirect\n", "def v(request):\n    return HttpResponseRedirect(_pyspector_safe_redirect(request.GET[\"n\"], allowed_hosts=(\"accounts.example.com:8443\",)))\n", DJANGO_HELPER),
+        build("from django.http import HttpResponseRedirect\n", "def v(request):\n    return HttpResponseRedirect(_safe_redirect_target(request.GET[\"n\"], allowed_hosts=(\"accounts.example.com:8443\",)))\n", DJANGO_HELPER),
         id="django-allowlist-param-without-same-origin"),
     # aiohttp / Starlette ---------------------------------------------------------------------
     pytest.param(
         "from aiohttp import web\n\n\nasync def go(request):\n    raise web.HTTPFound(location=request.query[\"next\"])\n",
         "web.HTTPFound", None, {}, {"arg_index": None, "arg_keyword": "location"},
-        build("from aiohttp import web\n", "async def go(request):\n    raise web.HTTPFound(location=_pyspector_safe_redirect(request.query[\"next\"], own_host=request.host))\n", HELPER),
+        build("from aiohttp import web\n", "async def go(request):\n    raise web.HTTPFound(location=_safe_redirect_target(request.query[\"next\"], own_host=request.host))\n", HELPER),
         id="aiohttp-http-found-keyword"),
     pytest.param(
         "from aiohttp.web import HTTPSeeOther\n\n\nasync def go(request):\n    raise HTTPSeeOther(request.query.get(\"next\", \"/\"))\n",
         "HTTPSeeOther", None, {}, {},
-        build("from aiohttp.web import HTTPSeeOther\n", "async def go(request):\n    raise HTTPSeeOther(_pyspector_safe_redirect(request.query.get(\"next\", \"/\"), own_host=request.host))\n", HELPER),
+        build("from aiohttp.web import HTTPSeeOther\n", "async def go(request):\n    raise HTTPSeeOther(_safe_redirect_target(request.query.get(\"next\", \"/\"), own_host=request.host))\n", HELPER),
         id="aiohttp-see-other-from-import"),
     pytest.param(
         "from starlette.responses import RedirectResponse\n\n\nasync def go(request):\n    return RedirectResponse(request.query_params[\"next\"], status_code=303)\n",
         "RedirectResponse", None, {}, {},
-        build("from starlette.responses import RedirectResponse\n", "async def go(request):\n    return RedirectResponse(_pyspector_safe_redirect(request.query_params[\"next\"], own_host=request.url.netloc), status_code=303)\n", HELPER),
+        build("from starlette.responses import RedirectResponse\n", "async def go(request):\n    return RedirectResponse(_safe_redirect_target(request.query_params[\"next\"], own_host=request.url.netloc), status_code=303)\n", HELPER),
         id="starlette-redirect-response"),
     pytest.param(
         "from fastapi.responses import RedirectResponse\n\n\ndef go(next: str):\n    return RedirectResponse(url=next)\n",
         "RedirectResponse", None, {}, {"arg_index": None, "arg_keyword": "url"},
-        build("from fastapi.responses import RedirectResponse\n", "def go(next: str):\n    return RedirectResponse(url=_pyspector_safe_redirect(next))\n", HELPER),
+        build("from fastapi.responses import RedirectResponse\n", "def go(next: str):\n    return RedirectResponse(url=_safe_redirect_target(next))\n", HELPER),
         id="fastapi-redirect-response-no-request"),
 ]
 
@@ -304,7 +304,7 @@ def test_crlf_source_stays_crlf_including_the_helper():
     src = flask_src('    return redirect(request.args["next"])  # keep\n').replace("\n", "\r\n")
     edit = fix(src, "redirect")
     assert "\n" not in edit.new_source.replace("\r\n", "") and "# keep\r\n" in edit.new_source
-    assert "_pyspector_safe_redirect(request.args[\"next\"], own_host=request.host)" in edit.new_source
+    assert "_safe_redirect_target(request.args[\"next\"], own_host=request.host)" in edit.new_source
 
 
 def test_bom_source_keeps_its_bom():
@@ -318,14 +318,14 @@ def test_helper_is_injected_once_and_idempotently():
                     '    return redirect(request.args["back"])\n')
     first = fix(src, "redirect", 'redirect(request.args["next"])').new_source
     second = fix(first, "redirect", 'redirect(request.args["back"])').new_source
-    assert second.count("def _pyspector_safe_redirect(") == 1
-    assert second.count("_pyspector_safe_redirect(request.args") == 2 and ast.parse(second)
+    assert second.count("def _safe_redirect_target(") == 1
+    assert second.count("_safe_redirect_target(request.args") == 2 and ast.parse(second)
 
 
 def test_module_docstring_and_future_import_stay_first():
     src = '"""Doc."""\nfrom __future__ import annotations\n\nfrom flask import redirect, request\n\n\ndef go():\n    return redirect(request.args["n"])\n'
     out = fix(src, "redirect").new_source
-    assert out.startswith('"""Doc."""\nfrom __future__ import annotations\n\nfrom flask import redirect, request\n\n\ndef _pyspector_safe_redirect(')
+    assert out.startswith('"""Doc."""\nfrom __future__ import annotations\n\nfrom flask import redirect, request\n\n\ndef _safe_redirect_target(')
 
 
 def test_operator_metadata_and_registry_membership():
@@ -441,7 +441,7 @@ def test_allowlist_makes_scheme_plus_host_fixable():
 
 
 def test_refuses_an_already_guarded_target():
-    src = flask_src("    return redirect(_pyspector_safe_redirect(request.args['n']))\n")
+    src = flask_src("    return redirect(_safe_redirect_target(request.args['n']))\n")
     assert "already passed through" in refusal(src, "redirect", arg_span=False)
 
 
@@ -484,7 +484,7 @@ def test_refuses_an_unusable_fallback(fallback):
 @pytest.mark.parametrize("fallback", ["/", "/home", "/a/b?x=1", "/ünï"])
 def test_accepts_same_site_fallbacks(fallback):
     out = fix(flask_src("    return redirect(request.args['n'])\n"), "redirect", None, {"fallback": fallback}).new_source
-    assert "_pyspector_safe_redirect(request.args['n']" in out
+    assert "_safe_redirect_target(request.args['n']" in out
 
 
 def test_unsafe_default_in_the_code_is_not_used_as_the_fallback():
@@ -500,7 +500,7 @@ def test_malformed_allowed_hosts_entries_refuse(host):
 
 
 def test_refuses_a_conflicting_helper_definition():
-    src = flask_src("    return redirect(request.args['n'])\n", extra="\n\ndef _pyspector_safe_redirect(t):\n    return t\n")
+    src = flask_src("    return redirect(request.args['n'])\n", extra="\n\ndef _safe_redirect_target(t):\n    return t\n")
     assert "already defined differently" in refusal(src, "redirect", "return redirect(request")
 
 
@@ -555,14 +555,14 @@ REFUSED = [
 @pytest.fixture(scope="module")
 def generic_helper():
     src = flask_src('    return redirect(request.args["n"])\n')
-    return load(fix(src, "redirect").new_source)["_pyspector_safe_redirect"]
+    return load(fix(src, "redirect").new_source)["_safe_redirect_target"]
 
 
 @pytest.fixture(scope="module")
 def django_helper():
     pytest.importorskip("django")
     src = "from django.http import HttpResponseRedirect\n\n\ndef v(request):\n    return HttpResponseRedirect(request.GET['n'])\n"
-    return load(fix(src, "HttpResponseRedirect").new_source)["_pyspector_safe_redirect"]
+    return load(fix(src, "HttpResponseRedirect").new_source)["_safe_redirect_target"]
 
 
 @pytest.mark.parametrize("target", PASS_THROUGH)
@@ -811,7 +811,7 @@ def test_flask_project_login_redirect_uses_the_visible_allowlist_and_its_own_def
     root, src, proposal = project_proposal(tmp_path, FLASK_PROJECT, "app.py", "return redirect(nxt, code=303)", "redirect")
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     new = proposal.new_contents["app.py"].decode("utf-8")
-    assert ('    return redirect(_pyspector_safe_redirect(nxt, fallback="/dashboard", '
+    assert ('    return redirect(_safe_redirect_target(nxt, fallback="/dashboard", '
             'allowed_hosts=ALLOWED_REDIRECT_HOSTS, own_host=request.host), code=303)  # back where the user came from\n') in new
     assert apply_unified_diff(src, proposal.diff) == new
     removed = [ln for ln in proposal.diff.splitlines() if ln.startswith("-") and not ln.startswith("---")]
@@ -824,21 +824,21 @@ def test_flask_project_logout_or_default(tmp_path):
                                            "redirect")
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     new = proposal.new_contents["app.py"].decode("utf-8")
-    assert 'redirect(_pyspector_safe_redirect(request.args.get("return_to") or "/", allowed_hosts=ALLOWED_REDIRECT_HOSTS, own_host=request.host))' in new
+    assert 'redirect(_safe_redirect_target(request.args.get("return_to") or "/", allowed_hosts=ALLOWED_REDIRECT_HOSTS, own_host=request.host))' in new
 
 
 def test_flask_project_internal_url_for_redirect_is_not_attacker_controlled_but_still_a_valid_target(tmp_path):
     # a redirect of a framework-built URL has no tainted part: the operator still produces a (harmless) guard
     root, src, proposal = project_proposal(tmp_path, FLASK_PROJECT, "app.py", 'return redirect(url_for("login"))',
                                            "redirect")
-    assert isinstance(proposal, FixProposal) and "_pyspector_safe_redirect(url_for(\"login\")" in proposal.diff
+    assert isinstance(proposal, FixProposal) and "_safe_redirect_target(url_for(\"login\")" in proposal.diff
 
 
 def test_flask_project_scheme_plus_host_with_a_literal_path_suffix_uses_the_allowlist(tmp_path):
     root, src, proposal = project_proposal(tmp_path, FLASK_PROJECT, "app.py", 'return redirect("https://" + host + "/welcome")',
                                            "redirect")
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
-    assert 'redirect(_pyspector_safe_redirect("https://" + host + "/welcome", allowed_hosts=ALLOWED_REDIRECT_HOSTS' in proposal.diff
+    assert 'redirect(_safe_redirect_target("https://" + host + "/welcome", allowed_hosts=ALLOWED_REDIRECT_HOSTS' in proposal.diff
 
 
 def test_flask_project_fixed_module_imports_and_runs(tmp_path):
@@ -857,7 +857,7 @@ def test_django_project_views(tmp_path):
     root, src, proposal = project_proposal(tmp_path, DJANGO_PROJECT, "views.py", "return HttpResponseRedirect(request.GET.get(\"next\", \"/account/\"))",
                                            "HttpResponseRedirect")
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
-    assert ('return HttpResponseRedirect(_pyspector_safe_redirect(request.GET.get("next", "/account/"), '
+    assert ('return HttpResponseRedirect(_safe_redirect_target(request.GET.get("next", "/account/"), '
             'fallback="/account/", own_host=request.get_host()))') in proposal.diff
     assert "url_has_allowed_host_and_scheme" in proposal.diff
 
@@ -907,7 +907,7 @@ def test_real_scanner_finding_is_fixed(tmp_path_factory):
     proposal = FixEngine().propose(root, descriptor)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.operator == OP
-    assert "return redirect(_pyspector_safe_redirect(target, own_host=request.host))" in proposal.diff
+    assert "return redirect(_safe_redirect_target(target, own_host=request.host))" in proposal.diff
 
 
 def test_real_scanner_scheme_plus_host_without_allowlist_is_refused(tmp_path_factory):

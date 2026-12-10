@@ -268,13 +268,13 @@ def test_forced_paramstyle_overrides_unknown_receiver():
 def test_executemany_extends_every_row_with_a_trailing_value():
     src = body('cur.executemany("INSERT INTO t (a, b, tag) VALUES (?, ?, \'%s\')" % v, rows)')
     assert fixed(src, call="cur.executemany", needle="executemany(", params=QMARK) == body(
-        'cur.executemany("INSERT INTO t (a, b, tag) VALUES (?, ?, ?)", [tuple(_pys_row) + (str(v),) for _pys_row in rows])')
+        'cur.executemany("INSERT INTO t (a, b, tag) VALUES (?, ?, ?)", [tuple(_row) + (str(v),) for _row in rows])')
 
 
 def test_executemany_extends_every_row_with_a_leading_value():
     src = body('cur.executemany("INSERT INTO t (tag, a) SELECT \'%s\', ?" % v, rows)')
     assert fixed(src, call="cur.executemany", needle="executemany(", params=QMARK) == body(
-        'cur.executemany("INSERT INTO t (tag, a) SELECT ?, ?", [(str(v),) + tuple(_pys_row) for _pys_row in rows])')
+        'cur.executemany("INSERT INTO t (tag, a) SELECT ?, ?", [(str(v),) + tuple(_row) for _row in rows])')
 
 
 def test_executemany_behaviour_matches_the_original_rows():
@@ -324,27 +324,27 @@ def test_order_by_key_is_guarded_by_an_allowlist():
     src = body('cur.execute(f"SELECT * FROM t WHERE a = {v} ORDER BY {w}")')
     out = fixed(src, params={"paramstyle": "qmark", "identifier_allowlist": ["id", "title DESC"]})
     assert out == ("import sqlite3\n\n\n" + HELPER + "\n\n\ndef f(cur, v, w, rows):\n"
-                   '    cur.execute("SELECT * FROM t WHERE a = ? ORDER BY " + _pys_allowed_identifier(w, ("id", "title DESC")), (v,))\n')
+                   '    cur.execute("SELECT * FROM t WHERE a = ? ORDER BY " + _allowed_identifier(w, ("id", "title DESC")), (v,))\n')
 
 
 def test_table_name_slot_with_allowlist_and_helper_is_idempotent():
     src = ("import sqlite3\n\n\n" + HELPER + "\n\n\ndef f(cur, v, w, rows):\n"
            "    cur.execute(f\"SELECT * FROM {w}\")\n")
     out = fixed(src, params={"paramstyle": "qmark", "identifier_allowlist": ["users"]})
-    assert out.count("def _pys_allowed_identifier") == 1
-    assert out.endswith('    cur.execute("SELECT * FROM " + _pys_allowed_identifier(w, ("users",)))\n')
+    assert out.count("def _allowed_identifier") == 1
+    assert out.endswith('    cur.execute("SELECT * FROM " + _allowed_identifier(w, ("users",)))\n')
 
 
 def test_quoted_identifier_slot_with_allowlist():
     src = body('cur.execute(f\'SELECT "{w}" FROM t WHERE a = {v}\')')
     out = fixed(src, params={"paramstyle": "qmark", "identifier_allowlist": ["name"]})
-    assert ("cur.execute('SELECT \"' + _pys_allowed_identifier(w, ('name',)) + '\" FROM t WHERE a = ?', (v,))") in out, out
+    assert ("cur.execute('SELECT \"' + _allowed_identifier(w, ('name',)) + '\" FROM t WHERE a = ?', (v,))") in out, out
 
 
 def test_allowlist_helper_behaviour():
     ns: Dict[str, Any] = {}
     exec(sql_param.HELPER_SOURCE, ns)
-    guard = ns["_pys_allowed_identifier"]
+    guard = ns["_allowed_identifier"]
     assert guard("id", ("id", "name")) == "id"
     for bad in ("id; DROP TABLE t", "ID", "", None, 5, "id ", ("id",)):
         with pytest.raises(ValueError):
@@ -650,5 +650,5 @@ def test_project_statements_are_fixed_one_by_one_and_behaviour_is_kept(tmp_path)
     # the payload is data now: SQLite compares an INTEGER column with non-numeric TEXT, no row 7 is injected
     assert [7] not in after["attacks"]["price"] and after["attacks"]["column"] == "ValueError"
     text = (root / "shop.py").read_text(encoding="utf-8")
-    assert text.count("_pys_allowed_identifier") == 2 and "Zoë's café" in text
+    assert text.count("_allowed_identifier") == 2 and "Zoë's café" in text
     ast.parse(text)

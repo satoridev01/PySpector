@@ -89,7 +89,7 @@ def test_registered_with_typed_parameters():
 def test_helper_behaviour():
     ns: Dict[str, Any] = {}
     exec(orm_allowlist.HELPER_SOURCE, ns)
-    guard = ns["_pys_allowed_field"]
+    guard = ns["_allowed_field"]
     allowed = ("id", "title")
     assert guard("id", allowed) == "id" and guard("-title", allowed, True) == "-title"
     assert guard("title", allowed, True) == "title"
@@ -109,34 +109,34 @@ def test_helper_behaviour():
 EXACT = [
     pytest.param("def f(request):\n    sort = request.GET.get('sort')\n    return Entry.objects.order_by(sort)\n",
                  "order_by(", "Entry.objects.order_by",
-                 "    return Entry.objects.order_by(_pys_allowed_field(sort, %s, True))\n" % FIELDS, id="order-by-name"),
+                 "    return Entry.objects.order_by(_allowed_field(sort, %s, True))\n" % FIELDS, id="order-by-name"),
     pytest.param("def f(request):\n    return Entry.objects.values_list(request.GET['f'], flat=True)\n",
                  "values_list(", "Entry.objects.values_list",
-                 "    return Entry.objects.values_list(_pys_allowed_field(request.GET['f'], %s), flat=True)\n" % FIELDS,
+                 "    return Entry.objects.values_list(_allowed_field(request.GET['f'], %s), flat=True)\n" % FIELDS,
                  id="values-list-keeps-flat"),
     pytest.param("def f(request):\n    return Entry.objects.values('id', request.GET['f'])\n",
                  "values(", "Entry.objects.values",
-                 "    return Entry.objects.values('id', _pys_allowed_field(request.GET['f'], %s))\n" % FIELDS,
+                 "    return Entry.objects.values('id', _allowed_field(request.GET['f'], %s))\n" % FIELDS,
                  id="values-only-the-dangerous-argument-is-wrapped"),
     pytest.param("def f(request):\n    return Entry.objects.filter(price__gt=1).exclude(title='x').order_by(request.GET['s'])\n",
                  "order_by(", "Entry.objects.filter(price__gt=1).exclude(title='x').order_by",
                  "    return Entry.objects.filter(price__gt=1).exclude(title='x').order_by("
-                 "_pys_allowed_field(request.GET['s'], %s, True))\n" % FIELDS, id="chained-queryset"),
+                 "_allowed_field(request.GET['s'], %s, True))\n" % FIELDS, id="chained-queryset"),
     pytest.param("def f(request):\n    qs = Entry.objects.all()\n    return qs.order_by('-' + request.GET['s'])\n",
                  "order_by(", "qs.order_by",
-                 "    return qs.order_by(_pys_allowed_field('-' + request.GET['s'], %s, True))\n" % FIELDS,
+                 "    return qs.order_by(_allowed_field('-' + request.GET['s'], %s, True))\n" % FIELDS,
                  id="variable-receiver-concat"),
     pytest.param("def f(request):\n    names = request.GET.getlist('s')\n    return Entry.objects.order_by(*names)\n",
                  "order_by(", "Entry.objects.order_by",
-                 "    return Entry.objects.order_by(*[_pys_allowed_field(_pys_field, %s, True) for _pys_field in names])\n"
+                 "    return Entry.objects.order_by(*[_allowed_field(_field_name, %s, True) for _field_name in names])\n"
                  % FIELDS, id="starred-argument"),
     pytest.param("def f(request):\n    return Entry.objects.extra(order_by=[request.GET['s']])\n",
                  "extra(", "Entry.objects.extra",
-                 "    return Entry.objects.extra(order_by=[_pys_allowed_field(request.GET['s'], %s, True)])\n" % FIELDS,
+                 "    return Entry.objects.extra(order_by=[_allowed_field(request.GET['s'], %s, True)])\n" % FIELDS,
                  id="extra-order-by"),
     pytest.param("def f(request):\n    return Entry.objects.extra(order_by=['title', request.GET['s']])\n",
                  "extra(", "Entry.objects.extra",
-                 "    return Entry.objects.extra(order_by=['title', _pys_allowed_field(request.GET['s'], %s, True)])\n"
+                 "    return Entry.objects.extra(order_by=['title', _allowed_field(request.GET['s'], %s, True)])\n"
                  % FIELDS, id="extra-order-by-constant-sibling"),
 ]
 
@@ -157,7 +157,7 @@ def test_code_comments_blank_lines_and_trailing_comments_are_preserved():
                    "    rows = Entry.objects.order_by(sort)  # trailing comment\n\n    return rows  # done\n")
     out = fixed(src, "order_by(", "Entry.objects.order_by")
     assert out.endswith("# the listing view\ndef f(request):\n    # sort order chosen by the user\n"
-                        "    sort = request.GET['s']\n\n    rows = Entry.objects.order_by(_pys_allowed_field(sort, %s, True))"
+                        "    sort = request.GET['s']\n\n    rows = Entry.objects.order_by(_allowed_field(sort, %s, True))"
                         "  # trailing comment\n\n    return rows  # done\n" % FIELDS)
 
 
@@ -171,7 +171,7 @@ def test_crlf_and_non_ascii_source():
     op = registry.get(OP)
     edit = op.apply(op.match(ctx), registry.validate_params(OP, {}))
     assert "\r\n" in edit.new_source and "\n" not in edit.new_source.replace("\r\n", "")
-    assert "label = 'ñandú'; return Entry.objects.order_by(_pys_allowed_field(request.GET['s'], %s, True))  # コメント" % FIELDS \
+    assert "label = 'ñandú'; return Entry.objects.order_by(_allowed_field(request.GET['s'], %s, True))  # コメント" % FIELDS \
         in edit.new_source
     ast.parse(edit.new_source)
 
@@ -179,9 +179,9 @@ def test_crlf_and_non_ascii_source():
 def test_descriptor_span_selects_the_dangerous_argument():
     src = MODEL + "def f(request, a):\n    return Entry.objects.values(a, request.GET['f'])\n"
     out = fixed(src, "values(", "Entry.objects.values", arg_index=1, with_arg_span=True)
-    assert "Entry.objects.values(a, _pys_allowed_field(request.GET['f']" in out
+    assert "Entry.objects.values(a, _allowed_field(request.GET['f']" in out
     out0 = fixed(src, "values(", "Entry.objects.values", arg_index=0, with_arg_span=True)
-    assert "Entry.objects.values(_pys_allowed_field(a, " in out0 and "request.GET['f'])" in out0
+    assert "Entry.objects.values(_allowed_field(a, " in out0 and "request.GET['f'])" in out0
 
 
 def test_implicit_django_id_and_pk_unless_a_primary_key_is_declared():
@@ -196,9 +196,9 @@ def test_sqlalchemy_columns_do_not_get_implicit_names(tmp_path):
     shutil.copytree(FIXTURES / "orm_allowlist" / "flask_sqlalchemy_project", tmp_path / "p")
     src = (tmp_path / "p" / "views.py").read_text(encoding="utf-8")
     out = fixed(src, "order_by(", "session.query(Item).order_by", root=tmp_path / "p", rel="views.py")
-    assert 'order_by(_pys_allowed_field(request.args["sort"], ("id", "name", "price"), True))' in out
+    assert 'order_by(_allowed_field(request.args["sort"], ("id", "name", "price"), True))' in out
     out2 = fixed(src, "values_list(", "Item.query.values_list", root=tmp_path / "p", rel="views.py")
-    assert 'values_list(_pys_allowed_field(request.args["col"], ("id", "name", "price")))' in out2
+    assert 'values_list(_allowed_field(request.args["col"], ("id", "name", "price")))' in out2
 
 
 # --------------------------------------------------------------------------------------------
@@ -219,20 +219,20 @@ def test_relative_import_foreign_key_abstract_base_and_many_to_many(django_proje
     src = (django_project / "shop" / "views.py").read_text(encoding="utf-8")
     out = fixed(src, "order_by(", "Product.objects.filter(price__gt=0).order_by", root=django_project,
                 rel="shop/views.py")
-    assert "order_by(_pys_allowed_field(sort, %s, True))" % PRODUCT_FIELDS in out
+    assert "order_by(_allowed_field(sort, %s, True))" % PRODUCT_FIELDS in out
     assert "tags" not in out.split("def listing")[1] and "display_name" not in out    # M2M / property are not fields
 
 
 def test_module_import_attribute_access(django_project):
     src = (django_project / "shop" / "other.py").read_text(encoding="utf-8")
     out = fixed(src, "values_list(", "models.Product.objects.values_list", root=django_project, rel="shop/other.py")
-    assert "values_list(_pys_allowed_field(field, %s), flat=True)" % PRODUCT_FIELDS in out
+    assert "values_list(_allowed_field(field, %s), flat=True)" % PRODUCT_FIELDS in out
 
 
 def test_reexport_through_a_package_init_and_explicit_primary_key(django_project):
     src = (django_project / "shop" / "widgets.py").read_text(encoding="utf-8")
     out = fixed(src, "order_by(", "Widget.objects.order_by", root=django_project, rel="shop/widgets.py")
-    assert '_pys_allowed_field(request.GET["order"], ("label", "pk", "pk_code"), True)' in out
+    assert '_allowed_field(request.GET["order"], ("label", "pk", "pk_code"), True)' in out
 
 
 def test_manager_parameter_is_refused_but_a_recipe_allowlist_fixes_it(django_project):
@@ -240,7 +240,7 @@ def test_manager_parameter_is_refused_but_a_recipe_allowlist_fixes_it(django_pro
     assert "function parameter" in refusal(src, "order_by(", "manager.order_by", root=django_project, rel="shop/dynamic.py")
     out = fixed(src, "order_by(", "manager.order_by", root=django_project, rel="shop/dynamic.py",
                 params={"allowed": ["title", "price"]})
-    assert 'manager.order_by(_pys_allowed_field(key, ("title", "price"), True))' in out
+    assert 'manager.order_by(_allowed_field(key, ("title", "price"), True))' in out
 
 
 # --------------------------------------------------------------------------------------------
@@ -250,30 +250,30 @@ def test_manager_parameter_is_refused_but_a_recipe_allowlist_fixes_it(django_pro
 def test_recipe_allowlist_overrides_the_model():
     src = MODEL + "def f(request):\n    return Entry.objects.order_by(request.GET['s'])\n"
     out = fixed(src, "order_by(", "Entry.objects.order_by", params={"allowed": ["price", "price", "title"]})
-    assert '_pys_allowed_field(request.GET[\'s\'], ("price", "title"), True)' in out
+    assert '_allowed_field(request.GET[\'s\'], ("price", "title"), True)' in out
 
 
 def test_allow_descending_false_drops_the_flag():
     src = MODEL + "def f(request):\n    return Entry.objects.order_by(request.GET['s'])\n"
     out = fixed(src, "order_by(", "Entry.objects.order_by", params={"allow_descending": False})
-    assert "_pys_allowed_field(request.GET['s'], %s)" % FIELDS in out
+    assert "_allowed_field(request.GET['s'], %s)" % FIELDS in out
 
 
 def test_fallback_is_passed_as_a_keyword():
     src = MODEL + "def f(request):\n    return Entry.objects.order_by(request.GET['s'])\n"
     out = fixed(src, "order_by(", "Entry.objects.order_by", params={"fallback": "title"})
-    assert "_pys_allowed_field(request.GET['s'], %s, True, fallback=\"title\")" % FIELDS in out
+    assert "_allowed_field(request.GET['s'], %s, True, fallback=\"title\")" % FIELDS in out
     assert "is not one of the allowed" in refusal(src, "order_by(", "Entry.objects.order_by", params={"fallback": "nope"})
 
 
 def test_helper_already_present_is_not_duplicated():
     src = MODEL.replace("from django.db import models\n\n\n", "from django.db import models\n\n\n" + HELPER + "\n\n\n") \
         + "def f(request):\n    return Entry.objects.order_by(request.GET['s'])\n"
-    assert fixed(src, "order_by(", "Entry.objects.order_by").count("def _pys_allowed_field") == 1
+    assert fixed(src, "order_by(", "Entry.objects.order_by").count("def _allowed_field") == 1
 
 
 def test_helper_name_taken_by_something_else_is_refused():
-    src = MODEL + "def _pys_allowed_field(a, b):\n    return a\n\n\ndef f(request):\n    return Entry.objects.order_by(request.GET['s'])\n"
+    src = MODEL + "def _allowed_field(a, b):\n    return a\n\n\ndef f(request):\n    return Entry.objects.order_by(request.GET['s'])\n"
     assert "already defined differently" in refusal(src, "order_by(", "Entry.objects.order_by")
 
 
@@ -326,7 +326,7 @@ def test_raw_identifier_slot_needs_the_allowlist_parameter():
     src = "class Entry:\n    objects = None\n\n\ndef f(c, t):\n    return Entry.objects.raw(f\"SELECT * FROM e ORDER BY {c}\")\n"
     assert "identifier_allowlist" in refusal(src, "raw(", "Entry.objects.raw")
     out = fixed(src, "raw(", "Entry.objects.raw", params={"allowed": ["title", "price"]})
-    assert 'Entry.objects.raw("SELECT * FROM e ORDER BY " + _pys_allowed_identifier(c, ("title", "price")))' in out
+    assert 'Entry.objects.raw("SELECT * FROM e ORDER BY " + _allowed_identifier(c, ("title", "price")))' in out
 
 
 # --------------------------------------------------------------------------------------------
@@ -525,4 +525,4 @@ def test_engine_integration_proposes_and_applies(tmp_path):
     assert isinstance(proposal, FixProposal) and proposal.operator == OP
     proposal.apply_to(tmp_path)
     ast.parse((tmp_path / "app.py").read_text(encoding="utf-8"))
-    assert "_pys_allowed_field(request.GET['s']" in (tmp_path / "app.py").read_text(encoding="utf-8")
+    assert "_allowed_field(request.GET['s']" in (tmp_path / "app.py").read_text(encoding="utf-8")

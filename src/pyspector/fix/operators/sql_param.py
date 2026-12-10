@@ -22,7 +22,7 @@ How
       values are wrapped in ``int()``.
     * **identifier / keyword / fragment** (table or column names, ``ORDER BY`` keys, a whole condition):
       *cannot* be bound.  The fix refuses unless the recipe supplies ``identifier_allowlist``; then the
-      value is passed through an injected, idempotent guard ``_pys_allowed_identifier(value, (...))`` that
+      value is passed through an injected, idempotent guard ``_allowed_identifier(value, (...))`` that
       raises ``ValueError`` for anything outside the allowlist.
 
     The correct **paramstyle** is inferred per driver by tracing the receiver (``sqlite3.connect()``,
@@ -70,8 +70,8 @@ OPERATOR_ID = "parameterized-sql-query"
 
 SQL_METHODS = ("execute", "executemany")
 
-HELPER_NAME = "_pys_allowed_identifier"
-HELPER_SOURCE = '''def _pys_allowed_identifier(value, allowed):
+HELPER_NAME = "_allowed_identifier"
+HELPER_SOURCE = '''def _allowed_identifier(value, allowed):
     """Return ``value`` when it is one of the ``allowed`` SQL identifiers; refuse anything else."""
     if isinstance(value, str) and value in allowed:
         return value
@@ -596,7 +596,7 @@ def render_literal(text: str, start: str, encoding: str) -> cst.SimpleString:
 
 def render_sql(plan: SqlPlan, style: str, allowlist: Sequence[str], encoding: str,
                original: cst.BaseExpression) -> cst.BaseExpression:
-    """The new SQL expression: one literal, or ``"..." + _pys_allowed_identifier(x, (...)) + "..."``."""
+    """The new SQL expression: one literal, or ``"..." + _allowed_identifier(x, (...)) + "..."``."""
     ph = _PLACEHOLDER[style]
     operands: List[cst.BaseExpression] = []
     acc = ""
@@ -1169,7 +1169,7 @@ class ParameterizedSqlOperator(FixOperator):
         else:
             raise NoSafeFix("executemany: the interpolated values sit between the row placeholders", self.id)
         extra = cst.Tuple(elements=[cst.Element(value=np.node) for np in plan.new_params])
-        row = cst.Name("_pys_row")
+        row = cst.Name("_row")
         as_tuple = cstutil.call_node(cst.Name("tuple"), [row])
         element = cst.BinaryOperation(left=extra if leading else as_tuple, operator=cst.Add(),
                                       right=as_tuple if leading else extra)

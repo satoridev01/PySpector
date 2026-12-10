@@ -208,17 +208,17 @@ def test_descriptor_framework_decides_when_the_module_does_not():
 def test_no_framework_falls_back_to_a_self_contained_scrypt_helper():
     src = "from fastapi import FastAPI\n\napp = FastAPI()\n\n\ndef f(u, pw):\n    User.objects.create(username=u, password=pw)\n"
     out = fixed(src, "create(", "User.objects.create")
-    assert "password=_pys_hash_password(pw)" in out
-    assert "def _pys_hash_password(password):" in out and "def _pys_check_password(stored, password):" in out
+    assert "password=_hash_password_securely(pw)" in out
+    assert "def _hash_password_securely(password):" in out and "def _check_password_hash(stored, password):" in out
     assert "import hashlib" in out and "pyspector" not in out and "werkzeug" not in out
-    assert out.index("def _pys_hash_password") < out.index("def f(u, pw)")
+    assert out.index("def _hash_password_securely") < out.index("def f(u, pw)")
 
 
 def test_scrypt_without_verifier_and_idempotent_helpers():
     src = "def f(u, pw):\n    User.objects.create(username=u, password=pw)\n"
     out = fixed(src, "create(", "User.objects.create", params={"scheme": "scrypt", "include_verifier": False})
-    assert "_pys_check_password" not in out and out.count("def _pys_hash_password") == 1
-    again = fixed(out.replace("password=_pys_hash_password(pw)", "password=pw"), "create(", "User.objects.create",
+    assert "_check_password_hash" not in out and out.count("def _hash_password_securely") == 1
+    again = fixed(out.replace("password=_hash_password_securely(pw)", "password=pw"), "create(", "User.objects.create",
                   params={"scheme": "scrypt", "include_verifier": False})
     assert again == out
 
@@ -270,11 +270,11 @@ def test_scrypt_fallback_hash_is_werkzeug_compatible_and_checks_constant_time():
     exec(compile(patched, "case.py", "exec"), ns)
     stored = ns["go"]("tr0ub4dor&3")["password"]
     assert stored.startswith("scrypt:32768:8:1$") and "tr0ub4dor" not in stored
-    assert check_password_hash(stored, "tr0ub4dor&3") and ns["_pys_check_password"](stored, "tr0ub4dor&3") is True
-    assert ns["_pys_check_password"](stored, "tr0ub4dor&4") is False
-    assert ns["_pys_check_password"](generate_password_hash("abc", method="scrypt"), "abc") is True   # reads Werkzeug's own
+    assert check_password_hash(stored, "tr0ub4dor&3") and ns["_check_password_hash"](stored, "tr0ub4dor&3") is True
+    assert ns["_check_password_hash"](stored, "tr0ub4dor&4") is False
+    assert ns["_check_password_hash"](generate_password_hash("abc", method="scrypt"), "abc") is True   # reads Werkzeug's own
     for junk in ("", "plain", "scrypt:1:1:1$x", None, "pbkdf2:sha256:1$a$b"):
-        assert ns["_pys_check_password"](junk, "abc") is False
+        assert ns["_check_password_hash"](junk, "abc") is False
     assert ns["go"]("same")["password"] != ns["go"]("same")["password"]
 
 
@@ -434,7 +434,7 @@ def test_hash_name_bound_to_something_else_is_refused():
 
 
 def test_scrypt_helper_name_taken_is_refused():
-    src = "def _pys_hash_password(x):\n    return x\n\n\ndef f(u, pw):\n    User.objects.create(username=u, password=pw)\n"
+    src = "def _hash_password_securely(x):\n    return x\n\n\ndef f(u, pw):\n    User.objects.create(username=u, password=pw)\n"
     assert "already defined differently" in refusal(src, "create(", "User.objects.create", params={"scheme": "scrypt"})
 
 

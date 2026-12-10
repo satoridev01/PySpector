@@ -3,9 +3,9 @@
 Closes ORM injection through attacker-controlled *field names* and raw SQL fragments of Django-style
 querysets::
 
-    Entry.objects.order_by(sort)          ->  Entry.objects.order_by(_pys_allowed_field(sort, ("id", "title"), True))
-    Entry.objects.values_list(field)      ->  Entry.objects.values_list(_pys_allowed_field(field, ("id", "title")))
-    Entry.objects.extra(order_by=[key])   ->  Entry.objects.extra(order_by=[_pys_allowed_field(key, (...), True)])
+    Entry.objects.order_by(sort)          ->  Entry.objects.order_by(_allowed_field(sort, ("id", "title"), True))
+    Entry.objects.values_list(field)      ->  Entry.objects.values_list(_allowed_field(field, ("id", "title")))
+    Entry.objects.extra(order_by=[key])   ->  Entry.objects.extra(order_by=[_allowed_field(key, (...), True)])
     Entry.objects.raw("... '%s'" % title) ->  Entry.objects.raw("... %s", [str(title)])
     Entry.objects.extra(where=["a = '%s'" % v])  ->  Entry.objects.extra(where=["a = %s"], params=[str(v)])
 
@@ -17,7 +17,7 @@ How the allowlist is obtained (never guessed)
        abstract base classes); the class body's field declarations (``*Field(...)``, ``ForeignKey``,
        ``OneToOneField``, ``Column``, ``mapped_column``) give the names (a foreign key also contributes
        ``<name>_id``; Django models also allow ``pk`` and the implicit ``id``).
-    The check is a small injected, idempotent helper ``_pys_allowed_field(value, allowed, descending=False,
+    The check is a small injected, idempotent helper ``_allowed_field(value, allowed, descending=False,
     fallback=None)``: it returns ``value`` unchanged when it is an allowed name (``-name`` too when
     ``descending``, i.e. ``order_by``/``extra(order_by=...)`` and ``allow_descending``), raises
     ``ValueError`` otherwise, or returns ``fallback`` when the recipe set one.  Relation traversals
@@ -26,7 +26,7 @@ How the allowlist is obtained (never guessed)
 Raw fragments are not field names: ``raw()`` and ``extra(where=[...])`` built from interpolated values are
 rewritten to ``%s`` placeholders + a parameter list with the machinery of
 :mod:`pyspector.fix.operators.sql_param` (Django cursors use ``%s`` on every backend); an interpolated
-*identifier* in ``raw()`` is guarded with ``allowed`` (``_pys_allowed_identifier``).
+*identifier* in ``raw()`` is guarded with ``allowed`` (``_allowed_identifier``).
 
 Parameters (typed, recipe-selectable)
     ``allowed`` (array of strings, default none: derive), ``allow_descending`` (bool, default true),
@@ -69,8 +69,8 @@ ALL_METHODS = FIELD_METHODS + ("extra", "raw")
 _SENSITIVE_FIELD_RE = re.compile(
     attr_allowlist._SENSITIVE_RE.pattern + r"|hash|salt|api_?key|ssn|otp|session|cvv|card_?num|signature",
     re.I)
-HELPER_NAME = "_pys_allowed_field"
-HELPER_SOURCE = '''def _pys_allowed_field(value, allowed, descending=False, fallback=None):
+HELPER_NAME = "_allowed_field"
+HELPER_SOURCE = '''def _allowed_field(value, allowed, descending=False, fallback=None):
     """Return ``value`` when it names one of the ``allowed`` model fields (``-name`` too when ``descending``)."""
     name = value
     if descending and isinstance(name, str) and name.startswith("-"):
@@ -574,8 +574,8 @@ class OrmFieldAllowlistOperator(FixOperator):
                 arg = args[pos]
                 if arg.star == "*":
                     comp = cst.ListComp(
-                        elt=guard(cst.Name("_pys_field")),
-                        for_in=cst.CompFor(target=cst.Name("_pys_field"), iter=arg.value))
+                        elt=guard(cst.Name("_field_name")),
+                        for_in=cst.CompFor(target=cst.Name("_field_name"), iter=arg.value))
                     args[pos] = arg.with_changes(value=comp)
                 elif arg.star:
                     raise NoSafeFix("unsupported starred argument", self.id)

@@ -94,7 +94,7 @@ class Evil:
     (12, "12"), (None, "None"), (b"a\nb", "b'a\\nb'"), (Evil(), "a\\nb"), ("", ""),
 ])
 def test_escape_helper(value, expected):
-    assert load(log_normalize.ESCAPE_SOURCE)["_pys_log_safe"](value) == expected
+    assert load(log_normalize.ESCAPE_SOURCE)["_log_safe"](value) == expected
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -102,7 +102,7 @@ def test_escape_helper(value, expected):
     (7, "7"), (Evil(), "ab"),
 ])
 def test_strip_helper(value, expected):
-    assert load(log_normalize.STRIP_SOURCE)["_pys_log_strip"](value) == expected
+    assert load(log_normalize.STRIP_SOURCE)["_log_strip"](value) == expected
 
 
 # --------------------------------------------------------------------------------------------
@@ -111,50 +111,50 @@ def test_strip_helper(value, expected):
 
 EXACT = [
     pytest.param("def f(user):\n    logging.info(\"login attempt for user %s\", user)\n",
-                 "def f(user):\n    logging.info(\"login attempt for user %s\", _pys_log_safe(user))\n",
+                 "def f(user):\n    logging.info(\"login attempt for user %s\", _log_safe(user))\n",
                  "logging.info", id="percent-arg"),
     pytest.param("def f(user, n):\n    logging.info(\"attempt %d for user %s\", n, user)\n",
-                 "def f(user, n):\n    logging.info(\"attempt %d for user %s\", n, _pys_log_safe(user))\n",
+                 "def f(user, n):\n    logging.info(\"attempt %d for user %s\", n, _log_safe(user))\n",
                  "logging.info", id="numeric-conversion-untouched"),
     pytest.param("def f(a, b):\n    logging.warning('%s -> %s', a, b)\n",
-                 "def f(a, b):\n    logging.warning('%s -> %s', _pys_log_safe(a), _pys_log_safe(b))\n",
+                 "def f(a, b):\n    logging.warning('%s -> %s', _log_safe(a), _log_safe(b))\n",
                  "logging.warning", id="two-arguments"),
     pytest.param("def f(a, b):\n    logging.warning('%r and %s', a, b)\n",
-                 "def f(a, b):\n    logging.warning('%r and %s', a, _pys_log_safe(b))\n",
+                 "def f(a, b):\n    logging.warning('%r and %s', a, _log_safe(b))\n",
                  "logging.warning", id="r-conversion-already-escaped"),
     pytest.param("def f(a):\n    logging.error('100%% sure: %s', a)\n",
-                 "def f(a):\n    logging.error('100%% sure: %s', _pys_log_safe(a))\n", "logging.error",
+                 "def f(a):\n    logging.error('100%% sure: %s', _log_safe(a))\n", "logging.error",
                  id="escaped-percent"),
     pytest.param("def f(a, items):\n    logging.debug('%s has %s items', a, len(items))\n",
-                 "def f(a, items):\n    logging.debug('%s has %s items', _pys_log_safe(a), len(items))\n",
+                 "def f(a, items):\n    logging.debug('%s has %s items', _log_safe(a), len(items))\n",
                  "logging.debug", id="len-result-is-numeric"),
     pytest.param("def f(a):\n    logging.info('%s %s', a, 'const')\n",
-                 "def f(a):\n    logging.info('%s %s', _pys_log_safe(a), 'const')\n", "logging.info",
+                 "def f(a):\n    logging.info('%s %s', _log_safe(a), 'const')\n", "logging.info",
                  id="literal-argument-untouched"),
     pytest.param("def f(q):\n    logging.warning(\"search query: \" + q)\n",
-                 "def f(q):\n    logging.warning(\"search query: \" + _pys_log_safe(q))\n", "logging.warning",
+                 "def f(q):\n    logging.warning(\"search query: \" + _log_safe(q))\n", "logging.warning",
                  id="concat"),
     pytest.param("def f(q, ip):\n    logging.warning(\"search \" + q + \" from \" + ip)\n",
-                 "def f(q, ip):\n    logging.warning(\"search \" + _pys_log_safe(q) + \" from \" + _pys_log_safe(ip))\n",
+                 "def f(q, ip):\n    logging.warning(\"search \" + _log_safe(q) + \" from \" + _log_safe(ip))\n",
                  "logging.warning", id="concat-two-operands"),
     pytest.param("def f(token, ip):\n    logging.error(f\"bad token {token} from {ip} ({len(ip)})\")\n",
-                 "def f(token, ip):\n    logging.error(f\"bad token {_pys_log_safe(token)} from {_pys_log_safe(ip)} ({len(ip)})\")\n",
+                 "def f(token, ip):\n    logging.error(f\"bad token {_log_safe(token)} from {_log_safe(ip)} ({len(ip)})\")\n",
                  "logging.error", id="fstring"),
     pytest.param("def f(a, b):\n    logging.info(\"%s/%s\" % (a, b))\n",
-                 "def f(a, b):\n    logging.info(\"%s/%s\" % (_pys_log_safe(a), _pys_log_safe(b)))\n",
+                 "def f(a, b):\n    logging.info(\"%s/%s\" % (_log_safe(a), _log_safe(b)))\n",
                  "logging.info", id="percent-built-message"),
     pytest.param("def f(a):\n    logging.info(\"user {}\".format(a))\n",
-                 "def f(a):\n    logging.info(\"user {}\".format(_pys_log_safe(a)))\n", "logging.info", id="format-built"),
+                 "def f(a):\n    logging.info(\"user {}\".format(_log_safe(a)))\n", "logging.info", id="format-built"),
     pytest.param("def f(a):\n    logging.info(\"user %d\" % int(a))\n", None, "logging.info", id="__refused__"),
-    pytest.param("def f(msg):\n    logging.info(msg)\n", "def f(msg):\n    logging.info(_pys_log_safe(msg))\n",
+    pytest.param("def f(msg):\n    logging.info(msg)\n", "def f(msg):\n    logging.info(_log_safe(msg))\n",
                  "logging.info", id="message-variable"),
     pytest.param("def f(a):\n    logging.info(\"a: \"\n                 \"%s\", a)\n",
-                 "def f(a):\n    logging.info(\"a: \"\n                 \"%s\", _pys_log_safe(a))\n", "logging.info", id="implicit-concat-format"),
+                 "def f(a):\n    logging.info(\"a: \"\n                 \"%s\", _log_safe(a))\n", "logging.info", id="implicit-concat-format"),
     pytest.param("def f(a):\n    logging.exception(\"failed for %s\", a, exc_info=True, extra={'k': 1})\n",
-                 "def f(a):\n    logging.exception(\"failed for %s\", _pys_log_safe(a), exc_info=True, extra={'k': 1})\n",
+                 "def f(a):\n    logging.exception(\"failed for %s\", _log_safe(a), exc_info=True, extra={'k': 1})\n",
                  "logging.exception", id="keywords-preserved"),
     pytest.param("def f(a):\n    logging.log(logging.INFO, \"v=%s\", a)\n",
-                 "def f(a):\n    logging.log(logging.INFO, \"v=%s\", _pys_log_safe(a))\n", "logging.log",
+                 "def f(a):\n    logging.log(logging.INFO, \"v=%s\", _log_safe(a))\n", "logging.log",
                  id="log-with-level"),
 ]
 EXACT = [p for p in EXACT if p.id != "__refused__"]
@@ -179,13 +179,13 @@ LOGGERS = [
 @pytest.mark.parametrize("body,call", LOGGERS)
 def test_logger_receivers(body, call):
     out = fixed("import logging\n\n\n" + body, needle=call.split(".")[-1] + "(", call=call)
-    assert "_pys_log_safe(a)" in out and out.count("def _pys_log_safe") == 1
+    assert "_log_safe(a)" in out and out.count("def _log_safe") == 1
     ast.parse(out)
 
 
 def test_helper_is_idempotent_when_already_present():
     src = wrap("def f(a):\n    logging.info('x %s', a)\n")
-    assert fixed(src.replace("_pys_log_safe(a)", "a"), "logging.info", "logging.info").count("def _pys_log_safe") == 1
+    assert fixed(src.replace("_log_safe(a)", "a"), "logging.info", "logging.info").count("def _log_safe") == 1
 
 
 def test_comments_blank_lines_crlf_and_non_ascii_are_preserved():
@@ -199,7 +199,7 @@ def test_comments_blank_lines_crlf_and_non_ascii_are_preserved():
     op = registry.get(OP)
     out = op.apply(op.match(ctx), registry.validate_params(OP, {})).new_source
     assert "\r\n" in out and "\n" not in out.replace("\r\n", "")
-    assert "    label = 'ñandú'; logging.info('user %s', _pys_log_safe(a))  # コメント\r\n" in out
+    assert "    label = 'ñandú'; logging.info('user %s', _log_safe(a))  # コメント\r\n" in out
     assert "# audit trail\r\ndef f(a):\r\n    # who\r\n" in out and out.endswith("    return label  # done\r\n")
     ast.parse(out)
 
@@ -211,7 +211,7 @@ def test_comments_blank_lines_crlf_and_non_ascii_are_preserved():
 def test_strip_mode():
     out = fixed("import logging\n\n\ndef f(a, q):\n    logging.info('u %s', a)\n    logging.info('q ' + q)\n",
                 needle="u %s", call="logging.info", params={"mode": "strip"})
-    assert out == wrap("def f(a, q):\n    logging.info('u %s', _pys_log_strip(a))\n    logging.info('q ' + q)\n", STRIP)
+    assert out == wrap("def f(a, q):\n    logging.info('u %s', _log_strip(a))\n    logging.info('q ' + q)\n", STRIP)
 
 
 def test_repr_mode_percent_arguments_and_fstrings():
@@ -302,12 +302,12 @@ def test_extra_and_exc_info_keep_working():
                 "        logging.exception('boom %s', value, extra={'who': value})\n    return stream.getvalue().splitlines()[0]\n")
     patched = fixed(original, needle="logging.exception", call="logging.exception")
     assert captured(original, "alice", scratch_dir()) == captured(patched, "alice", scratch_dir()) == "ERROR:root:boom alice"
-    assert "_pys_log_safe(value)" in patched and "extra={'who': value}" in patched
+    assert "_log_safe(value)" in patched and "extra={'who': value}" in patched
 
 
 def test_lazy_percent_style_is_kept():
     patched = fixed("import logging\n\n\ndef f(a):\n    logging.info('x %s', a)\n", needle="logging.info", call="logging.info")
-    assert "logging.info('x %s', _pys_log_safe(a))" in patched and "f'" not in patched and ".format(" not in patched
+    assert "logging.info('x %s', _log_safe(a))" in patched and "f'" not in patched and ".format(" not in patched
 
 
 # --------------------------------------------------------------------------------------------
@@ -346,7 +346,7 @@ def test_builtin_str_shadowed_is_refused():
 
 
 def test_helper_name_taken_is_refused():
-    src = "import logging\n\n\ndef _pys_log_safe(v):\n    return v\n\n\ndef f(a):\n    logging.info('x %s', a)\n"
+    src = "import logging\n\n\ndef _log_safe(v):\n    return v\n\n\ndef f(a):\n    logging.info('x %s', a)\n"
     assert "already defined differently" in refusal(src, needle="logging.info('x", call="logging.info")
 
 
@@ -375,7 +375,7 @@ def test_engine_integration(tmp_path):
     assert isinstance(proposal, FixProposal) and proposal.operator == OP
     proposal.apply_to(tmp_path)
     ast.parse((tmp_path / "app.py").read_text(encoding="utf-8"))
-    assert "logging.info('x %s', _pys_log_safe(a))" in (tmp_path / "app.py").read_text(encoding="utf-8")
+    assert "logging.info('x %s', _log_safe(a))" in (tmp_path / "app.py").read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------------------------
@@ -415,7 +415,7 @@ def test_project_logging_calls_are_fixed_one_by_one(tmp_path, mode):
     for out in after["forged"]:
         assert out.count("\n") == 1 and "\nINFO:audit:forged record" not in out, out    # one record per call
     text = (root / "audit.py").read_text(encoding="utf-8")
-    helper = "_pys_log_safe" if mode == "escape" else "_pys_log_strip"
+    helper = "_log_safe" if mode == "escape" else "_log_strip"
     assert text.count("def " + helper) == 1 and "100% sure" not in text
     assert 'log.info("login attempt %d for user %s", attempt, ' + helper + '(user))' in text
     assert 'log.debug("note: {}".format(' + helper + '(text)), exc_info=exc, extra={"origin": "web"})' in text

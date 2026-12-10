@@ -4,16 +4,16 @@ Neutralises CR/LF (and other control characters) in attacker-controlled data bef
 call, keeping the call structured (lazy ``%``-arguments stay ``%``-arguments, ``extra=``/``exc_info=``
 untouched)::
 
-    logging.info("login attempt for user %s", user)  ->  logging.info("login attempt for user %s", _pys_log_safe(user))
-    logger.warning("search: " + q)                   ->  logger.warning("search: " + _pys_log_safe(q))
-    log.error(f"bad token {token} from {ip}")        ->  log.error(f"bad token {_pys_log_safe(token)} from {_pys_log_safe(ip)}")
+    logging.info("login attempt for user %s", user)  ->  logging.info("login attempt for user %s", _log_safe(user))
+    logger.warning("search: " + q)                   ->  logger.warning("search: " + _log_safe(q))
+    log.error(f"bad token {token} from {ip}")        ->  log.error(f"bad token {_log_safe(token)} from {_log_safe(ip)}")
     logger.info("user %s", name)  [mode=repr]        ->  logger.info("user %r", name)
 
 Modes (parameter ``mode``)
-    ``escape`` (default): injected helper ``_pys_log_safe(value)`` returns ``str(value)`` with CR, LF, tab, the
+    ``escape`` (default): injected helper ``_log_safe(value)`` returns ``str(value)`` with CR, LF, tab, the
         other C0/C1 controls, DEL (ANSI ``ESC`` included) and U+2028/2029 turned into visible escapes
         (``\\n``, ``\\r``, ``\\x1b``...): printable values come out byte-identical.
-    ``strip``: injected ``_pys_log_strip(value)`` removes those characters.
+    ``strip``: injected ``_log_strip(value)`` removes those characters.
     ``repr``: no helper; ``%s`` conversions of the literal format string become ``%r`` and f-string fields get
         ``!r`` (the value is shown quoted with escapes).  Only ``%``-arguments of a literal format string and
         f-strings are supported in this mode.
@@ -54,9 +54,9 @@ LOG_METHODS = ("debug", "info", "warning", "warn", "error", "critical", "fatal",
 ALLOWED_KEYWORDS = ("exc_info", "stack_info", "stacklevel", "extra")
 SAFE_CALLS = ("int", "len", "float", "bool", "id", "repr", "ascii", "ord", "hash", "round", "abs")
 
-ESCAPE_NAME = "_pys_log_safe"
-STRIP_NAME = "_pys_log_strip"
-ESCAPE_SOURCE = r'''def _pys_log_safe(value):
+ESCAPE_NAME = "_log_safe"
+STRIP_NAME = "_log_strip"
+ESCAPE_SOURCE = r'''def _log_safe(value):
     """Return ``str(value)`` with CR, LF and other control characters escaped (log-forging guard)."""
     out = []
     for ch in str(value):
@@ -74,7 +74,7 @@ ESCAPE_SOURCE = r'''def _pys_log_safe(value):
             out.append(ch)
     return "".join(out)
 '''
-STRIP_SOURCE = r'''def _pys_log_strip(value):
+STRIP_SOURCE = r'''def _log_strip(value):
     """Return ``str(value)`` without CR, LF and other control characters (log-forging guard)."""
     return "".join(ch for ch in str(value)
                    if not (ord(ch) < 32 or 127 <= ord(ch) < 160 or ord(ch) in (0x2028, 0x2029)))

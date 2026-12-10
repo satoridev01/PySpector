@@ -4,12 +4,12 @@ Lets a redirect target through only when it stays on the site (or on a listed ho
 becomes a safe default location instead of an off-site ``Location``::
 
     return redirect(target)
-        ->  return redirect(_pyspector_safe_redirect(target, own_host=request.host))
+        ->  return redirect(_safe_redirect_target(target, own_host=request.host))
     return HttpResponseRedirect(request.GET.get("next"))
-        ->  return HttpResponseRedirect(_pyspector_safe_redirect(request.GET.get("next"),
+        ->  return HttpResponseRedirect(_safe_redirect_target(request.GET.get("next"),
                                                                  own_host=request.get_host()))
-    raise web.HTTPFound(location=target)  ->  raise web.HTTPFound(location=_pyspector_safe_redirect(target, ...))
-    return RedirectResponse(target)       ->  return RedirectResponse(_pyspector_safe_redirect(target, ...))
+    raise web.HTTPFound(location=target)  ->  raise web.HTTPFound(location=_safe_redirect_target(target, ...))
+    return RedirectResponse(target)       ->  return RedirectResponse(_safe_redirect_target(target, ...))
 
 Policy (what passes unchanged)
     * a same-site *reference*: relative path, ``/path``, ``?query``, ``#fragment`` (no scheme, no host);
@@ -69,10 +69,10 @@ from pyspector.fix import param_policy
 from pyspector.fix.registry import validate_params
 
 OPERATOR_ID = "redirect-destination-policy"
-HELPER_NAME = "_pyspector_safe_redirect"
+HELPER_NAME = "_safe_redirect_target"
 DEFAULT_FALLBACK = "/"
 
-HELPER_SOURCE = r'''def _pyspector_safe_redirect(target, fallback="/", allowed_hosts=(), own_host=None):
+HELPER_SOURCE = r'''def _safe_redirect_target(target, fallback="/", allowed_hosts=(), own_host=None):
     """Return ``target`` when it is a same-site reference or an http(s) URL on an allowed host, else ``fallback``."""
     from urllib.parse import urlsplit
 
@@ -102,7 +102,7 @@ HELPER_SOURCE = r'''def _pyspector_safe_redirect(target, fallback="/", allowed_h
     return fallback
 '''
 
-DJANGO_HELPER_SOURCE = r'''def _pyspector_safe_redirect(target, fallback="/", allowed_hosts=(), own_host=None):
+DJANGO_HELPER_SOURCE = r'''def _safe_redirect_target(target, fallback="/", allowed_hosts=(), own_host=None):
     """Return ``target`` when Django considers it safe for this host, else ``fallback``."""
     try:
         from django.utils.http import url_has_allowed_host_and_scheme as host_and_scheme_allowed

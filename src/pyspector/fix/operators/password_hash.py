@@ -7,7 +7,7 @@ Hashes a credential at the site that *stores* it, with the primitive that matche
     account.password = pw; account.save()                   ->  account.password = generate_password_hash(pw); account.save()
     cur.execute("INSERT INTO users (name, password) VALUES (?, ?)", (n, pw))
                                                             ->  ... (n, generate_password_hash(pw))
-    ... password=pw                                         ->  ... password=_pys_hash_password(pw)                               # hashlib.scrypt fallback
+    ... password=pw                                         ->  ... password=_hash_password_securely(pw)                               # hashlib.scrypt fallback
 
 Store shapes handled
     * a ``password=``/``passwd=``/``pwd=`` keyword of the sink call (``Model.objects.create``, a model
@@ -22,16 +22,16 @@ Scheme (parameter ``scheme``; ``auto`` decides from the code)
     ``werkzeug`` -> ``werkzeug.security.generate_password_hash`` (Flask, or a module that already imports it);
     ``django``   -> ``django.contrib.auth.hashers.make_password`` (Django, or a module that already imports it);
     ``scrypt``   -> standard-library fallback (FastAPI/aiohttp/plain code without either framework): a
-                    self-contained injected helper ``_pys_hash_password`` using ``hashlib.scrypt`` that writes the
+                    self-contained injected helper ``_hash_password_securely`` using ``hashlib.scrypt`` that writes the
                     Werkzeug-compatible ``scrypt:32768:8:1$<salt>$<hex>`` format, plus (``include_verifier``)
-                    the constant-time ``_pys_check_password``.
+                    the constant-time ``_check_password_hash``.
     The needed import is added idempotently; an existing import (or alias) is reused; a clash with a different
     binding of the same name refuses.  Nothing from pyspector is ever imported by the patched app.
 
 Login comparison sites (important)
     Hashing the stored value breaks any code that still compares the *plaintext*.  Verification sites must use
     the matching check function (``check_password_hash(stored, given)`` / ``check_password(given, stored)`` /
-    ``_pys_check_password``).  This operator therefore **refuses** when it finds a plaintext comparison of a
+    ``_check_password_hash``).  This operator therefore **refuses** when it finds a plaintext comparison of a
     password-named value in the same module (``user.password == given``, ``row["password"] != pw``,
     ``compare_digest(stored_password, pw)``, ORM lookups ``.filter(password=...)``, SQL
     ``SELECT ... WHERE password = ?``) - and, with ``check_other_modules`` (default true), in any other
@@ -70,13 +70,13 @@ PWD_KEYS = ("password", "passwd", "pwd")
 _PWD_NAME_RE = re.compile(r"(?i)(?:^|[^a-z])(?:pass(?:word|wd|phrase)?|pwd|pw|secret|credential)(?:[^a-z]|$)|password|passwd")
 _CONFIRM_RE = re.compile(r"(?i)confirm|repeat|retype|again|verify|password_?2|passwd_?2|pw2|pwd2|new_?password_?2")
 _HASHED_RE = re.compile(r"(?i)(?:generate_password_hash|make_password|hash_password|hashpw|pbkdf2|scrypt|argon2|"
-                        r"bcrypt|hexdigest|digest|hash|encrypt|_pys_hash_password)$")
+                        r"bcrypt|hexdigest|digest|hash|encrypt|_hash_password_securely)$")
 _SQL_PWD_COL = re.compile(r"(?i)^[\"`\[]?(?:password|passwd|pwd|passphrase)[\"`\]]?$")
 _SQL_COMPARE_RE = re.compile(r"(?is)\bselect\b.*\bwhere\b.*\b(?:pass(?:word|wd)?|pwd|passphrase)\s*(?:=|!=|<>|\bin\b|\blike\b)")
 #: a statement that READS the stored credential column (``SELECT password FROM users``): whatever the application
 #: does with the value afterwards (``==``, ``compare_digest``, a dict lookup...) is a plaintext comparison
 _SQL_READ_RE = re.compile(r"(?is)\bselect\b[^;]*?(?<![\w.])[\"`\[]?(?:password|passwd|pwd|passphrase)[\"`\]]?\b[^;]*?\bfrom\b")
-_VERIFIERS = ("check_password_hash", "check_password", "_pys_check_password", "checkpw", "verify_password",
+_VERIFIERS = ("check_password_hash", "check_password", "_check_password_hash", "checkpw", "verify_password",
               "password_verify", "verify_hash")
 
 SAVE_METHODS = ("save",)
@@ -88,9 +88,9 @@ HASH_SPECS = {
     "werkzeug": ("generate_password_hash", "werkzeug.security"),
     "django": ("make_password", "django.contrib.auth.hashers"),
 }
-SCRYPT_HASH = "_pys_hash_password"
-SCRYPT_CHECK = "_pys_check_password"
-SCRYPT_HASH_SOURCE = '''def _pys_hash_password(password):
+SCRYPT_HASH = "_hash_password_securely"
+SCRYPT_CHECK = "_check_password_hash"
+SCRYPT_HASH_SOURCE = '''def _hash_password_securely(password):
     """Return a salted scrypt hash of ``password`` (Werkzeug-compatible ``scrypt:n:r:p$salt$hex``)."""
     import hashlib
     import secrets
@@ -101,8 +101,8 @@ SCRYPT_HASH_SOURCE = '''def _pys_hash_password(password):
                             maxmem=132 * n * r * p, dklen=64)
     return "scrypt:%d:%d:%d$%s$%s" % (n, r, p, salt, digest.hex())
 '''
-SCRYPT_CHECK_SOURCE = '''def _pys_check_password(stored, password):
-    """Constant-time check of ``password`` against a hash made by ``_pys_hash_password``."""
+SCRYPT_CHECK_SOURCE = '''def _check_password_hash(stored, password):
+    """Constant-time check of ``password`` against a hash made by ``_hash_password_securely``."""
     import hashlib
     import hmac
 
@@ -254,7 +254,7 @@ class PasswordHashOperator(FixOperator):
             "include_verifier": {
                 "type": "boolean",
                 "default": True,
-                "description": "scrypt scheme: also inject the constant-time _pys_check_password helper",
+                "description": "scrypt scheme: also inject the constant-time _check_password_hash helper",
             },
             "check_other_modules": {
                 "type": "boolean",
