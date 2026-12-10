@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import HttpResult
@@ -53,7 +54,7 @@ def test_the_engine_logs_in_and_replays_the_request_when_the_route_wants_a_sessi
             return response(200 if authed else 401, {})
 
     steps = [RequestSpec(method="POST", path="/register"), RequestSpec(method="POST", path="/login")]
-    session = VerificationEngine._run_setup(steps, App())
+    session = VerificationEngine(Path("."))._run_setup(steps, App())
     assert session.headers["Authorization"] == "Bearer abcdefghijklmnop"
     plan = SimpleNamespace(request=RequestSpec(path="/x"), controls=[SimpleNamespace(request=RequestSpec(path="/c"))])
     VerificationEngine._carry_session(plan, session)
@@ -106,6 +107,7 @@ def test_a_failing_health_route_falls_back_to_the_root_when_the_server_answers()
     app.events = NS(emit=lambda *a, **k: None)
     app._exec_oracle = exec_oracle
     app.is_running = lambda: True
+    app.cancelled = None
     app._wait_app_healthy()
     assert calls == ["http://app:8000/admin/ping", "http://app:8000/"]
 
@@ -237,6 +239,6 @@ def test_form_logins_send_back_the_anti_csrf_token_of_the_form_page():
                               header_list=[("Set-Cookie", "sessionid=s3ss10n; Path=/")] if ok else [])
 
     login = RequestSpec(method="POST", path="/login/", form={"username": ["u"], "password": ["p"]}, encoding="form")
-    session = VerificationEngine._run_setup([login], DjangoApp())
+    session = VerificationEngine(Path("."))._run_setup([login], DjangoApp())
     assert session.cookies.get("sessionid") == "s3ss10n"
     assert sent[1].headers.get("X-CSRFToken") == "tok123456789abc" and sent[1].cookies.get("csrftoken") == "cookie123456"
