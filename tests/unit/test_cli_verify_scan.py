@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 
 import pytest
 import toml
@@ -58,18 +57,14 @@ def test_plain_json_scan_has_descriptors_and_no_verify_block(flask_project, tmp_
     assert all("finding_id" in i and "exploitation" not in i for i in report["issues"])
 
 
-def test_json_writes_the_report_alone_to_stdout(flask_project):
+def test_json_writes_the_report_alone_to_stdout(flask_project, capfd):
     """A tool reading the process output (Satori parses from the first ``{`` to the end) gets the report and nothing
     else: no banner, startup note or contact message before it."""
-    import subprocess
-
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
-    proc = subprocess.run([sys.executable, "-c", "from pyspector.cli import cli; cli()", "scan", str(flask_project),
-                           "--json", "--msg=True"], capture_output=True, text=True, env=env, timeout=300)
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    report = json.loads(proc.stdout)
+    result = CliRunner().invoke(cli, ["scan", str(flask_project), "--json", "--msg=True"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(capfd.readouterr().out)           # the report goes straight to the process's stdout
     assert isinstance(report.get("findings"), list) and report["issues"]
-    assert "Made with <3" not in proc.stdout
+    assert result.stdout == ""                            # and nothing else does
 
 
 def test_sarif_and_console_scans_do_not_need_descriptors(flask_project, tmp_path):

@@ -448,7 +448,9 @@ def test_process_repo_bounds_verification_without_blocking_completed_scans(plain
     threads[0].start()
     assert first_inside.wait(2)
     threads[1].start()
-    time.sleep(0.05)
+    deadline = time.monotonic() + 5                       # the second repository scans first, then waits
+    while contexts[1].phase != "waiting for verification" and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert contexts[1].phase == "waiting for verification" and gate.in_use == 1 and peak == 1
     release_first.set()
     for thread in threads:
