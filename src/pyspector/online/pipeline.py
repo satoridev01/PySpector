@@ -1683,7 +1683,8 @@ _DELIBERATE = re.compile(
     r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场|"
     # as observed in the projects' own READMEs
     r"intentionally (?:\w+ ){0,3}insecure|classroom demonstration|testbed endpoints?|"
-    r"(?:vulnerables?|explotables?) a prop[oó]sito|bewust (?:\w+ ){0,3}(?:kwetsba\w*|[\w-]*risico)|oefenomgeving",
+    r"(?:vulnerables?|explotables?) a prop[oó]sito|bewust (?:\w+ ){0,3}(?:kwetsba\w*|[\w-]*risico)|oefenomgeving|"
+    r"banco de pruebas de seguridad",
     re.I)
 #: A repository named after the vulnerability it demonstrates ("sql-injection-web-demo", "FitZone-SQL-Injection").
 _DELIBERATE_NAME = re.compile(r"(?:^|[-_.])sql[-_]?injection(?:$|[-_.])", re.I)

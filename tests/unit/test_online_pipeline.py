@@ -827,6 +827,7 @@ def test_a_project_named_after_the_vulnerability_it_shows_is_deliberately_vulner
     "A five-minute, Linux-based classroom demonstration of **SQL injection authentication bypass**",
     "De Python-code bevat bewust een SQL-injection-risico; `requirements.txt` bevat bewust een kwetsbare dependency.",
     "| CWE ID | Vulnerability Class | CVSS Severity | Testbed Endpoint | Empirical Corpus Hit Rate |",
+    "# Banco de Pruebas de Seguridad: Proyecto Vulnerable Escalonado (v2.0)",
 ])
 def test_a_readme_saying_it_is_vulnerable_on_purpose_is_recognized(tmp_path, readme):
     from pyspector.online.pipeline import intentionally_vulnerable
