@@ -67,6 +67,12 @@ _SKIP_MODULES = ("base",)
 # contexts
 # --------------------------------------------------------------------------------------------
 
+
+def isolated_container(run: Any) -> bool:
+    """Whether ``run`` is the disposable Linux container (the Docker sandbox) rather than the host."""
+    return run.__class__.__module__.endswith(".docker")
+
+
 @dataclass
 class PlanContext:
     """Everything ``build_plans`` may use.  ``canary_dir`` / ``oracle_url`` are as the *app* sees them."""
@@ -85,6 +91,9 @@ class PlanContext:
     limit: int = 8
     project_root: Optional[Path] = None
     notes: List[str] = field(default_factory=list)     # reasons a verifier could not plan (surfaced by the engine)
+    #: whether the app runs in the disposable Linux container, whose own system files (``/etc/passwd``) a proof may
+    #: read; the local runtime is the host itself and refuses those proofs, so they are not planned there
+    system_files: bool = True
 
     @property
     def sink_target(self) -> SinkTarget:

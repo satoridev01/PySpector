@@ -59,7 +59,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.telemetry import EventLog, NullEventLog
-from pyspector.verify.families.base import EvalContext, EvalOutcome, FamilyVerifier, PlanContext, verifier_for
+from pyspector.verify.families.base import (
+    EvalContext, EvalOutcome, FamilyVerifier, PlanContext, isolated_container, verifier_for)
 from pyspector.verify.instrument.events import observation_for
 from pyspector.verify.instrument.prepare import InstrumentResult, add_canaries, prepare_probe
 from pyspector.verify.models import (
@@ -781,7 +782,7 @@ class VerificationEngine:
                                  canary_factory=factory, canary_dir=running.canary_dir,
                                  oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
                                  recipe=RequestRecipe(), limit=self.options.max_attempts,
-                                 project_root=self.project_root)
+                                 project_root=self.project_root, system_files=isolated_container(running))
         try:
             native_plans = verifier.build_plans(native_ctx)
         except Exception as exc:
@@ -814,7 +815,7 @@ class VerificationEngine:
                                   canary_factory=factory, canary_dir=running.canary_dir,
                                   oracle_url=running.oracle_url, hints=[hint], seed=self.options.seed,
                                   sink=sink, recipe=recipe, limit=self.options.max_attempts,
-                                  project_root=self.project_root)
+                                  project_root=self.project_root, system_files=isolated_container(running))
                 try:
                     plans = verifier.build_plans(hctx)
                 except Exception as exc:
@@ -977,7 +978,8 @@ class VerificationEngine:
                 hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
                                   canary_factory=factory, canary_dir=running.canary_dir,
                                   oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
-                                  recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root)
+                                  recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root,
+                                  system_files=isolated_container(running))
                 try:
                     built = verifier.build_plans(hctx)
                 except Exception as exc:  # noqa: BLE001
