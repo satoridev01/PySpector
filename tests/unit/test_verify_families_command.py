@@ -422,3 +422,47 @@ def test_precheck_passes_when_marker_absent():
     run = FakeRunningApp({})
     ctx = EvalContext(plan=plan, responses=[], run=run)
     assert CommandVerifier().precheck(ctx) is None
+
+
+# --------------------------------------------------------------------------------------------
+# a path parameter that matches one segment carries no "/"
+# --------------------------------------------------------------------------------------------
+
+class PathAdapter:
+    def variants(self, app, route, descr):
+        return ["path"]
+
+    def build_request(self, app, route, descr, value, variant):
+        return RequestSpec(method="GET", path="/api/logs/" + value, encoding=variant)
+
+
+class PathRoute:
+    path = "/api/logs/{code}"
+    methods = ["GET"]
+    body_kind = "none"
+    params = []
+
+
+def test_a_one_segment_path_parameter_gets_a_payload_without_a_slash():
+    # the run's os.popen(f"journalctl -u psiphon-{code} ...") answered 404 to every payload: "> /canary/..." put a
+    # "/" in {code}, which never matches it, so the handler never ran
+    from pyspector.findings.model import InputSpec
+
+    code = 'logs = os.popen(f"journalctl -u psiphon-{code} -n 50 --no-pager").read()'
+    d = descriptor(call="os.popen", source_name="code", expression='f"journalctl -u psiphon-{code} -n 50 --no-pager"',
+                   code=code, flow_shape="f-string")
+    d.required_inputs = [InputSpec(name="code", location="path", role="tainted", required=True)]
+    ctx = PlanContext(descriptor=d, app=FakeApp(), route=PathRoute(), adapter=PathAdapter(),
+                      canary_factory=CanaryFactory(seed=123), canary_dir="/canary", oracle_url="http://oracle",
+                      recipe=RequestRecipe(), limit=8)
+    plans = CommandVerifier().build_plans(ctx)
+    assert plans
+    for plan in plans:
+        value = plan.request.path[len("/api/logs/"):]
+        marker = plan.oracle.params["marker_path"]
+        assert "/" not in value and "cd $PYSPECTOR_CANARY_DIR" in value
+        assert marker.startswith("/canary/") and marker.rsplit("/", 1)[1] in value
+    # a query value keeps the marker's full path
+    query = CommandVerifier().build_plans(make_ctx(descriptor(source_name="cmd", expression="cmd",
+                                                              code="os.system(cmd)", flow_shape="direct")))
+    assert all(plan.oracle.params["marker_path"] in plan.request.query["cmd"][0] for plan in query)

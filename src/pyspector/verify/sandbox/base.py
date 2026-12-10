@@ -44,6 +44,8 @@ START_ERROR_REASONS = (
 
 
 DOCKERENV_PATH = "/.dockerenv"
+#: The variable that gives the app under test (and every process it starts) the canary directory, as the app sees it.
+CANARY_DIR_ENV = "PYSPECTOR_CANARY_DIR"
 
 
 def require_disposable() -> bool:

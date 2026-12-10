@@ -41,6 +41,7 @@ from pyspector.verify.oracle import client as oracle_client
 from pyspector.verify.oracle.server import OracleServer
 from pyspector.verify.sandbox import base as _base
 from pyspector.verify.sandbox.base import (
+    CANARY_DIR_ENV,
     HttpResult,
     LaunchSpec,
     PreparedApp,
@@ -434,7 +435,7 @@ class LocalRunningApp(RunningApp):
         extra.update(probe_env)
         extra.setdefault("PYSPECTOR_RUN_ID", p.run_id)
         extra["PYSPECTOR_ORACLE_URL"] = self.oracle.base_url
-        extra["PYSPECTOR_CANARY_DIR"] = self.canary_dir
+        extra[CANARY_DIR_ENV] = self.canary_dir
         extra["PYSPECTOR_BIND_HOST"] = "127.0.0.1"      # the exploited app must never listen on the LAN
         if p.probe_dir is not None or probe_env:
             extra["PYSPECTOR_PROBE_OUT"] = str(self._probe_out)

@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import (
+    CANARY_DIR_ENV,
     safe_scratch_dir,
     HttpResult,
     LaunchSpec,
@@ -181,7 +182,7 @@ def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], 
         "PORT": str(launch.port),
         "PYSPECTOR_RUN_ID": run_id,
         "PYSPECTOR_ORACLE_URL": "http://oracle:%d" % ORACLE_PORT,
-        "PYSPECTOR_CANARY_DIR": CANARY_DIR,
+        CANARY_DIR_ENV: CANARY_DIR,
     }
     for key, value in launch.env.items():
         value = str(value).replace("{port}", str(launch.port))
