@@ -289,6 +289,33 @@ def test_failing_tests_regress(project, tmp_path):
     assert len(tests.calls) == 2                        # the baseline run attributes the failure to the fix
 
 
+@pytest.mark.parametrize("failed,excused", [
+    (["tests/test_payloads.py::test_reads_outside_files_dir"], True),          # the app's own exploit test
+    (["tests/test_api.py::test_traversal_returns_secret"], True),
+    (["tests/test_api.py::test_traversal_is_blocked"], False),                 # a protection the fix must keep
+    (["tests/test_payloads.py::test_reads", "tests/test_api.py::test_list_files"], False),   # a normal test too
+    ([], False),
+])
+def test_only_tests_that_assert_the_vulnerability_may_fail_after_the_fix(project, tmp_path, failed, excused):
+    after = TestOutcome(ran=True, passed=False, command="pytest", summary="%d failed" % len(failed),
+                        framework="pytest", failed=failed)
+    before = TestOutcome(ran=True, passed=True, command="pytest", summary="9 passed", framework="pytest")
+    result, _ = prove(project, tmp_path, tests=FakeTests(after, before))
+    if excused:
+        assert result.outcome == "proven" and "assert the vulnerability itself" in result.steps[2].detail
+        assert result.steps[2].data["vulnerability_tests"] == failed
+    else:
+        assert result.outcome == "regressed"
+
+
+def test_pytest_failures_are_named(tmp_path):
+    from pyspector.fix.tests_runner import _FAILED_RE
+
+    output = ("....F.\n=== short test summary info ===\nFAILED tests/test_payloads.py::test_reads - AssertionError\n"
+              "ERROR tests/test_db.py::test_conn - OperationalError\n1 failed, 5 passed, 1 error in 0.3s\n")
+    assert _FAILED_RE.findall(output) == ["tests/test_payloads.py::test_reads", "tests/test_db.py::test_conn"]
+
+
 def test_tests_already_failing_before_the_fix_are_not_blamed_on_it(project, tmp_path):
     failing = TestOutcome(ran=True, passed=False, command="pytest", summary="2 failed", framework="pytest")
     result, _ = prove(project, tmp_path, tests=FakeTests(failing, failing))

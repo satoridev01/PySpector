@@ -27,6 +27,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import dataclasses
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,13 @@ class ReplayOutcome:
 @runtime_checkable
 class ExploitRunner(Protocol):
     def run(self, tree: Path, plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome: ...
+
+
+#: Test names that exercise an attack, and names that assert a protection (never excused).
+_ASSERTS_ATTACK = re.compile(r"payload|exploit|vuln|attack|malicious|\bpoc|_poc|bypass|traversal|injection|xss|sqli|"
+                             r"ssrf|rce\b|evil", re.I)
+_ASSERTS_PROTECTION = re.compile(r"prevent|protect|block|safe|reject|deny|denied|sanitiz|escape|valid|forbid|refus|"
+                                 r"secure|guard|mitigat|fixed|patch|not_vulnerable|is_not", re.I)
 
 
 def controls_error(outcome: ReplayOutcome, plan: ExploitPlan) -> Optional[str]:
@@ -201,6 +209,15 @@ def prove_fix(
                         baseline = tests.run(vulnerable.path, [])
                     except Exception:
                         baseline = None
+                    asserting = [t for t in getattr(outcome, "failed", []) or []
+                                 if _ASSERTS_ATTACK.search(t) and not _ASSERTS_PROTECTION.search(t)]
+                    if baseline is not None and baseline.passed is True and asserting and \
+                            len(asserting) == len(outcome.failed):
+                        # the only tests the fix breaks pass on the vulnerable tree because they exercise the attack
+                        # (an intentionally vulnerable app's payload tests): blocking it is the point of the fix
+                        data["vulnerability_tests"] = asserting
+                        return ("the only tests that fail after the fix assert the vulnerability itself (%s; "
+                                "recorded): %s" % (", ".join(asserting[:3]), outcome.summary)), data
                     if baseline is not None and (baseline.passed is False or baseline.timed_out):
                         # the suite fails (or cannot even be installed) on the untouched tree as well, so it says
                         # nothing about the patch: recorded, and the proof rests on the modified files compiling and

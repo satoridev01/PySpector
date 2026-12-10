@@ -42,6 +42,10 @@ from pyspector.fix.treecopy import IGNORE_DIRS, remove_tree
 _MAX_OUTPUT = 64 * 1024
 
 
+#: pytest's short summary: ``FAILED tests/test_x.py::test_y - AssertionError`` (and ``ERROR`` for errors).
+_FAILED_RE = re.compile(r"^(?:FAILED|ERROR) (\S+::\S+)", re.M)
+
+
 @dataclass
 class TestOutcome:
     """Result of building/testing a (patched) tree."""
@@ -63,6 +67,7 @@ class TestOutcome:
     #: project's own tests were NOT exercised - never report this as "no tests found"
     inconclusive: bool = False
     tests_detected: bool = False
+    failed: List[str] = field(default_factory=list)      # node ids of the failing tests (pytest's FAILED/ERROR lines)
 
     @property
     def blocks(self) -> bool:
@@ -377,5 +382,7 @@ class TestsRunner:
                                        returncode=rc)
                 return TestOutcome(ran=True, passed=None, no_tests=True, command=command, framework=plan.framework,
                                    summary="no tests ran", duration_s=duration, returncode=rc)
+        failed = list(dict.fromkeys(_FAILED_RE.findall(res.output or ""))) if rc != 0 else []
         return TestOutcome(ran=True, passed=(rc == 0), command=command, framework=plan.framework,
-                           summary=summary or ("exit status %s" % rc), duration_s=duration, returncode=rc)
+                           summary=summary or ("exit status %s" % rc), duration_s=duration, returncode=rc,
+                           failed=failed[:50])
