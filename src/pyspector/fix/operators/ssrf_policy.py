@@ -4,14 +4,14 @@ Puts a *destination policy* in front of an outbound HTTP call whose URL (or host
 controlled::
 
     requests.get(url, timeout=3)
-        ->  requests.get(_pyspector_safe_url(url), timeout=3,
-                         hooks={"response": _pyspector_redirect_guard()})
+        ->  requests.get(_safe_outbound_url(url), timeout=3,
+                         hooks={"response": _outbound_redirect_guard()})
     urllib.request.urlopen("http://" + host)
-        ->  _pyspector_urlopen("http://" + host)
-    httpx.get(url)                    ->  httpx.get(_pyspector_safe_url(url))
-    http.client.HTTPSConnection(host) ->  http.client.HTTPSConnection(_pyspector_safe_url(host, host_only=True))
+        ->  _safe_urlopen("http://" + host)
+    httpx.get(url)                    ->  httpx.get(_safe_outbound_url(url))
+    http.client.HTTPSConnection(host) ->  http.client.HTTPSConnection(_safe_outbound_url(host, host_only=True))
     session.get(url)  # aiohttp.ClientSession built in the same scope
-        ->  session.get(_pyspector_safe_url(url), allow_redirects=False)
+        ->  session.get(_safe_outbound_url(url), allow_redirects=False)
 
 Two policies, chosen from what the code itself shows (never guessed):
 
@@ -28,7 +28,7 @@ Two policies, chosen from what the code itself shows (never guessed):
 
 Redirects are part of the destination: a 302 to ``http://169.254.169.254/`` would defeat the check.
 ``requests`` gets a ``hooks={"response": ...}`` guard that validates every ``Location`` before it is
-followed; ``urllib`` goes through ``_pyspector_urlopen`` (an opener whose redirect handler validates every
+followed; ``urllib`` goes through ``_safe_urlopen`` (an opener whose redirect handler validates every
 hop); ``httpx`` never follows redirects unless ``follow_redirects`` is set (then the operator refuses);
 ``aiohttp`` has no per-request hook, so its call must already pass ``allow_redirects=False`` or the
 recipe chooses ``redirects="disable"``.
@@ -57,7 +57,7 @@ that follows redirects while ``redirects="validate"``.
 
 Behavioural notes (also reported in ``Edit.notes``)
     * A refused destination raises ``ValueError`` from the call site (before any connection is made).
-    * ``requests`` calls under the public-address policy go through ``_pyspector_requests()``: the same
+    * ``requests`` calls under the public-address policy go through ``_public_http()``: the same
       functions as ``requests.api`` on a session whose urllib3 connections resolve the host once, check
       every address and connect to the checked address (TLS keeps the host name for SNI and certificate
       verification), so DNS rebinding has no window.  ``urllib``, ``httpx``, ``http.client`` and
@@ -81,14 +81,14 @@ from pyspector.fix.registry import validate_params
 
 OPERATOR_ID = "ssrf-destination-policy"
 
-HELPER_NAME = "_pyspector_safe_url"
-GUARD_NAME = "_pyspector_redirect_guard"
-URLOPEN_NAME = "_pyspector_urlopen"
-PINNED_NAME = "_pyspector_requests"
+HELPER_NAME = "_safe_outbound_url"
+GUARD_NAME = "_outbound_redirect_guard"
+URLOPEN_NAME = "_safe_urlopen"
+PINNED_NAME = "_public_http"
 
 DEFAULT_SCHEMES = ("https", "http")
 
-HELPER_SOURCE = r'''def _pyspector_safe_url(url, allowed_hosts=None, schemes=("https", "http"), host_only=False):
+HELPER_SOURCE = r'''def _safe_outbound_url(url, allowed_hosts=None, schemes=("https", "http"), host_only=False):
     """Return ``url`` unchanged when its destination is permitted; raise ``ValueError`` otherwise.
 
     With ``allowed_hosts`` the host must be listed (``name``, ``name:port`` or ``.suffix``).  Without it
@@ -165,20 +165,20 @@ HELPER_SOURCE = r'''def _pyspector_safe_url(url, allowed_hosts=None, schemes=("h
     return url
 '''
 
-GUARD_SOURCE = r'''def _pyspector_redirect_guard(allowed_hosts=None, schemes=("https", "http")):
+GUARD_SOURCE = r'''def _outbound_redirect_guard(allowed_hosts=None, schemes=("https", "http")):
     """``requests`` response hook: refuse to follow a redirect to a destination the policy forbids."""
 
     def hook(response, *args, **kwargs):
         if response.is_redirect:
             from urllib.parse import urljoin
 
-            _pyspector_safe_url(urljoin(response.url, response.headers["location"]), allowed_hosts, schemes)
+            _safe_outbound_url(urljoin(response.url, response.headers["location"]), allowed_hosts, schemes)
         return response
 
     return hook
 '''
 
-URLOPEN_SOURCE = r'''def _pyspector_urlopen(url, *args, **kwargs):
+URLOPEN_SOURCE = r'''def _safe_urlopen(url, *args, **kwargs):
     """``urllib.request.urlopen`` with the destination policy applied to the URL and to every redirect."""
     import urllib.parse
     import urllib.request
@@ -193,7 +193,7 @@ URLOPEN_SOURCE = r'''def _pyspector_urlopen(url, *args, **kwargs):
             if not follow:
                 return None
             try:
-                _pyspector_safe_url(urllib.parse.urljoin(req.full_url, newurl), allowed_hosts, schemes)
+                _safe_outbound_url(urllib.parse.urljoin(req.full_url, newurl), allowed_hosts, schemes)
             except ValueError:
                 return None
             return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
@@ -202,98 +202,124 @@ URLOPEN_SOURCE = r'''def _pyspector_urlopen(url, *args, **kwargs):
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     return urllib.request.build_opener(*handlers).open(
-        _pyspector_safe_url(url, allowed_hosts, schemes), *args, **kwargs)
+        _safe_outbound_url(url, allowed_hosts, schemes), *args, **kwargs)
 '''
 
-PINNED_SOURCE = r'''def _pyspector_requests():
-    """The ``requests`` functions (``get`` ... ``delete``, ``request``) on connections pinned to a checked address.
+PINNED_SOURCE = r'''def _public_http():
+    """A ``requests`` session that only reaches public addresses.
 
-    Every connection resolves its host once, refuses it unless every address passes the
-    ``_pyspector_safe_url`` public-address policy, and connects to that very address: the HTTP library
-    never resolves the name a second time, so DNS rebinding cannot swap in an internal address after the
-    check.  TLS still sends and verifies the host name.  Redirect hops use the same pinned connections.
-    A request sent through a proxy is resolved by the proxy.  Signatures and defaults are those of
-    ``requests.api`` (``head`` does not follow redirects unless asked to).
+    The URL and every redirect target must be http(s) without credentials and resolve only to public addresses
+    (not loopback, private, link-local or cloud metadata, reserved or multicast, also inside an IPv6 form); each
+    connection then goes to the very address that was checked, so DNS rebinding cannot swap in an internal one.
+    TLS still verifies the host name.  A refused destination raises ``ValueError``.  The session closes after its
+    request.
     """
+    import ipaddress
     import socket
-    import types
+    from urllib.parse import urljoin, urlsplit
 
     import requests
     from requests.adapters import HTTPAdapter
     from urllib3.connection import HTTPConnection, HTTPSConnection
     from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
-    def pinned_address(host, port):
+    def public(address):
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+        forms = [ip]
+        if ip.version == 6:
+            forms += [x for x in (ip.ipv4_mapped, ip.sixtofour) if x is not None] + list(ip.teredo or ())
+            if ip in ipaddress.ip_network("64:ff9b::/96"):
+                forms.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        return all(x.is_global and not (x.is_multicast or x.is_reserved or x.is_private) for x in forms)
+
+    def resolve(host, port):
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except (OSError, UnicodeError):
             raise ValueError("outbound host cannot be resolved")
-        if not infos:
-            raise ValueError("outbound host cannot be resolved")
-        for info in infos:
-            address = str(info[4][0])
-            _pyspector_safe_url("[%s]" % address if ":" in address else address, host_only=True)
+        if not infos or not all(public(str(info[4][0])) for info in infos):
+            raise ValueError("outbound host resolves to a non-public address")
         return str(infos[0][4][0])
 
-    def new_conn(connection):
-        name = connection._dns_host
-        connection._dns_host = pinned_address(name, connection.port)
+    def check(url):
+        text = str(url)
+        parts = urlsplit(text)
         try:
-            return HTTPConnection._new_conn(connection)
+            port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        except ValueError:
+            raise ValueError("outbound URL has an invalid port")
+        if (parts.scheme.lower() not in ("http", "https") or not parts.hostname or "@" in parts.netloc
+                or any(ord(ch) <= 32 or ord(ch) == 127 or ch == "\\" for ch in text)):
+            raise ValueError("outbound URL is not allowed")
+        resolve(parts.hostname.rstrip(".").encode("idna").decode("ascii"), port)
+
+    def connect(connection, base):
+        host = connection._dns_host
+        connection._dns_host = resolve(host, connection.port)
+        try:
+            return base._new_conn(connection)
         finally:
-            connection._dns_host = name
+            connection._dns_host = host
 
-    class PinnedHTTPConnection(HTTPConnection):
+    class Http(HTTPConnection):
         def _new_conn(self):
-            return new_conn(self)
+            return connect(self, HTTPConnection)
 
-    class PinnedHTTPSConnection(HTTPSConnection):
+    class Https(HTTPSConnection):
         def _new_conn(self):
-            return new_conn(self)
+            return connect(self, HTTPSConnection)
 
-    class PinnedHTTPPool(HTTPConnectionPool):
-        ConnectionCls = PinnedHTTPConnection
-
-    class PinnedHTTPSPool(HTTPSConnectionPool):
-        ConnectionCls = PinnedHTTPSConnection
-
-    class PinnedAdapter(HTTPAdapter):
+    class Adapter(HTTPAdapter):
         def init_poolmanager(self, *args, **kwargs):
             HTTPAdapter.init_poolmanager(self, *args, **kwargs)
-            self.poolmanager.pool_classes_by_scheme = {"http": PinnedHTTPPool, "https": PinnedHTTPSPool}
+            self.poolmanager.pool_classes_by_scheme = {
+                "http": type("HttpPool", (HTTPConnectionPool,), {"ConnectionCls": Http}),
+                "https": type("HttpsPool", (HTTPSConnectionPool,), {"ConnectionCls": Https})}
 
-    def request(method, url, **kwargs):
-        with requests.Session() as session:
-            adapter = PinnedAdapter()
-            session.mount("https://", adapter)
-            session.mount("http://", adapter)
-            return session.request(method=method, url=url, **kwargs)
+    class Session(requests.Session):
+        def request(self, method, url, *args, **kwargs):
+            check(url)
+            try:
+                return requests.Session.request(self, method, url, *args, **kwargs)
+            finally:
+                self.close()
 
-    def get(url, params=None, **kwargs):
-        return request("get", url, params=params, **kwargs)
+        def get_redirect_target(self, response):
+            target = requests.Session.get_redirect_target(self, response)
+            if target:
+                check(urljoin(response.url, target))
+            return target
 
-    def options(url, **kwargs):
-        return request("options", url, **kwargs)
-
-    def head(url, **kwargs):
-        kwargs.setdefault("allow_redirects", False)
-        return request("head", url, **kwargs)
-
-    def post(url, data=None, json=None, **kwargs):
-        return request("post", url, data=data, json=json, **kwargs)
-
-    def put(url, data=None, **kwargs):
-        return request("put", url, data=data, **kwargs)
-
-    def patch(url, data=None, **kwargs):
-        return request("patch", url, data=data, **kwargs)
-
-    def delete(url, **kwargs):
-        return request("delete", url, **kwargs)
-
-    return types.SimpleNamespace(request=request, get=get, options=options, head=head, post=post, put=put,
-                                 patch=patch, delete=delete)
+    session = Session()
+    session.mount("http://", Adapter())
+    session.mount("https://", Adapter())
+    return session
 '''
+
+#: The ``requests`` functions and the parameters their extra positional arguments fill (a session method takes
+#: them as keywords: ``Session.get(url, **kwargs)``).
+_VERB_POSITIONALS: Dict[str, Tuple[str, ...]] = {
+    "get": ("params",), "post": ("data", "json"), "put": ("data",), "patch": ("data",), "delete": (),
+    "head": (), "options": (), "request": (),
+}
+
+
+def _keyword_positionals(call: cst.Call, verb: str, url_pos: int, operator: str) -> List[cst.Arg]:
+    """``call``'s arguments with the positionals after the URL turned into the keywords they fill."""
+    names = _VERB_POSITIONALS[verb]
+    out: List[cst.Arg] = []
+    extra = 0
+    for index, arg in enumerate(call.args):
+        if arg.keyword is not None or arg.star or index <= url_pos:
+            out.append(arg)
+            continue
+        if extra >= len(names):
+            raise NoSafeFix("requests.%s receives more positional arguments than it names" % verb, operator)
+        out.append(arg.with_changes(keyword=cst.Name(names[extra]), equal=cst.AssignEqual(
+            whitespace_before=cst.SimpleWhitespace(""), whitespace_after=cst.SimpleWhitespace(""))))
+        extra += 1
+    return out
+
 
 # --------------------------------------------------------------------------------------------
 # supported call shapes
@@ -948,6 +974,31 @@ class SsrfPolicyOperator(FixOperator):
             for key, text in extra:
                 new_call = new_call.with_changes(args=append_keyword(new_call, key, cst.parse_expression(text)))
             helpers = [URLOPEN_SOURCE, HELPER_SOURCE]
+        elif pin:
+            # a session whose every connection (redirect hops included) is checked and pinned: nothing else to add
+            verb = (target.qname or "").rsplit(".", 1)[-1]
+            if verb not in _VERB_POSITIONALS:
+                raise NoSafeFix("requests.%s has no pinned equivalent" % verb, self.id)
+            new_call = call.with_changes(func=cst.parse_expression("%s().%s" % (PINNED_NAME, verb)),
+                                         args=_keyword_positionals(call, verb, pos, self.id))
+            if policy_args:
+                # a restricted scheme list is still checked on the URL itself
+                args2 = list(new_call.args)
+                template = "%s(__arg__%s)" % (HELPER_NAME, suffix)
+                args2[pos] = args2[pos].with_changes(value=call_from_template(template, args2[pos].value))
+                new_call = new_call.with_changes(args=args2)
+                helpers.append(HELPER_SOURCE)
+            if redirects == "disable":
+                allow = cstutil.keyword_args(new_call).get("allow_redirects")
+                if allow is not None:
+                    args2 = list(new_call.args)
+                    args2[allow[0]] = args2[allow[0]].with_changes(value=cst.Name("False"))
+                    new_call = new_call.with_changes(args=args2)
+                else:
+                    new_call = new_call.with_changes(
+                        args=append_keyword(new_call, "allow_redirects", cst.Name("False")))
+                notes.append("redirects are not followed (allow_redirects=False)")
+            helpers.insert(0, PINNED_SOURCE)
         else:
             template = "%s(__arg__%s%s)" % (HELPER_NAME, suffix, ", host_only=True" if spec.host_only else "")
             wrapped = call_from_template(template, args[pos].value)
@@ -977,10 +1028,6 @@ class SsrfPolicyOperator(FixOperator):
                         args=append_keyword(new_call, "hooks", cst.parse_expression(guard)))
                     helpers = [GUARD_SOURCE, HELPER_SOURCE]
                     notes.append("every redirect hop is validated by a response hook before it is followed")
-                if pin:
-                    verb = (target.qname or "").rsplit(".", 1)[-1]
-                    new_call = new_call.with_changes(func=cst.parse_expression("%s().%s" % (PINNED_NAME, verb)))
-                    helpers = [PINNED_SOURCE] + helpers
             elif spec.kind == "aiohttp":
                 allow = kws.get("allow_redirects")
                 if allow is not None and _literal_false(allow[1]):
@@ -1059,8 +1106,9 @@ class SsrfPolicyOperator(FixOperator):
         after = _unguarded_calls(new_parsed)
         if after >= before:
             problems.append("the number of unguarded outbound calls did not decrease (%d -> %d)" % (before, after))
-        if not cstutil.module_binds(new_parsed.module, HELPER_NAME):
-            problems.append("the policy helper %s is not defined in the module" % HELPER_NAME)
+        if not any(cstutil.module_binds(new_parsed.module, name) for name in (HELPER_NAME, PINNED_NAME)):
+            problems.append("no destination policy helper (%s or %s) is defined in the module" % (
+                HELPER_NAME, PINNED_NAME))
         return problems
 
 
