@@ -142,6 +142,24 @@ def _interpolate(value: str, env: Dict[str, str], depth: int = 0) -> str:
     return compose_interpolate(value, env, depth)
 
 
+#: A dotenv value as python-dotenv and Docker Compose read it: a quoted value up to its closing quote, an unquoted
+#: one up to an inline comment (whitespace then ``#``).
+_QUOTED_VALUE = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'([^']*)')""")
+_INLINE_COMMENT = re.compile(r"\s#")
+
+
+def _env_value(raw: str) -> str:
+    """``dev`` for ``dev   # dev | staging | prod``, ``""`` for ``   # empty disables...``: an example file's inline
+    comment is not part of the value, as the project's own dotenv loader or Compose reads it."""
+    quoted = _QUOTED_VALUE.match(raw.strip())
+    if quoted:
+        return quoted.group(1) if quoted.group(1) is not None else quoted.group(2)
+    comment = _INLINE_COMMENT.search(raw)          # on the raw value: "KEY=   # note" is empty, "KEY=#fff" is not
+    if comment:
+        raw = raw[:comment.start()]
+    return raw.strip().strip('"').strip("'")
+
+
 def _read_env_file(path: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
     try:
@@ -157,7 +175,7 @@ def _read_env_file(path: Path) -> Dict[str, str]:
         if key.startswith("export "):
             key = key[7:].strip()
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
-            out[key] = value.strip().strip('"').strip("'")
+            out[key] = _env_value(value)
     return out
 
 

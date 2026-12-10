@@ -174,3 +174,17 @@ def test_compose_interpolation_resolves_self_referencing_templates():
     assert _interpolate("${DB_USER:-koel}", {"DB_USER": "${DB_USER:-koel}"}) == "koel"
     assert _interpolate("${A}", {"A": "${B:-x}", "B": ""}) == "x"
     assert _interpolate("postgres://${U:-u}:${P:-p}@db/${D:-app}", {}) == "postgres://u:p@db/app"
+
+
+def test_an_example_env_files_inline_comments_are_not_part_of_the_values(tmp_path):
+    # a .env.example of the run: the app refused APP_ENV 'dev   # dev | staging | prod' and EMBEDDING_DIM
+    # '1024   # must match ...', values its own dotenv loader reads as 'dev', '1024' and ''
+    from pyspector.verify.services import _read_env_file
+
+    (tmp_path / ".env.example").write_text(
+        "# Copy to .env. Secrets come ONLY from the environment; never commit .env.\n"
+        "APP_ENV=dev                      # dev | staging | prod\n"
+        "EMBEDDING_MODEL=               # LiteLLM embedding model id; empty disables semantic cache\n"
+        "EMBEDDING_DIM=1024             # must match the kb_chunks.embedding column\n", encoding="utf-8")
+    assert _read_env_file(tmp_path / ".env.example") == {"APP_ENV": "dev", "EMBEDDING_MODEL": "",
+                                                         "EMBEDDING_DIM": "1024"}
