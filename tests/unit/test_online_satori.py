@@ -220,6 +220,25 @@ def test_findings_synced_before_the_drafts_existed_get_them_from_their_report(tm
     assert draft_synced_advisories(client, state, tmp_path / "runs") == []         # an execution is drafted once
 
 
+def test_every_writer_of_a_state_file_takes_the_same_lock(tmp_path):
+    import threading
+
+    one, other = SyncState(tmp_path / "satori-sync.json"), SyncState(tmp_path / "satori-sync.json")
+    assert one.lock is other.lock and SyncState(tmp_path / "elsewhere.json").lock is not one.lock
+
+    def add(n):
+        def put(data):
+            data["synced"]["k%d" % n] = {"n": n}
+        return put
+    workers = [threading.Thread(target=lambda n=n: SyncState(tmp_path / "satori-sync.json").update(add(n)))
+               for n in range(20)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert len(json.loads((tmp_path / "satori-sync.json").read_text())["synced"]) == 20
+
+
 def test_the_build_label_names_the_snapshot_commit_the_pass_runs(tmp_path):
     (tmp_path / "BUILD").write_text("ef9fa0d\n")
     assert build_label(tmp_path) == "build ef9fa0d"

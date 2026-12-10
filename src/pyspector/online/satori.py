@@ -300,12 +300,23 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
 # state
 # --------------------------------------------------------------------------------------------
 
+#: one lock per state file, shared by every ``SyncState`` of it: the syncs of a pass and its advisory drafts each make
+#: their own instance, and their read-modify-write updates must not overwrite one another
+_STATE_LOCKS: Dict[str, threading.Lock] = {}
+_STATE_LOCKS_GUARD = threading.Lock()
+
+
+def _state_lock(path: Path) -> threading.Lock:
+    with _STATE_LOCKS_GUARD:
+        return _STATE_LOCKS.setdefault(os.path.realpath(str(path)), threading.Lock())
+
+
 class SyncState:
     """``{"pending": {key: entry}, "synced": {key: entry}}`` in one JSON file (thread safe)."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self.lock = threading.Lock()
+        self.lock = _state_lock(self.path)
 
     def load(self) -> Dict[str, Any]:
         try:
