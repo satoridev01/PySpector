@@ -12,8 +12,8 @@ internal network and tells the app where they are.  What to start comes, in orde
 2. the databases static analysis found (URLs, Django ``ENGINE``, drivers such as ``psycopg2``, ``pymongo``,
    ``redis``), when no Compose file names one.
 
-Only official images are ever started (``postgres``, ``postgis/postgis``, ``mysql``, ``mariadb``, ``mongo``,
-``redis``, ``valkey/valkey``), never an arbitrary service a Compose file lists; init scripts are taken only from
+Only official images are ever started (``postgres``, ``postgis/postgis``, ``pgvector/pgvector``, ``mysql``,
+``mariadb``, ``mongo``, ``redis``, ``valkey/valkey``), never an arbitrary service a Compose file lists; init scripts are taken only from
 inside the repository (and baked into a derived image, never bind-mounted).  The app's environment is completed
 by naming convention (``DATABASE_URL``, ``POSTGRES_HOST``, ``DB_PASSWORD``, ``REDIS_URL``, ``MONGODB_URI``...)
 for every variable the app reads, plus the common URL names settings libraries read implicitly.  Nothing names a
@@ -128,7 +128,8 @@ def image_engine(image: str) -> Optional[str]:
     for prefix in ("docker.io/", "library/"):
         if repo.startswith(prefix):
             repo = repo[len(prefix):]
-    return {"postgres": "postgres", "postgis/postgis": "postgres", "mysql": "mysql", "mariadb": "mysql",
+    return {"postgres": "postgres", "postgis/postgis": "postgres", "pgvector/pgvector": "postgres", "mysql": "mysql",
+            "mariadb": "mysql",
             "mongo": "mongo", "redis": "redis", "valkey/valkey": "redis"}.get(repo)
 
 

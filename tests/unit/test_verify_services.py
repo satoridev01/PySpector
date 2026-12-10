@@ -73,6 +73,7 @@ def test_only_official_images_are_ever_started():
     assert image_engine("postgres:14") == "postgres" and image_engine("docker.io/library/mysql:8") == "mysql"
     assert image_engine("mariadb") == "mysql" and image_engine("postgis/postgis:16-3.4") == "postgres"
     assert image_engine("mongo:7") == "mongo" and image_engine("valkey/valkey:8") == "redis"
+    assert image_engine("pgvector/pgvector:pg16") == "postgres"      # the pgvector project's own image
     for image in ("myorg/postgres-admin", "ghcr.io/acme/worker", "bitnami/postgresql:16", "evil/redis"):
         assert image_engine(image) is None
 
