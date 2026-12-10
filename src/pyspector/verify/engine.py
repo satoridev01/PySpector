@@ -655,6 +655,8 @@ class VerificationEngine:
                             runtime=sandbox.kind)
                     return
             try:
+                with events.phase("verify.routes", app=group.key[1]) as extra:
+                    extra["aligned"] = self._align_routes(group.app, group.descriptors, running)
                 gated: List[Tuple[str, str]] = []   # (gate, route) of each consecutive finding stopped at a gate
                 for descriptor in group.descriptors:
                     self._check_cancelled()
@@ -695,6 +697,44 @@ class VerificationEngine:
             if not self.options.keep_artifacts:
                 _rmtree_quiet(copy_dir)
                 _rmtree_quiet(probe_dir)
+
+    @staticmethod
+    def _align_routes(app: Any, descriptors: Sequence[FindingDescriptor], running: RunningApp) -> int:
+        """Correct the statically resolved paths with the route table the running app publishes (its OpenAPI
+        document, ``verify.route_table``): a prefix added at runtime is applied, nothing is guessed.  Returns how
+        many routes moved."""
+        if getattr(app, "framework", "") != "fastapi":
+            return 0
+        from dataclasses import replace as _replace
+
+        from pyspector.verify import route_table as RT
+
+        health = str(getattr(app, "health_path", "") or "")
+        table = RT.fetch_route_table(running, [health if health.endswith("openapi.json") else "", "/openapi.json"])
+        if not table:
+            return 0
+        moved = 0
+        cache: Dict[int, Any] = {}
+        for descriptor in descriptors:
+            route = getattr(descriptor, "_pyspector_route", None)
+            if route is None:
+                continue
+            if id(route) not in cache:
+                path = RT.served_path(route.path, route.methods, table)
+                cache[id(route)] = route if path is None else _replace(
+                    route, path=path, extras=dict(route.extras, static_path=route.path, path_from="openapi"))
+            aligned = cache[id(route)]
+            if aligned is not route:
+                setattr(descriptor, "_pyspector_route", aligned)
+                moved += 1
+        routes = getattr(app, "routes", None)
+        if isinstance(routes, list):
+            for index, route in enumerate(routes):
+                path = RT.served_path(route.path, route.methods, table)
+                if path is not None:
+                    routes[index] = _replace(route, path=path,
+                                             extras=dict(route.extras, static_path=route.path, path_from="openapi"))
+        return moved
 
     def _verify_one(self, descriptor: FindingDescriptor, verifier: FamilyVerifier, app: "AppModel",
                     route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
