@@ -1201,6 +1201,7 @@ class DockerfileInfo:
     cmd: Optional[ShellCommand] = None
     entrypoint: Optional[ShellCommand] = None
     raw_cmd: Optional[str] = None
+    volumes: List[str] = field(default_factory=list)       # VOLUME directories of the last stage
 
     def command(self) -> Optional[ShellCommand]:
         """Effective start command: ENTRYPOINT + CMD (exec forms combine, shell ENTRYPOINT wins)."""
@@ -1276,6 +1277,7 @@ def parse_dockerfile(path: Path) -> Optional[DockerfileInfo]:
             info.expose = []
             info.workdir = None
             info.raw_cmd = None
+            info.volumes = []
             m = re.match(r"^(?:[\w./-]*/)?python:(\d+)\.(\d+)", image.lower())
             if m:
                 info.python_version = "%s.%s" % (m.group(1), m.group(2))
@@ -1302,6 +1304,12 @@ def parse_dockerfile(path: Path) -> Optional[DockerfileInfo]:
                     info.expose.append(int(m.group(1)))
         elif instr == "WORKDIR":
             info.workdir = rest.strip()
+        elif instr == "VOLUME":
+            listed = _json_list(rest)
+            for volume in (listed if listed is not None else rest.split()):
+                volume = str(volume).strip().strip("\"'")
+                if volume.startswith("/") and "$" not in volume and volume not in info.volumes:
+                    info.volumes.append(volume)
         elif instr in ("CMD", "ENTRYPOINT"):
             as_list = _json_list(rest)
             env = dict(info.env)

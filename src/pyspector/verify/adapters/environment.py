@@ -78,6 +78,8 @@ class DeclaredEnvironment:
     skipped: List[str] = field(default_factory=list)       # declarations the sandbox cannot use, with the reason
     notes: List[str] = field(default_factory=list)         # how the declarations were reconciled
     env: Dict[str, str] = field(default_factory=dict)      # ENV of the runtime's own container definition
+    volumes: List[str] = field(default_factory=list)       # its VOLUME directories (where the image writes)
+    env_source: str = ""                                    # that container definition (``path:line``)
 
     @property
     def runtime(self) -> Runtime:
@@ -220,9 +222,10 @@ def _first_line(text: str, needle: str) -> int:
     return 1
 
 
-def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str]]]:
-    """``(image, line, env)`` of the stage a Dockerfile runs: the last ``FROM`` with stage aliases and ``ARG``
-    defaults resolved (``None`` when unreadable or unresolved); ``env`` is that stage chain's ``ENV``."""
+def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str], List[str]]]:
+    """``(image, line, env, volumes)`` of the stage a Dockerfile runs: the last ``FROM`` with stage aliases and
+    ``ARG`` defaults resolved (``None`` when unreadable or unresolved); ``env`` is that stage chain's ``ENV`` and
+    ``volumes`` the stage's ``VOLUME`` directories."""
     text = C.read_text(path)
     if text is None:
         return None
@@ -262,14 +265,17 @@ def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str]]]:
     if last is None or "$" in last[0]:
         return None
     info = C.parse_dockerfile(path)
-    return last[0], last[1], dict(info.env) if info is not None else {}
+    if info is None:
+        return last[0], last[1], {}, []
+    return last[0], last[1], dict(info.env), list(info.volumes)
 
 
 def _container_declarations(root: Path, app_dir: str, enclosing: bool
-                            ) -> List[Tuple[Declaration, Dict[str, str]]]:
-    """The application's own container definitions (``enclosing=False``) or those of enclosing directories."""
+                            ) -> List[Tuple[Declaration, Dict[str, str], List[str]]]:
+    """The application's own container definitions (``enclosing=False``) or those of enclosing directories, with
+    their ``ENV`` and ``VOLUME`` directories."""
     chain = _chain(root, app_dir)
-    out: List[Tuple[Declaration, Dict[str, str]]] = []
+    out: List[Tuple[Declaration, Dict[str, str], List[str]]] = []
     seen: List[Path] = []
     own = chain[0]
 
@@ -279,8 +285,8 @@ def _container_declarations(root: Path, app_dir: str, enclosing: bool
         seen.append(dockerfile)
         found = dockerfile_runtime(dockerfile)
         if found is not None:
-            image, line, env = found
-            out.append((Declaration(kind, image, "%s:%d" % (_rel(dockerfile, root), line)), env))
+            image, line, env, volumes = found
+            out.append((Declaration(kind, image, "%s:%d" % (_rel(dockerfile, root), line)), env, volumes))
 
     if not enclosing:
         add(own / "Dockerfile", CONTAINER)
@@ -456,15 +462,17 @@ def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[
         runtimes.append(runtime)
         return runtime
 
-    for declaration, container_env in _container_declarations(root, app_dir, enclosing=False):
+    for declaration, container_env, volumes in _container_declarations(root, app_dir, enclosing=False):
         added = add(runtime_for_image(declaration.value, declaration))
         if added is not None and added is runtimes[0]:
             environment.env = dict(container_env)
+            environment.volumes = list(volumes)
+            environment.env_source = declaration.source
     for declaration in _version_file_declarations(root, app_dir):
         add(runtime_for_series(_series_of(declaration.value), declaration))
     for declaration in _ci_declarations(root):
         add(runtime_for_series(_series_of(declaration.value), declaration))
-    for declaration, _env in _container_declarations(root, app_dir, enclosing=True):
+    for declaration, _env, _volumes in _container_declarations(root, app_dir, enclosing=True):
         add(runtime_for_image(declaration.value, declaration))
 
     spec = deps.python_requires
@@ -504,14 +512,13 @@ def apply_declared_environment(app: Any, project_root: Path) -> Optional[Declare
     runtime = environment.runtime
     alternatives = [r.to_dict() for r in environment.alternatives]
     launches = [app.launch] + list(getattr(app, "alt_launches", []) or [])
+    storage_notes: List[str] = []
     for launch in launches:
         launch.python_version = runtime.python or None
         launch.base_image = runtime.image
         launch.runtime_source = runtime.declared.source or runtime.declared.kind
         launch.runtime_alternatives = [dict(a) for a in alternatives]
-        for key, value in environment.env.items():
-            if not C.is_secret_name(key):
-                launch.env.setdefault(key, value)
+        provide_declared_storage(environment, launch, Path(project_root), storage_notes)
     if hasattr(app, "python_version"):
         app.python_version = runtime.python or None
     if hasattr(app, "environment"):
@@ -522,8 +529,72 @@ def apply_declared_environment(app: Any, project_root: Path) -> Optional[Declare
         notes.append(environment.describe())
         notes.extend("runtime: %s" % note for note in environment.notes)
         notes.extend("runtime: skipped %s" % reason for reason in environment.skipped)
+        notes.extend("runtime: %s" % note for note in dict.fromkeys(storage_notes))
     return environment
 
+
+def provide_declared_storage(environment: DeclaredEnvironment, launch: Any, project_root: Path,
+                             notes: List[str]) -> None:
+    """Copy the declared container's ``ENV`` into ``launch`` and give the sandbox the storage it relies on.
+
+    The image a project declares writes in its ``VOLUME`` directories, and a SQLite URL in its environment names a
+    file the app creates at startup (SQLite creates the file, never its directory).  The sandbox mounts those
+    directories: an empty scratch directory outside the project, a writable or seeded directory inside it.  A
+    database in a directory the sandbox never mounts (a system location such as ``/var``) keeps its file name and
+    driver but moves into the app's working directory, so the app still opens its own database."""
+    import posixpath
+
+    from pyspector.verify.sandbox.base import safe_scratch_dir
+
+    source = environment.env_source or "the container definition"
+    scratch = getattr(launch, "scratch_dirs", None)
+    env = getattr(launch, "env", None)
+    workdir = str(getattr(launch, "workdir", ".") or ".")
+
+    def mount(directory: str, why: str) -> bool:
+        if scratch is None:
+            return False
+        try:
+            directory = safe_scratch_dir(directory)
+        except ValueError:
+            return False
+        if not any(directory == d or directory.startswith(d.rstrip("/") + "/") for d in scratch):
+            scratch.append(directory)
+            notes.append("mounted %s as an empty scratch directory (%s)" % (directory, why))
+        return True
+
+    def writable(relative_dir: str) -> None:
+        dirs_writable, dirs_seeded = C.runtime_dirs(project_root, workdir, [relative_dir or "."], [])
+        for attr, dirs in (("writable_dirs", dirs_writable), ("seeded_dirs", dirs_seeded)):
+            current = getattr(launch, attr, None)
+            if current is not None:
+                current.extend(d for d in dirs if d not in current)
+
+    for volume in environment.volumes:
+        if not mount(volume, "VOLUME of %s" % source):
+            notes.append("VOLUME %s of %s is not mounted (a system location)" % (volume, source))
+    if env is None:
+        return
+    for key, value in environment.env.items():
+        if not C.is_secret_name(key):
+            env.setdefault(key, value)
+    for key, value in list(env.items()):
+        info = C.db_from_url(value) if isinstance(value, str) else None
+        if info is None or info.kind != "sqlite" or info.detail in (None, "memory"):
+            continue
+        path = str(info.detail)
+        if not path.startswith("/"):
+            writable(posixpath.dirname(path))
+            continue
+        directory = posixpath.dirname(path) or "/"
+        if directory == "/tmp" or mount(directory, "the SQLite database of %s" % key):
+            continue
+        base, _, query = value.partition("?")
+        moved = base[:base.index("://") + 3] + "/./" + posixpath.basename(path) + ("?" + query if query else "")
+        env[key] = moved
+        writable(".")
+        notes.append("%s puts SQLite in %s, which the sandbox does not mount: the database file moved to the "
+                     "app's working directory (%s)" % (key, directory, moved))
 
 def runtime_choice(alternative: Dict[str, str]) -> Dict[str, Any]:
     """``LaunchSpec`` fields for an alternative recorded by :func:`apply_declared_environment`."""

@@ -207,6 +207,38 @@ def test_applying_puts_the_runtime_on_every_launch_and_records_it(tmp_path):
     assert "runtime: python:3.10-slim (container declared by Dockerfile:1)" in app.notes
 
 
+def test_the_storage_the_declared_image_writes_to_is_mounted(tmp_path):
+    write(tmp_path, "Dockerfile", """
+        FROM python:3.12-slim
+        ENV STORE_URL=sqlite+aiosqlite:////srv/store/app.db CACHE_DB=sqlite:///var-data/cache.db
+        RUN mkdir -p /data /srv/store
+        VOLUME ["/data", "/var/lib/app"]
+        """)
+    write(tmp_path, "app.py", "x = 1\n")
+    app = _app(tmp_path)
+    E.apply_declared_environment(app, tmp_path)
+    launch = app.launch
+    # the image's VOLUME and the directory of its absolute SQLite file become empty scratch directories; a
+    # system location is never mounted; a relative SQLite directory becomes writable inside the project
+    assert launch.scratch_dirs == ["/data", "/srv/store"]
+    assert launch.env["STORE_URL"] == "sqlite+aiosqlite:////srv/store/app.db"
+    assert launch.writable_dirs == ["var-data"]
+    assert any("VOLUME /var/lib/app of Dockerfile:1 is not mounted" in n for n in app.notes)
+
+
+def test_a_sqlite_file_in_a_system_location_moves_to_the_working_directory(tmp_path):
+    write(tmp_path, "Dockerfile", "FROM python:3.12-slim\nENV DATABASE_URL=sqlite:////var/lib/svc/svc.db?mode=rwc\n")
+    write(tmp_path, "app.py", "x = 1\n")
+    app = _app(tmp_path, env={"OTHER_DB": "sqlite+aiosqlite:////opt/state/other.db", "TMP_DB": "sqlite:////tmp/t.db"})
+    E.apply_declared_environment(app, tmp_path)
+    launch = app.launch
+    # the file name, the driver and the options are kept; only the directory changes
+    assert launch.env["DATABASE_URL"] == "sqlite:///./svc.db?mode=rwc"
+    assert launch.seeded_dirs == ["."] and launch.scratch_dirs == ["/opt/state"]
+    assert launch.env["TMP_DB"] == "sqlite:////tmp/t.db"                     # /tmp is already writable
+    assert any("DATABASE_URL puts SQLite in /var/lib/svc" in n for n in app.notes)
+
+
 def test_the_launch_image_follows_the_declaration():
     assert runtime_base_image(LaunchSpec(command=["x"], base_image="python:3.10-slim@%s" % DIGEST)) == \
         "python:3.10-slim@%s" % DIGEST
