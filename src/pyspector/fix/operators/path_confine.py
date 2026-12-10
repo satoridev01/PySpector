@@ -217,9 +217,10 @@ class StaticEnv:
 
     # -- bindings ----------------------------------------------------------------------------
     def binding_value(self, name: cst.Name, before: Optional[cst.CSTNode] = None) -> Optional[cst.BaseExpression]:
-        """The right-hand side of the ONE assignment that binds ``name`` (module level, or a straight-line
-        statement of the enclosing function that precedes ``before``); ``None`` when it is bound more than
-        once, by anything else, or conditionally."""
+        """The right-hand side of the ONE assignment that binds ``name`` (module level, a straight-line
+        statement of the enclosing function, or a statement of a block that encloses ``before``, as an
+        ``if``/``try`` body building the path the same block opens; always preceding ``before``); ``None`` when
+        it is bound more than once, by anything else, or in a block ``before`` is not in."""
         parsed = self.parsed
         try:
             assigns = list(parsed.scope_of(name)[name.value])
@@ -248,12 +249,21 @@ class StaticEnv:
         holder = parsed.parent_of(line)
         if isinstance(holder, cst.Module):
             return value
-        if isinstance(holder, cst.IndentedBlock) and isinstance(parsed.parent_of(holder), cst.FunctionDef):
-            if before is not None:
-                a, b = parsed.span(stmt), parsed.span(before)
-                if (a.end_line, a.end_col) > (b.line, b.col):
-                    return None
+        if not isinstance(holder, cst.IndentedBlock):
+            return None
+        if before is not None:
+            a, b = parsed.span(stmt), parsed.span(before)
+            if (a.end_line, a.end_col) > (b.line, b.col):
+                return None
+        if isinstance(parsed.parent_of(holder), cst.FunctionDef):
             return value
+        if before is None:
+            return None
+        node: Optional[cst.CSTNode] = before
+        while node is not None and not isinstance(node, cst.FunctionDef):
+            if node is holder:
+                return value          # every path to ``before`` runs the assignment first
+            node = parsed.parent_of(node)
         return None
 
     def is_import_constant(self, name: cst.Name) -> bool:
@@ -424,6 +434,7 @@ class PathShape:
     attackers: List[cst.BaseExpression] = field(default_factory=list)   # operands not provably operator-controlled
     via_name: bool = False                         # the path was reached through a variable
     form: str = ""
+    direct: bool = False                           # ``os.path.join(base, name)``: the input is the path under base
 
 
 _PATH_WRAPPERS = frozenset({
@@ -440,6 +451,23 @@ def _escaping_literal(text: str) -> Optional[str]:
     if ".." in re.split(r"[\\/]", text):
         return "a constant operand %r steps out of the base directory" % text[:40]
     return None
+
+
+def documented_directory(values: Any) -> Optional[Tuple[str, List[str]]]:
+    """``(directory, values)`` when every documented use of the input (the values the application's own pages submit,
+    which the verification replayed) is a relative path to a file of one directory: ``blogs`` for ``blogs/blog1.txt``
+    ... ``blogs/blog4.txt``.  ``None`` when there are none, one leaves its directory or they share no directory."""
+    paths = [v for v in values if isinstance(v, str)]
+    folders = []
+    for value in paths:
+        parts = value.split("/")
+        if len(parts) < 2 or any(p in ("", ".", "..") or "\\" in p or "\x00" in p for p in parts):
+            return None
+        folders.append(posixpath.dirname(value))
+    if not folders:
+        return None
+    common = posixpath.commonpath(folders)
+    return (common, paths) if common else None
 
 
 class PathAnalyzer:
@@ -511,6 +539,8 @@ class PathAnalyzer:
                     raise NoSafeFix(reason + ": the path deliberately leaves the base directory", OPERATOR_ID)
             elif not env.is_trusted(op):
                 shape.attackers.append(op)
+        shape.direct = form == "join" and env.is_trusted(first) and shape.attackers == operands[1:] \
+            and len(operands) == 2
         return shape
 
     # -- string builds (concatenation, f-string, %, format) ----------------------------------
@@ -725,6 +755,8 @@ class CanonicalRootConfinement(FixOperator):
                 raise NoSafeFix("no attacker-influenced operand is visible in the path expression", self.id)
             self._require_base(env, shape.base, kind)
             info.update(base=shape.base, form=shape.form, attackers=shape.attackers, via_name=shape.via_name)
+            if shape.direct:
+                info["documented"] = documented_directory(ctx.facts.get("documented_values") or ())
         if cstutil.comments_in(info["base"]):
             raise NoSafeFix("comments inside the base directory expression would be duplicated", self.id)
         return Match(operator=self.id, file=ctx.file, node=call,
@@ -803,6 +835,19 @@ class CanonicalRootConfinement(FixOperator):
             raise NoSafeFix("leaf-only has no attacker operand to reduce", self.id)
 
         base_arg = self._plain(base)
+        documented: Optional[Tuple[str, List[str]]] = info.get("documented")
+        import_os = None
+        if documented is not None:
+            # the input names files of one directory under the base: confining to the base would still serve the
+            # application's own files there (its source, its configuration)
+            try:
+                import_os = cstutil.plan_module_import(parsed, "os", call)
+            except cstutil.ImportConflict as exc:
+                raise NoSafeFix(str(exc), self.id)
+            base_arg = cstutil.call_node(cstutil.attribute_node(import_os.local_name, "path", "join"),
+                                         [base_arg, cstutil.string_node(documented[0], '"', parsed.encoding)])
+            notes.append("the path is confined to %r under the base directory: every documented use of the input "
+                         "names a file there (%s)" % (documented[0], ", ".join(repr(v) for v in documented[1][:4])))
         if kind.special == "send_from_directory":
             wrapped = cstutil.call_node(cst.Name(SUBPATH_HELPER), [base_arg, self._plain(target)])
             helpers = [subpath_helper_source(exception)]
@@ -832,6 +877,8 @@ class CanonicalRootConfinement(FixOperator):
                 module = cstutil.add_module_function(module, source)
         except cstutil.ImportConflict as exc:
             raise NoSafeFix(str(exc), self.id)
+        if import_os is not None and import_os.needs_insert:
+            module = cstutil.add_module_import(module, "os")
         module = tidy_helpers_at_top(module, (CONFINE_HELPER, SUBPATH_HELPER, LEAF_HELPER))
         return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)
 

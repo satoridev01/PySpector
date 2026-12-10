@@ -816,3 +816,77 @@ def test_confine_helper_returns_pathlib_for_pathlib_input(tmp_path):
     assert isinstance(got_str, str) and os.path.isabs(got_str)
     assert helper(str(root / "files"), str(root / "files")) == os.path.realpath(str(root / "files"))   # the base itself
     assert helper(root / "files", os.fsencode(str(root / "files" / "readme.txt"))).endswith("readme.txt")
+
+
+# --------------------------------------------------------------------------------------------
+# a path built and opened in the same block, and the directory its documented uses name
+# --------------------------------------------------------------------------------------------
+
+BLOG_READER = """\
+from flask import Flask, render_template, request
+import os
+
+app = Flask(__name__)
+
+
+@app.route("/lab1", methods=["GET", "POST"])
+def lab1():
+    if request.method == "POST":
+        file = request.form.get("blog")
+        try:
+            file_path = os.path.join(os.path.dirname(__file__), file)
+            with open(file_path, "r") as f:
+                blog_content = f.read()
+            return render_template("lab1.html", blog=blog_content)
+        except:
+            return render_template("lab1.html", blog="No blog found")
+    return render_template("lab1.html", blog="Read Blog About SSRF")
+"""
+BLOGS = ["blogs/blog1.txt", "blogs/blog2.txt", "blogs/blog3.txt", "blogs/blog4.txt"]
+
+
+def _blog_fix(facts: Optional[Dict[str, Any]] = None) -> Any:
+    holder = scratch_dir()
+    (holder / "app.py").write_text(BLOG_READER, encoding="utf-8")
+    ctx = build_context(holder, descriptor_for(BLOG_READER, 'with open(file_path, "r")', "open"), facts or {})
+    op = registry.get(OP)
+    match = op.match(ctx)
+    assert match is not None
+    validated = registry.validate_params(OP, {})
+    edit = op.apply(match, validated)
+    assert not op.postconditions(ctx, edit, validated)
+    return edit
+
+
+def test_a_path_built_in_the_block_that_opens_it_is_confined_to_its_base():
+    # the run's lab: the path is built and opened inside the same try body, under an if
+    out = _blog_fix().new_source
+    assert '            with open(_confine_path(os.path.dirname(__file__), file_path), "r") as f:\n' in out
+
+
+def test_a_path_whose_documented_uses_name_one_directory_is_confined_to_it(tmp_path):
+    # the lab's form submits blogs/blog1.txt ... blogs/blog4.txt: the application's own files beside them
+    # (its source, with the secret key) are no blogs
+    edit = _blog_fix({"documented_values": BLOGS})
+    assert ('            with open(_confine_path(os.path.join(os.path.dirname(__file__), "blogs"), file_path), "r")'
+            ' as f:\n') in edit.new_source
+    assert any("'blogs'" in note and "'blogs/blog1.txt'" in note for note in edit.notes)
+    namespace: Dict[str, Any] = {}
+    exec(path_confine.confine_helper_source(), namespace)
+    confine = namespace["_confine_path"]
+    (tmp_path / "blogs").mkdir()
+    (tmp_path / "blogs" / "blog1.txt").write_text("a blog")
+    (tmp_path / "app.py").write_text('app.secret_key = "your_secret_key_here"')
+    base = os.path.join(str(tmp_path), "blogs")
+    assert open(confine(base, os.path.join(str(tmp_path), "blogs/blog1.txt"))).read() == "a blog"
+    for attack in ("app.py", "../../../../etc/passwd", "blogs/../app.py"):
+        with pytest.raises(PermissionError):
+            confine(base, os.path.join(str(tmp_path), attack))
+
+
+@pytest.mark.parametrize("values", [[], ["blog1.txt"], ["blogs/blog1.txt", "notes/n.txt"], ["blogs/../app.py"],
+                                    ["/etc/passwd"]], ids=["none", "no-directory", "two-directories", "traversal",
+                                                           "absolute"])
+def test_without_one_documented_directory_the_base_stays(values):
+    out = _blog_fix({"documented_values": values}).new_source
+    assert "_confine_path(os.path.dirname(__file__), file_path)" in out
