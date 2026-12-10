@@ -165,3 +165,122 @@ def test_the_satori_sync_carries_the_contacts_as_tags_and_report_fields(tmp_path
     assert tags["security_advisories"] == "enabled"
     assert json.loads(tags["repository_contact_emails"])[0]["email"] == "sec@acme.io"
     assert seen["document"]["security_policy_url"].endswith("SECURITY.md") and result.satori["success"]
+
+
+# --------------------------------------------------------------------------------------------- LinkedIn contacts
+
+@pytest.mark.parametrize("value,canonical", [
+    ("https://linkedin.com/in/owner/?trk=github#profile", "https://www.linkedin.com/in/owner"),
+    ("https://www.linkedin.com/company/acme", "https://www.linkedin.com/company/acme"),
+    ("https://LinkedIn.com/IN/Owner", "https://www.linkedin.com/IN/Owner"),
+    ("https://linkedin.com.attacker.invalid/in/owner", None),
+    ("https://owner@linkedin.com/in/owner", None),
+    ("https://linkedin.com:444/in/owner", None),
+    ("https://linkedin.com/feed", None),
+    ("https://linkedin.com/in/%2e%2e/feed", None),
+    ("https://linkedin.com/in/a%2Fb", None),
+    ("https://linkedin.com/in/a%5Cb", None),
+    ("https://linkedin.com/in/a%20b", None),
+    ("https://linkedin.com/in/a%0Ab", None),
+    ("https://linkedin.com/in/a%7Fb", None),
+    ("https://linkedin.com/posts/owner", None),
+    ("http://linkedin.com/in/owner", None),
+    ("https://linkedin.com/in/" + "a" * 2040, None),
+    (None, None),
+])
+def test_linkedin_profile_urls_are_canonicalized_and_hostile_ones_refused(value, canonical):
+    from pyspector.online.contacts import public_linkedin_url
+
+    assert public_linkedin_url(value) == canonical
+
+
+def test_the_owner_linkedin_comes_only_from_the_social_accounts_published_on_github():
+    gh = FakeGitHub({
+        "/repos/acme/app/private-vulnerability-reporting": {"enabled": False},
+        "/users/acme/social_accounts": [
+            {"provider": "linkedin", "url": "https://linkedin.com/in/ann-owner/?trk=github"},
+            {"provider": "linkedin", "url": "https://www.LinkedIn.com/in/ann-owner"},           # the same profile
+            {"provider": "twitter", "url": "https://twitter.com/ann"},
+            {"provider": "generic", "url": "https://www.linkedin.com/in/someone-else"},       # not published as LinkedIn
+            {"provider": "linkedin", "url": "https://linkedin.com.attacker.invalid/in/ann"},
+        ],
+    })
+    found = repository_contacts("acme/app", None, gh)
+    assert "/users/acme/social_accounts" in gh.paths
+    assert found.socials == (("linkedin", "https://www.linkedin.com/in/ann-owner", "GitHub owner social account"),)
+    assert found.reachable and not found.emails and found.security_advisories == "disabled"
+    assert found.to_dict()["contact_socials"] == [{"provider": "linkedin", "url": "https://www.linkedin.com/in/ann-owner",
+                                                   "source": "GitHub owner social account"}]
+
+
+def test_at_most_four_profiles_are_kept_and_an_unanswered_lookup_finds_none():
+    from pyspector.online.contacts import public_owner_socials
+
+    many = [{"provider": "linkedin", "url": "https://www.linkedin.com/in/owner-%d" % i} for i in range(6)]
+    assert len(public_owner_socials(FakeGitHub({"/users/acme/social_accounts": many}), "acme/app")) == 4
+    assert public_owner_socials(FakeGitHub({"/users/acme/social_accounts": 500}), "acme/app") == ()
+    assert public_owner_socials(FakeGitHub({"/users/acme/social_accounts": {"message": "x"}}), "acme/app") == ()
+    assert not repository_contacts("acme/app", None, FakeGitHub({})).socials
+
+
+def test_stored_socials_are_validated_again_and_survive_a_resumed_result(tmp_path):
+    from types import SimpleNamespace
+
+    from pyspector.online.contacts import stored_socials
+    from pyspector.online.pipeline import _record_contacts
+    from pyspector.online.report import RepoResult
+
+    stored = [{"provider": "linkedin", "url": "https://linkedin.com/in/ann", "source": "x" * 200},
+              {"provider": "linkedin", "url": "https://owner@linkedin.com/in/ann", "source": "tampered"},
+              {"provider": "linkedin", "url": "https://www.linkedin.com/in/ann"},             # no provenance
+              "not a contact"]
+    assert stored_socials(stored) == (("linkedin", "https://www.linkedin.com/in/ann", "x" * 80),)
+    gh = FakeGitHub({"/users/acme/social_accounts": [{"provider": "linkedin", "url": "https://linkedin.com/in/ann"}]})
+    result = RepoResult(repo="acme/app")
+    _record_contacts(SimpleNamespace(github=gh), tmp_path, tmp_path, "acme/app", result)
+    assert json.loads((tmp_path / "contacts.json").read_text())["contact_socials"][0]["url"] == \
+        "https://www.linkedin.com/in/ann"
+    assert RepoResult.from_dict(result.to_dict()).contacts["contact_socials"] == result.contacts["contact_socials"]
+
+
+def test_the_satori_sync_carries_the_linkedin_contacts_as_a_tag_within_its_limit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import threading
+
+    import pyspector.online.satori as satori_mod
+    from pyspector.online.contacts import MAX_SOCIAL_TAG_BYTES
+    from pyspector.online.pipeline import _satori_sync
+    from pyspector.online.report import RepoResult
+
+    seen = {}
+
+    def fake_sync(document, approved, **kw):
+        seen.update(document=document, tags=kw["extra_tags"])
+        return satori_mod.SyncResult(success=True)
+
+    monkeypatch.setattr(satori_mod, "synchronize", fake_sync)
+    ctx = SimpleNamespace(satori_refused=threading.Event(), options=SimpleNamespace(satori=lambda: object()),
+                          run_dir=SimpleNamespace(root=tmp_path), cancelled=lambda: False)
+    result = RepoResult(repo="acme/app", revision="a" * 40)
+    result.contacts = {"security_advisories": "disabled", "reachable": True, "contact_emails": [],
+                       "contact_socials": [{"provider": "linkedin", "url": "https://www.linkedin.com/in/ann",
+                                            "source": "GitHub owner social account"},
+                                           {"provider": "linkedin", "url": "https://linkedin.com:444/in/eve",
+                                            "source": "GitHub owner social account"}]}
+    _satori_sync(ctx, tmp_path, tmp_path, "acme/app", result, {"issues": []}, [])
+    tags = dict(seen["tags"])
+    assert tags["repository_contact_socials"] == ('[{"provider":"linkedin","url":"https://www.linkedin.com/in/ann",'
+                                                  '"source":"GitHub owner social account"}]')
+    assert seen["document"]["repository_contact_socials"] == json.loads(tags["repository_contact_socials"])
+    assert "repository_contact_emails" not in tags
+    # four profiles at the URL length limit would exceed the tag limit: the last ones give way
+    result.contacts["contact_socials"] = [{"provider": "linkedin", "source": "GitHub owner social account",
+                                           "url": "https://www.linkedin.com/in/%s%s" % (c, "a" * 2000)}
+                                          for c in "abcd"]
+    _satori_sync(ctx, tmp_path, tmp_path, "acme/app", result, {"issues": []}, [])
+    tag = dict(seen["tags"])["repository_contact_socials"]
+    assert len(tag.encode("utf-8")) <= MAX_SOCIAL_TAG_BYTES and len(json.loads(tag)) == 3
+    # no profile: no tag
+    result.contacts["contact_socials"] = []
+    _satori_sync(ctx, tmp_path, tmp_path, "acme/app", result, {"issues": []}, [])
+    assert "repository_contact_socials" not in dict(seen["tags"])

@@ -1591,7 +1591,10 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     if not result.revision:
         result.satori = {"success": False, "error": "no pinned revision"}
         return
-    # how to reach the maintainers travels with the report and as tags (as JSSpector's sync)
+    # how to reach the maintainers travels with the report and as tags (as JSSpector's sync); Satori shows the
+    # LinkedIn action from the repository_contact_socials tag
+    from pyspector.online.contacts import socials_for_satori
+
     contacts = result.contacts or {}
     tags: List[Tuple[str, str]] = []
     if contacts:
@@ -1599,12 +1602,16 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
         document["security_advisories"] = contacts.get("security_advisories", "unknown")
         document["security_policy_url"] = contacts.get("security_policy_url")
         document["repository_contact_emails"] = list(contacts.get("contact_emails") or [])
+        document["repository_contact_socials"] = socials_for_satori(contacts.get("contact_socials"))
         tags.append(("security_advisories", str(document["security_advisories"])))
         if document["security_policy_url"]:
             tags.append(("security_policy_url", str(document["security_policy_url"])))
         if document["repository_contact_emails"]:
             tags.append(("repository_contact_emails",
                          json.dumps(document["repository_contact_emails"], separators=(",", ":"))))
+        if document["repository_contact_socials"]:
+            tags.append(("repository_contact_socials",
+                         json.dumps(document["repository_contact_socials"], separators=(",", ":"))))
     synced = synchronize(document, approved, repository=name, revision=result.revision, client=client,
                          state=SyncState(ctx.run_dir.root / "satori-sync.json"), checkout=checkout,
                          ref=result.revision, extra_tags=tags, cancelled=ctx.cancelled)

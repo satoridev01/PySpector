@@ -10,7 +10,9 @@ privately how their software was built, shown vulnerable and fixed.  Sources, fr
   and ``setup.py`` maintainer and author emails; ``CONTACT`` / ``MAINTAINERS`` / ``AUTHORS``; and lines of the root
   README / CONTRIBUTING that mention security or contact.  Vendored and build directories are ignored, since they
   name someone other than the repository owner;
-* the owner's public GitHub email and the contact lines of the owner's profile README.
+* the owner's public GitHub email and the contact lines of the owner's profile README;
+* the LinkedIn profile the owner published among the social accounts of their GitHub profile (never one inferred
+  from a name, an email or a search), canonicalized under the rules Satori's web application and API apply again.
 
 Each email keeps where it came from and a confidence (``security`` when a security source declared it, else
 ``general``).  Placeholder and no-reply addresses are dropped.  Nothing here contacts anyone: it records the
@@ -21,6 +23,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import base64
+import json
 import re
 import subprocess
 import urllib.parse
@@ -29,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 Contact = Tuple[str, str, str]          # (email, source, confidence)
+Social = Tuple[str, str, str]           # (provider, canonical URL, source)
 
 EMAIL_RE = re.compile(r"(?<![A-Z0-9._%+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63})(?![A-Z0-9._%+-])",
                       re.IGNORECASE)
@@ -42,6 +46,13 @@ VENDORED_DIRECTORIES = frozenset({
 })
 _EXPLICIT_NAMES = frozenset({"contact", "contact.md", "maintainers", "maintainers.md", "authors", "authors.md",
                              "authors.txt"})
+#: The social-contact contract shared with JSSpector and Satori: at most four contacts, a provenance of at most 80
+#: characters, a ``repository_contact_socials`` tag of at most 8 KiB; LinkedIn is the only provider.
+MAX_SOCIALS = 4
+MAX_SOCIAL_TAG_BYTES = 8 * 1024
+OWNER_SOCIAL_SOURCE = "GitHub owner social account"
+_LINKEDIN_HOSTS = frozenset({"linkedin.com", "www.linkedin.com"})
+_LINKEDIN_KINDS = frozenset({"in", "company", "school", "showcase"})
 
 
 def usable_email(email: str) -> bool:
@@ -173,14 +184,68 @@ def contacts_from_profile(content: str) -> Tuple[Contact, ...]:
     return merge(_lines_with_context(content, "GitHub owner profile README", _PROFILE_WORDS, need_words=True))
 
 
+# --------------------------------------------------------------------------------------------- social contacts
+
+def public_linkedin_url(value: Any) -> Optional[str]:
+    """``https://www.linkedin.com/<in|company|school|showcase>/<name>`` for one published LinkedIn profile URL, else
+    ``None``: https only, the LinkedIn host itself (no look-alike, credentials or port), at least two path segments
+    none of which decodes to a traversal, a separator, whitespace or a control character; query and fragment go."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if (parsed.scheme != "https" or (parsed.hostname or "").casefold() not in _LINKEDIN_HOSTS
+            or parsed.username is not None or parsed.password is not None or port is not None):
+        return None
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    decoded = [urllib.parse.unquote(segment) for segment in segments]
+    if (len(segments) < 2 or segments[0].casefold() not in _LINKEDIN_KINDS
+            or any(not part or part in (".", "..") or "/" in part or "\\" in part
+                   or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in part) for part in decoded)):
+        return None
+    return urllib.parse.urlunsplit(("https", "www.linkedin.com", "/" + "/".join(segments), "", ""))
+
+
+def merge_socials(socials: Iterable[Tuple[Any, Any, Any]]) -> Tuple[Social, ...]:
+    """Canonical social contacts, deduplicated case-insensitively, with a bounded provenance; at most four."""
+    merged: Dict[Tuple[str, str], Social] = {}
+    for provider, url, source in socials:
+        provider = str(provider or "").casefold().strip()
+        canonical = public_linkedin_url(url) if provider == "linkedin" else None
+        if canonical is None or not isinstance(source, str) or not source:
+            continue
+        merged.setdefault((provider, canonical.casefold()), (provider, canonical, source[:80]))
+    return tuple(merged[key] for key in sorted(merged)[:MAX_SOCIALS])
+
+
+def stored_socials(value: Any) -> Tuple[Social, ...]:
+    """The social contacts of a stored ``contact_socials`` list (``contacts.json``, a resumed result), validated
+    again as they were when found."""
+    items = value if isinstance(value, list) else []
+    return merge_socials((item.get("provider"), item.get("url"), item.get("source"))
+                         for item in items if isinstance(item, dict))
+
+
+def socials_for_satori(value: Any) -> List[Dict[str, str]]:
+    """The ``repository_contact_socials`` array of the report and of its Satori tag: the stored contacts validated
+    again, the last ones left out while the compact JSON would exceed Satori's 8 KiB tag limit."""
+    out = [{"provider": p, "url": u, "source": s} for p, u, s in stored_socials(value)]
+    while out and len(json.dumps(out, separators=(",", ":")).encode("utf-8")) > MAX_SOCIAL_TAG_BYTES:
+        out.pop()
+    return out
+
+
 # --------------------------------------------------------------------------------------------- GitHub lookups
 
-def _get(client: Any, path: str) -> Tuple[int, Any]:
+def _get(client: Any, path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
     """``(status, payload)``; status 0 when GitHub did not answer."""
     from pyspector.online.github import GitHubError
 
     try:
-        return 200, client.get_json(path)
+        return 200, (client.get_json(path, params) if params else client.get_json(path))
     except GitHubError as err:
         return int(err.status or 0), None
     except OSError:
@@ -240,6 +305,19 @@ def public_owner_email(client: Any, repository: str) -> Optional[str]:
     return None
 
 
+def public_owner_socials(client: Any, repository: str) -> Tuple[Social, ...]:
+    """The LinkedIn profiles the repository owner published among their GitHub profile's social accounts (GitHub's
+    ``provider`` is exactly ``linkedin``), canonicalized; nothing when GitHub does not answer."""
+    owner = urllib.parse.quote(repository.split("/", 1)[0], safe="")
+    if not owner:
+        return ()
+    status, payload = _get(client, "/users/%s/social_accounts" % owner, {"per_page": 100})
+    if status != 200 or not isinstance(payload, list):
+        return ()
+    return merge_socials((item.get("provider"), item.get("url"), OWNER_SOCIAL_SOURCE)
+                         for item in payload if isinstance(item, dict) and item.get("provider") == "linkedin")
+
+
 def owner_profile_readme(client: Any, repository: str) -> Optional[str]:
     owner = urllib.parse.quote(repository.split("/", 1)[0], safe="")
     status, payload = _get(client, "/repos/%s/%s/readme" % (owner, owner))
@@ -257,18 +335,22 @@ class RepositoryContacts:
     security_advisories: str = "unknown"          # GitHub private vulnerability reporting: enabled/disabled/unknown
     security_policy_url: Optional[str] = None
     emails: Tuple[Contact, ...] = ()
+    socials: Tuple[Social, ...] = ()
     errors: List[str] = field(default_factory=list)
 
     @property
     def reachable(self) -> bool:
-        return self.security_advisories == "enabled" or bool(self.emails)
+        return self.security_advisories == "enabled" or bool(self.emails) or bool(self.socials)
 
     def email_dicts(self) -> List[Dict[str, str]]:
         return [{"email": e, "source": s, "confidence": c} for e, s, c in self.emails]
 
+    def social_dicts(self) -> List[Dict[str, str]]:
+        return [{"provider": p, "url": u, "source": s} for p, u, s in self.socials]
+
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"security_advisories": self.security_advisories, "reachable": self.reachable,
-                               "contact_emails": self.email_dicts()}
+                               "contact_emails": self.email_dicts(), "contact_socials": self.social_dicts()}
         if self.security_policy_url:
             out["security_policy_url"] = self.security_policy_url
         return out
@@ -291,9 +373,11 @@ def repository_contacts(repository: str, checkout: Optional[Path], client: Any =
         profile = owner_profile_readme(client, repository)
         if profile:
             contacts.extend(contacts_from_profile(profile))
+        found.socials = public_owner_socials(client, repository)
     found.emails = merge(contacts)
     return found
 
 
 __all__ = ["RepositoryContacts", "contacts_from_checkout", "contacts_from_profile", "emails_in", "merge",
-           "repository_contacts", "usable_email"]
+           "merge_socials", "public_linkedin_url", "public_owner_socials", "repository_contacts",
+           "socials_for_satori", "stored_socials", "usable_email"]
