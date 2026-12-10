@@ -621,6 +621,61 @@ def test_quoted_and_future_annotations_resolve(tmp_path: Path):
                              ("d", "query", False, "str")]
 
 
+def test_annotated_dependency_aliases_are_dependencies_wherever_they_are_defined(tmp_path: Path):
+    write(tmp_path, "requirements.txt", "fastapi\n")
+    write(tmp_path, "svc/__init__.py", "")
+    write(tmp_path, "svc/deps.py", '''
+        from typing import Annotated
+
+        from fastapi import Depends, Query
+
+
+        class Context:
+            def __init__(self, settings: dict):
+                self.settings = settings
+
+
+        def get_context() -> "Context":
+            return Context({})
+
+
+        def paging(page: int = Query(1), size: int = Query(20)):
+            return page, size
+
+
+        Ctx = Annotated[Context, Depends(get_context)]
+        Paging = Annotated[tuple, Depends(paging)]
+    ''')
+    write(tmp_path, "svc/main.py", '''
+        from typing import Annotated
+
+        from fastapi import Depends, FastAPI
+        from pydantic import BaseModel
+
+        from svc import deps
+        from svc.deps import Ctx, Paging
+
+        app = FastAPI()
+        Local = Annotated[deps.Context, Depends(deps.get_context)]
+
+
+        class ItemIn(BaseModel):
+            name: str
+            note: str = ""
+
+
+        @app.post("/items")
+        async def create(body: ItemIn, ctx: Ctx, paging: Paging, local: Local, other: deps.Ctx):
+            return body
+    ''')
+    route = discover(tmp_path).routes[0]
+    # the aliases are dependencies: the body stays the model itself (not embedded beside a ``ctx`` field) and
+    # the dependency's own inputs are the route's inputs
+    assert inputs(route) == [("page", "query", False, "int"), ("size", "query", False, "int"),
+                             ("name", "json", True, "str"), ("note", "json", False, "str")]
+    assert route.extras["body_template"] == {"name": "sample"}
+
+
 def test_same_named_function_not_imported_from_fastapi_is_not_a_marker(tmp_path: Path):
     write(tmp_path, "requirements.txt", "fastapi\n")
     write(tmp_path, "main.py", '''

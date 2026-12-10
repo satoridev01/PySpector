@@ -168,6 +168,11 @@ class _State:
     dep_funcs: List[Tuple[ModuleScan, C.FuncInfo, Set[str]]] = field(default_factory=list)
 
 
+def _is_annotated(node: Any) -> bool:
+    """``Annotated[...]`` (``typing.Annotated`` / ``typing_extensions.Annotated``)."""
+    return isinstance(node, ast.Subscript) and (C.dotted_name(node.value) or "").split(".")[-1] == "Annotated"
+
+
 def benign_text(value: Any) -> str:
     """Text form of a JSON benign value for non-JSON locations."""
     if isinstance(value, bool):
@@ -523,21 +528,30 @@ class HandlerAnalyzer:
             t_node: Optional[ast.expr] = arg.annotation
             marker: Optional[Marker] = None
             plain_default: Optional[ast.expr] = None
-            if isinstance(t_node, ast.Subscript) and (C.dotted_name(t_node.value) or "").split(".")[-1] == "Annotated":
+            # the annotation, and the module and scope its names belong to: an alias such as
+            # ``CurrentUser = Annotated[User, Depends(get_user)]`` (here or imported) is read where it is defined
+            t_mod, t_scope = mod, scope
+            if isinstance(t_node, (ast.Name, ast.Attribute)):
+                for amod, kind, data in self.proj.resolve_symbols(mod, scope, t_node):
+                    if kind == "value" and _is_annotated(data):
+                        t_node, t_mod, t_scope = data, amod, ""
+                        break
+            if _is_annotated(t_node):
                 sl = C.subscript_slice(t_node)
                 elts = list(sl.elts) if isinstance(sl, ast.Tuple) else [sl]
                 t_node = elts[0] if elts else None
                 for meta in elts[1:]:
-                    marker = marker or self.marker(mod, scope, meta)
+                    marker = marker or self.marker(t_mod, t_scope, meta)
             if default is not None:
                 dm = self.marker(mod, scope, default)
                 if dm is not None:
                     marker = dm
                 else:
                     plain_default = default
-            t = self.type_of(mod, scope, t_node, 0)
+            t = self.type_of(t_mod, t_scope, t_node, 0)
             if marker is not None and marker.kind in ("Depends", "Security"):
-                st.pending.append((DepRef(mod=mod, scope=scope, node=marker.call, origin="parameter",
+                dep_mod, dep_scope = (mod, scope) if default is not None and dm is not None else (t_mod, t_scope)
+                st.pending.append((DepRef(mod=dep_mod, scope=dep_scope, node=marker.call, origin="parameter",
                                           annotation=t_node), depth + 1))
                 continue
             if t.kind == "request":
