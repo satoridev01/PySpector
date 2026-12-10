@@ -93,7 +93,7 @@ def test_release_trigger_is_tag_only_and_never_main():
     assert list(doc["on"]) == ["push"]
     assert list(doc["on"]["push"]) == ["tags"]
     patterns = doc["on"]["push"]["tags"]
-    assert patterns and all(p.startswith("satori-v") for p in patterns)
+    assert patterns and all(p.startswith("v") and "-satori" in p for p in patterns)
     assert "pull_request" not in doc["on"] and "workflow_dispatch" not in doc["on"]
     assert "branches" not in doc["on"]["push"]
 
@@ -137,11 +137,18 @@ def test_guard_requires_ancestor_of_satori():
     assert "origin/main" not in script
 
 
-def test_gates_are_strict_and_tagged():
+def test_gates_are_strict():
     steps = load(RELEASE)["jobs"]["gates"]["steps"]
     run = [s["run"] for s in steps if "gates.py" in s.get("run", "")]
-    assert len(run) == 1
-    assert "--strict" in run[0] and '--tag "$TAG"' in run[0]
+    assert len(run) == 1 and "--strict" in run[0]
+
+
+def test_the_guard_takes_the_version_from_pyspector():
+    """The tag must be PySpector's release tag for the version its code defines, -satori appended: checked by
+    scripts/release/version.py against the fork's parent, whose address comes from GitHub, not from the workflow."""
+    script = "\n".join(s.get("run", "") for s in load(RELEASE)["jobs"]["guard"]["steps"])
+    assert 'version.py --upstream "$UPSTREAM" --check "$TAG"' in script and ".parent.clone_url" in script
+    assert "github.com/" not in script
 
 
 def test_build_job_uses_old_glibc_runner_and_release_extras():

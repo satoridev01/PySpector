@@ -17,7 +17,7 @@ yaml = pytest.importorskip("yaml")
 REPO = Path(__file__).resolve().parents[2]
 PLAYBOOK = Path(os.environ.get(
     "PYSPECTOR_PLAYBOOK",
-    REPO.parent / "satori" / "playbooks" / "code" / "python" / "pyspector_v3.yml",
+    REPO.parent / "satori" / "playbooks" / "code" / "python" / "pyspector.yml",
 ))
 RELEASE_DIR = REPO / "scripts" / "release"
 LATEST = "https://github.com/satoridev01/PySpector/releases/latest/download"
@@ -53,7 +53,7 @@ def test_playbook_structure():
     assert PLAY["install"]["setShell"] is True and PLAY["test"]["assertReturnCode"] == 0
     text = PLAYBOOK.read_text(encoding="utf-8")
     assert "# python + curl + tar + git" in text  # image choice is justified in the file
-    assert PLAYBOOK.as_posix().endswith("playbooks/code/python/pyspector_v3.yml")
+    assert PLAYBOOK.as_posix().endswith("playbooks/code/python/pyspector.yml")
 
 
 def test_install_is_hardened_and_has_no_jq_or_api():
@@ -68,9 +68,12 @@ def test_install_is_hardened_and_has_no_jq_or_api():
 
 def test_test_step_contract():
     for needle in ("pyspector --version", "docker info", "/.dockerenv", "SATORI_CONTAINER", "PYSPECTOR_DISPOSABLE=1",
-                   "PYSPECTOR_VERIFY_PROGRESS=1", "--verify strict", "--fix", "--allow-incomplete", "-f json",
+                   "PYSPECTOR_VERIFY_PROGRESS=1", "--verify strict", "--fix", "--allow-incomplete", "--json",
                    "scan ."):
         assert needle in TEST, needle
+    # the report reaches Satori's verification-aware parser (the name and --json PySpector's online sync uses);
+    # "-f json" would select the parser that keeps only rule, file and line
+    assert "pyspector-jsspector-compat scan . --json" in TEST and "-f json" not in TEST
     assert "--runtime" in TEST and "exit 2" in TEST
     for forbidden in ("corpus", "git push", "evolve"):
         assert forbidden not in TEST.replace("# Reads the stable corpus bundled in the binary; Satori jobs never write to it.", "")
@@ -126,7 +129,7 @@ def installed(env):
 
 
 def test_install_succeeds_against_simulated_release(env, release_dir, tmp_path):
-    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
+    with sim.ReleaseServer(release_dir, tag="v0.0.0-satori") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
         assert proc.returncode == 0, proc.stderr
         requested = srv.requests
@@ -136,12 +139,14 @@ def test_install_succeeds_against_simulated_release(env, release_dir, tmp_path):
     assert binary.is_file() and os.access(binary, os.X_OK)
     out = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
     assert out.stdout.strip() == "pyspector 0.0.0"
+    alias = binary.parent / "pyspector-jsspector-compat"          # the name the test step runs the scan under
+    assert alias.resolve() == binary.resolve()
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith("tmp.")]
     assert leftovers == []  # the install temp dir is cleaned up
 
 
 def test_install_fails_on_tampered_checksum(env, release_dir, tmp_path):
-    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0", tamper_checksums=True) as srv:
+    with sim.ReleaseServer(release_dir, tag="v0.0.0-satori", tamper_checksums=True) as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
     assert proc.returncode != 0
     assert "FAILED" in (proc.stdout + proc.stderr) or "did NOT match" in (proc.stdout + proc.stderr)
@@ -150,7 +155,7 @@ def test_install_fails_on_tampered_checksum(env, release_dir, tmp_path):
 
 def test_install_fails_on_corrupted_archive(env, release_dir, tmp_path):
     (release_dir / ARCHIVE).write_bytes(b"not the archive that was checksummed")
-    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
+    with sim.ReleaseServer(release_dir, tag="v0.0.0-satori") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
     assert proc.returncode != 0
     assert not installed(env).exists()
@@ -158,7 +163,7 @@ def test_install_fails_on_corrupted_archive(env, release_dir, tmp_path):
 
 @pytest.mark.parametrize("missing", [ARCHIVE, ARCHIVE + ".sha256"])
 def test_install_fails_on_missing_asset(env, release_dir, tmp_path, missing):
-    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0", missing=[missing]) as srv:
+    with sim.ReleaseServer(release_dir, tag="v0.0.0-satori", missing=[missing]) as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
     assert proc.returncode != 0
     assert not installed(env).exists()
@@ -167,7 +172,7 @@ def test_install_fails_on_missing_asset(env, release_dir, tmp_path, missing):
 @pytest.mark.parametrize("arch", ["aarch64", "arm64", "riscv64"])
 def test_install_refuses_unsupported_architecture(env, release_dir, tmp_path, arch):
     env["FAKE_UNAME_M"] = arch
-    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
+    with sim.ReleaseServer(release_dir, tag="v0.0.0-satori") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
         assert srv.requests == []  # refused before any network access
     assert proc.returncode == 2
@@ -179,11 +184,11 @@ def test_simulator_serves_versioned_path_and_rejects_traversal(release_dir):
     import urllib.error
     import urllib.request
 
-    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
-        url = "%s/satoridev01/PySpector/releases/download/satori-v0.0.0/%s" % (srv.base_url, ARCHIVE)
+    with sim.ReleaseServer(release_dir, tag="v0.0.0-satori") as srv:
+        url = "%s/satoridev01/PySpector/releases/download/v0.0.0-satori/%s" % (srv.base_url, ARCHIVE)
         assert urllib.request.urlopen(url).status == 200
-        for bad in ("%s/satoridev01/PySpector/releases/download/satori-v9.9.9/%s" % (srv.base_url, ARCHIVE),
-                    "%s/_objects/satori-v0.0.0/..%%2Fsecret" % srv.base_url):
+        for bad in ("%s/satoridev01/PySpector/releases/download/v9.9.9-satori/%s" % (srv.base_url, ARCHIVE),
+                    "%s/_objects/v0.0.0-satori/..%%2Fsecret" % srv.base_url):
             with pytest.raises(urllib.error.HTTPError) as err:
                 urllib.request.urlopen(bad)
             assert err.value.code == 404
@@ -195,6 +200,7 @@ def run_test_step(env, tmp_path, docker_ok, satori_container):
     bindir.mkdir(parents=True, exist_ok=True)
     _shim(bindir / "pyspector",
           'echo "ARGS: $*"; echo "DISPOSABLE=${PYSPECTOR_DISPOSABLE:-unset} PROGRESS=${PYSPECTOR_VERIFY_PROGRESS:-unset}"\n')
+    (bindir / "pyspector-jsspector-compat").symlink_to(bindir / "pyspector")     # as the install step leaves it
     shims = Path(env["PATH"].split(":")[0])
     _shim(shims / "docker", "exit %d\n" % (0 if docker_ok else 1))
     if satori_container:
@@ -205,7 +211,7 @@ def run_test_step(env, tmp_path, docker_ok, satori_container):
 def test_step_prefers_docker_runtime(env, tmp_path):
     proc = run_test_step(env, tmp_path, docker_ok=True, satori_container=False)
     assert proc.returncode == 0, proc.stderr
-    assert "ARGS: scan . -f json --verify strict --fix --allow-incomplete --runtime docker" in proc.stdout
+    assert "ARGS: scan . --json --verify strict --fix --allow-incomplete --runtime docker" in proc.stdout
     assert "DISPOSABLE=unset PROGRESS=1" in proc.stdout
 
 

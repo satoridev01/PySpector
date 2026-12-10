@@ -53,5 +53,5 @@ jobs:
           python -m pip install ".[test]"
       - name: Unit tests
         env:
-          PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector_v3.yml
+          PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector.yml
         run: python -m pytest tests/unit -q -p no:cacheprovider

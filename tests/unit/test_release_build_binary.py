@@ -196,10 +196,9 @@ def test_version_and_tag_policy():
     for bad in ("1.2", "v1.2.3", "1.2.3.4", "", "1.2.3; rm -rf /"):
         with pytest.raises(bb.BuildError):
             bb.validate_version(bad)
-    assert bb.version_from_tag("satori-v1.2.3") == "1.2.3"
-    for bad in ("v1.2.3", "satori-v1.2", "satori-v1.2.3-rc1", "jsspector-v1.2.3", "satori-1.2.3"):
-        with pytest.raises(bb.BuildError):
-            bb.version_from_tag(bad)
+    # PySpector's version with our branch appended, as the release tag v0.2.2-beta-satori gives it
+    assert bb.validate_version("0.2.2-beta-satori") == "0.2.2-beta-satori"
+    assert bb.validate_version("0.2.2-beta-satori.2") == "0.2.2-beta-satori.2"
 
 
 def test_resolve_target(monkeypatch):

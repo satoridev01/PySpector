@@ -1,12 +1,14 @@
 # Release of the standalone Linux x86-64 binary.
-# Trigger: push of a tag satori-vMAJOR.MINOR.PATCH. Never runs for main.
+# Trigger: push of PySpector's release tag with our branch appended (v0.2.2-beta-satori, then -satori.2 ...): the
+# version is PySpector's. Never runs for main.
 # guard -> gates -> build-linux-x86_64 -> attest -> release. Every job fails closed.
 name: satori-release
 
 on:
   push:
     tags:
-      - "satori-v[0-9]+.[0-9]+.[0-9]+"
+      - "v*-satori"
+      - "v*-satori.*"
 
 # No permissions by default; each job requests only what it needs.
 permissions: {}
@@ -32,20 +34,21 @@ jobs:
       - name: Validate tag and ancestry
         id: check
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           TAG_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$TAG" | grep -Eq '^satori-v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "tag '$TAG' does not match satori-vMAJOR.MINOR.PATCH" >&2
-            exit 1
-          fi
+          # the version is PySpector's: the tag must be its release tag for the version the code defines, with
+          # -satori appended (PySpector is this fork's parent)
+          UPSTREAM="$(gh api "repos/$GITHUB_REPOSITORY" --jq .parent.clone_url)"
+          python3 scripts/release/version.py --upstream "$UPSTREAM" --check "$TAG"
           git fetch --no-tags origin '+refs/heads/satori:refs/remotes/origin/satori'
           if ! git merge-base --is-ancestor "$TAG_SHA" origin/satori; then
             echo "tag commit $TAG_SHA is not an ancestor of origin/satori; refusing to release" >&2
             exit 1
           fi
-          echo "version=${TAG#satori-v}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
   gates:
     name: release gates (strict)
@@ -78,9 +81,8 @@ jobs:
           python -m pip install ".[test]"
       - name: Run gates
         env:
-          TAG: ${{ github.ref_name }}
-          PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector_v3.yml
-        run: python scripts/release/gates.py --strict --tag "$TAG" --out gates.json
+          PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector.yml
+        run: python scripts/release/gates.py --strict --out gates.json
       - name: Keep gate results
         if: always()
         uses: actions/upload-artifact@v7 # major version tag; first-party action
@@ -173,6 +175,7 @@ jobs:
           gh release create "$TAG" \
             --repo "$REPO" \
             --verify-tag \
+            --latest \
             --target "$TAG_SHA" \
             --title "PySpector Online $VERSION" \
             --notes "Standalone Linux x86-64 binary of PySpector (satori). Verify with the .sha256 file; build provenance is attested (gh attestation verify)." \

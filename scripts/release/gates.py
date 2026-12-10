@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Release gates for ``satori``: run them all, write ``gates.json``, exit non-zero on failure.
 
-Gates, in order: ``tag`` (version policy), ``unit``, ``integration``, ``corpus`` (packaged corpus
-regression + privacy lint), ``holdout`` (``pyspector.evolve.experiment``), ``smoke`` (end-to-end
-scan/verify/fix on a throw-away project).
+Gates, in order: ``unit``, ``integration``, ``corpus`` (packaged corpus regression + privacy lint), ``holdout``
+(``pyspector.evolve.experiment``), ``smoke`` (end-to-end scan/verify/fix on a throw-away project).
 
-Version policy: release tags are ``satori-v<MAJOR.MINOR.PATCH>``; the release workflow (not
-this script) additionally refuses commits that are not ancestors of ``origin/satori``.
+The release tag is the release workflow's to check (``scripts/release/version.py``: PySpector's release tag for the
+version its code defines, ``-satori`` appended), as is that its commit is an ancestor of ``origin/satori``.
 
 Invariants:
 * Every gate yields exactly one record ``{name, required, status, detail, duration_s}`` with status
@@ -39,8 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 REPO = Path(__file__).resolve().parent.parent.parent
-TAG_RE = re.compile(r"^satori-v(\d+)\.(\d+)\.(\d+)$")
-GATE_ORDER = ("tag", "unit", "integration", "corpus", "holdout", "smoke")
+GATE_ORDER = ("unit", "integration", "corpus", "holdout", "smoke")
 
 #: Patterns that must never appear in the public corpus (secrets, home paths, e-mail addresses).
 PRIVACY_PATTERNS = {
@@ -73,11 +71,6 @@ class GateResult(dict):
                          duration_s=round(duration_s, 3))
 
 
-def check_tag(tag: str) -> bool:
-    """True for ``satori-vMAJOR.MINOR.PATCH`` (no leading zeros are enforced beyond digits)."""
-    return bool(TAG_RE.match(tag or ""))
-
-
 def parse_pytest_summary(output: str) -> Dict[str, int]:
     """Counts from pytest's last summary line (``3 passed, 1 skipped, 2 failed in 1.2s``)."""
     counts = {"passed": 0, "failed": 0, "skipped": 0, "error": 0, "deselected": 0}
@@ -96,12 +89,10 @@ def run_command(cmd: List[str], *, cwd: Path, env: Optional[Dict[str, str]] = No
 
 
 class Gates:
-    def __init__(self, repo: Path, python: str, strict: bool, tag: Optional[str] = None,
-                 timeout: int = 3600) -> None:
+    def __init__(self, repo: Path, python: str, strict: bool, timeout: int = 3600) -> None:
         self.repo = Path(repo)
         self.python = python
         self.strict = strict
-        self.tag = tag
         self.timeout = timeout
 
     # -- helpers ---------------------------------------------------------------------------------
@@ -129,13 +120,6 @@ class Gates:
         return Path(text) if proc.returncode == 0 and text else None
 
     # -- gates -----------------------------------------------------------------------------------
-    def gate_tag(self) -> Dict[str, Any]:
-        if self.tag is None:
-            return {"status": "skipped", "detail": {"reason": "no --tag given (not a release run)"}}
-        ok = check_tag(self.tag)
-        return {"status": "passed" if ok else "failed",
-                "detail": {"tag": self.tag, "policy": "satori-v<MAJOR.MINOR.PATCH>"}}
-
     def gate_unit(self) -> Dict[str, Any]:
         res = self._pytest(["tests/unit"])
         ok = res["returncode"] == 0 and res["counts"]["passed"] > 0
@@ -300,22 +284,20 @@ def run_gates(
     *,
     python: str = sys.executable,
     strict: bool = False,
-    tag: Optional[str] = None,
     only: Optional[List[str]] = None,
     out: Optional[Path] = None,
     timeout: int = 3600,
 ) -> Dict[str, Any]:
     """Run the selected gates in order and return (and optionally write) the gates.json document."""
-    gates = Gates(repo, python, strict, tag, timeout)
+    gates = Gates(repo, python, strict, timeout)
     table: Dict[str, Callable[[], Dict[str, Any]]] = {
-        "tag": gates.gate_tag, "unit": gates.gate_unit, "integration": gates.gate_integration,
+        "unit": gates.gate_unit, "integration": gates.gate_integration,
         "corpus": gates.gate_corpus, "holdout": gates.gate_holdout, "smoke": gates.gate_smoke,
     }
     selected = [n for n in GATE_ORDER if only is None or n in only]
     records: List[Dict[str, Any]] = []
     for name in selected:
-        # the tag gate is only mandatory when a tag was supplied
-        required = name != "tag" or tag is not None
+        required = True
         started = time.monotonic()
         try:
             res = table[name]()
@@ -324,7 +306,7 @@ def run_gates(
         records.append(GateResult(name, required, res["status"], res["detail"], time.monotonic() - started))
     passed = all(r["status"] == "passed" or (not r["required"]) or (r["status"] == "skipped" and not strict)
                  for r in records)
-    document = {"strict": strict, "tag": tag, "passed": passed, "gates": records}
+    document = {"strict": strict, "passed": passed, "gates": records}
     if out is not None:
         out = Path(out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -337,12 +319,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--strict", action="store_true", help="unavailable holdout/verify FAIL the gate")
-    parser.add_argument("--tag", default=None, help="release tag to validate (satori-vX.Y.Z)")
     parser.add_argument("--only", action="append", choices=GATE_ORDER, help="run only these gates")
     parser.add_argument("--out", type=Path, default=Path("gates.json"))
     args = parser.parse_args(argv)
-    document = run_gates(args.repo, python=args.python, strict=args.strict, tag=args.tag,
-                         only=args.only, out=args.out)
+    document = run_gates(args.repo, python=args.python, strict=args.strict, only=args.only, out=args.out)
     for rec in document["gates"]:
         print("%-12s %-8s %s" % (rec["name"], rec["status"], "" if rec["required"] else "(optional)"))
     print("gates %s -> %s" % ("PASSED" if document["passed"] else "FAILED", args.out))

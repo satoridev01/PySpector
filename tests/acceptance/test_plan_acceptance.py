@@ -9,7 +9,7 @@ PLAN.txt, "Acceptance criteria" (the ten bullets, in order):
     5. No private run data enters the public corpus.                                    -> TestCriterion05PrivacyOfTheCorpus
     6. Stable recipes do not regress the upstream PySpector test suite.                 -> TestCriterion06UpstreamSuite
     7. An independent holdout demonstrates improvement over baseline.                   -> TestCriterion07Holdout
-    8. The latest release installs and runs through pyspector_v3.yml.                   -> TestCriterion08ReleasePlaybook
+    8. The latest release installs and runs through pyspector.yml.                   -> TestCriterion08ReleasePlaybook
     9. Existing PySpector JSON consumers continue working unchanged.                    -> TestCriterion09JsonConsumers
    10. main remains upstream-compatible; custom code and promotions stay on satori. -> TestCriterion10BranchDiscipline
 
@@ -1207,12 +1207,12 @@ class TestCriterion07Holdout:
 
 
 # ============================================================================================
-# 8. the latest release installs and runs through pyspector_v3.yml
+# 8. the latest release installs and runs through pyspector.yml
 # ============================================================================================
 
 PLAYBOOK = Path(os.environ.get(
     "PYSPECTOR_PLAYBOOK",
-    REPO.parent / "satori" / "playbooks" / "code" / "python" / "pyspector_v3.yml",
+    REPO.parent / "satori" / "playbooks" / "code" / "python" / "pyspector.yml",
 ))
 RELEASE_DIR = REPO / "scripts" / "release"
 LATEST_URL = "https://github.com/satoridev01/PySpector/releases/latest/download"
@@ -1308,7 +1308,7 @@ class TestCriterion08ReleasePlaybook:
 
     def test_install_then_scan_verify_fix_runs_through_the_installed_command(self, playbook, sandboxed_env, release,
                                                                             workspace, tmp_path):
-        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-v0.0.0") as srv:
+        with load_release_script("simulate_release_server").ReleaseServer(release, tag="v0.0.0-satori") as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
             requested = list(srv.requests)
         assert proc.returncode == 0, proc.stderr
@@ -1340,7 +1340,7 @@ class TestCriterion08ReleasePlaybook:
 
     def test_a_tampered_checksum_is_rejected_and_nothing_is_installed(self, playbook, sandboxed_env, release, tmp_path):
         with load_release_script("simulate_release_server").ReleaseServer(
-                release, tag="satori-v0.0.0", tamper_checksums=True) as srv:
+                release, tag="v0.0.0-satori", tamper_checksums=True) as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
         assert proc.returncode != 0
         assert "FAILED" in proc.stdout + proc.stderr or "did NOT match" in proc.stdout + proc.stderr
@@ -1348,21 +1348,21 @@ class TestCriterion08ReleasePlaybook:
 
     def test_a_corrupted_archive_is_rejected_and_nothing_is_installed(self, playbook, sandboxed_env, release, tmp_path):
         (release / ARCHIVE).write_bytes(b"not the archive that was checksummed")
-        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-v0.0.0") as srv:
+        with load_release_script("simulate_release_server").ReleaseServer(release, tag="v0.0.0-satori") as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
         assert proc.returncode != 0 and not self.installed(sandboxed_env).exists()
 
     @pytest.mark.parametrize("missing", [ARCHIVE, ARCHIVE + ".sha256"])
     def test_a_missing_release_asset_fails_the_install(self, playbook, sandboxed_env, release, tmp_path, missing):
         with load_release_script("simulate_release_server").ReleaseServer(
-                release, tag="satori-v0.0.0", missing=[missing]) as srv:
+                release, tag="v0.0.0-satori", missing=[missing]) as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
         assert proc.returncode != 0 and not self.installed(sandboxed_env).exists()
 
     @pytest.mark.parametrize("arch", ["aarch64", "arm64", "riscv64"])
     def test_a_wrong_architecture_is_refused_before_any_download(self, playbook, sandboxed_env, release, tmp_path, arch):
         sandboxed_env["FAKE_UNAME_M"] = arch
-        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-v0.0.0") as srv:
+        with load_release_script("simulate_release_server").ReleaseServer(release, tag="v0.0.0-satori") as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
             assert srv.requests == []
         assert proc.returncode == 2 and "unsupported PySpector architecture" in proc.stderr
