@@ -134,11 +134,11 @@ def added_lines(proposal) -> str:
 CASES = [
     # marker, call, route, source, arg_index, methods, encoding, flow, expected fragment of the fixed line
     ("SINK-PERCENT", "logging.info", "/login", "user", 1, ("POST",), "form", "direct",
-     'logging.info("login attempt for user %s", _pys_log_safe(user))'),
+     'logging.info("login attempt for user %s", _log_safe(user))'),
     ("SINK-CONCAT", "logging.warning", "/search", "q", 0, ("GET",), "query", "concat",
-     'logging.warning("search query: " + _pys_log_safe(q))'),
+     'logging.warning("search query: " + _log_safe(q))'),
     ("SINK-FSTRING", "audit.error", "/note", "actor", 0, ("GET",), "query", "f-string",
-     'audit.error(f"note written by {_pys_log_safe(actor)}")'),
+     'audit.error(f"note written by {_log_safe(actor)}")'),
 ]
 
 
@@ -154,12 +154,12 @@ def test_forged_record_is_verified_normalised_and_proven(tmp_path_factory, marke
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.operator == OPERATOR and proposal.files == ["app.py"]
     added = added_lines(proposal)
-    assert expected in added and "def _pys_log_safe(value):" in added and "pyspector" not in added
+    assert expected in added and "def _log_safe(value):" in added and "pyspector" not in added
     assert_proven(prove(root, descriptor, engine, verification, proposal, tmp_path_factory.mktemp("work")), proposal)
 
 
 @pytest.mark.parametrize("mode,fragment", [
-    ("strip", 'logging.warning("search query: " + _pys_log_strip(q))'),
+    ("strip", 'logging.warning("search query: " + _log_strip(q))'),
 ])
 def test_other_modes_are_proven(tmp_path_factory, mode, fragment):
     root = copy_fixture(tmp_path_factory, "fix_log_basic")
@@ -180,7 +180,7 @@ def test_repr_mode_formats_percent_arguments_with_r(tmp_path_factory):
     proposal = FixEngine().propose(root, descriptor, verification, Recipes({"mode": "repr"}))
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert 'logging.info("login attempt for user %r", user)' in added_lines(proposal)
-    assert "_pys_log" not in proposal.diff
+    assert "def _log_" not in proposal.diff                # repr mode needs no injected helper
     assert_proven(prove(root, descriptor, engine, verification, proposal, tmp_path_factory.mktemp("work")), proposal)
 
 
@@ -196,7 +196,7 @@ def test_filter_that_needs_the_structured_argument_is_regressed(tmp_path_factory
     engine, verification = verify_one(root, descriptor)
     proposal = FixEngine().propose(root, descriptor, verification)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
-    assert 'audit.info("login attempt for %s", _pys_log_safe(principal))' in added_lines(proposal)
+    assert 'audit.info("login attempt for %s", _log_safe(principal))' in added_lines(proposal)
     result = prove(root, descriptor, engine, verification, proposal, tmp_path_factory.mktemp("work"))
     assert result.outcome == "regressed", "%s: %s" % (result.outcome, result.reason)
     assert [s.name for s in result.steps][-1] == "controls-preserved" and not result.steps[-1].passed
@@ -242,4 +242,4 @@ def test_real_scanner_finding_is_fixed(tmp_path):
     proposal = FixEngine().propose(root, found[0], None)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.operator == OPERATOR
-    assert 'logging.info("login attempt for user %s", _pys_log_safe(user))' in added_lines(proposal)
+    assert 'logging.info("login attempt for user %s", _log_safe(user))' in added_lines(proposal)

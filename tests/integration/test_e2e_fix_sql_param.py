@@ -199,7 +199,7 @@ def test_order_by_with_a_recipe_allowlist_is_proven(order_app, tmp_path_factory)
     proposal = FixEngine().propose(root, descriptor, verification, recipes)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.recipe is not None and proposal.recipe.id == "rcp-test"
-    assert '_pys_allowed_identifier(sort, ("id", "rowid", "title"))' in proposal.diff
+    assert '_allowed_identifier(sort, ("id", "rowid", "title"))' in proposal.diff
     assert_proven(prove(root, descriptor, engine, verification, proposal, tmp_path_factory.mktemp("work")), proposal)
 
 

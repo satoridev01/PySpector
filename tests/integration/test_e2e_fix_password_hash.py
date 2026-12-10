@@ -209,16 +209,16 @@ def test_scrypt_fallback_is_proven_and_self_contained(tmp_path_factory):
     proposal = FixEngine().propose(root, descriptor, verification, Recipes())
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     added = added_lines(proposal)
-    assert "password=_pys_hash_password(request.form[\"password\"])" in added and "werkzeug" not in added
+    assert "password=_hash_password_securely(request.form[\"password\"])" in added and "werkzeug" not in added
     assert "pyspector" not in added
     assert_proven(prove(root, descriptor, engine, verification, proposal, tmp_path_factory.mktemp("work")), proposal)
     namespace: Dict[str, object] = {}
     exec(compile(proposal.new_contents["app.py"].decode("utf-8").split("app = Flask")[0]
                  .replace("from flask import Flask, jsonify, request", ""), "app.py", "exec"), namespace)
-    stored = namespace["_pys_hash_password"]("hunter2")                  # type: ignore[operator]
+    stored = namespace["_hash_password_securely"]("hunter2")                  # type: ignore[operator]
     assert check_password_hash(stored, "hunter2") and not check_password_hash(stored, "hunter3")
-    assert namespace["_pys_check_password"](stored, "hunter2") is True   # type: ignore[operator]
-    assert namespace["_pys_check_password"](stored, "nope") is False     # type: ignore[operator]
+    assert namespace["_check_password_hash"](stored, "hunter2") is True   # type: ignore[operator]
+    assert namespace["_check_password_hash"](stored, "nope") is False     # type: ignore[operator]
 
 
 # --------------------------------------------------------------------------------------------
