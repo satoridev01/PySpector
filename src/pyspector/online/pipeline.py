@@ -1308,12 +1308,25 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.reason = "heavy ML dependencies (%s): not verified in this run" % ", ".join(heavy[:3])
             return result
         # an operator who names such a project (a demo, a benchmark) opts in with --verify-intentionally-vulnerable
-        deliberate = None if opts.verify_intentionally_vulnerable else intentionally_vulnerable(checkout)
+        deliberate = None if opts.verify_intentionally_vulnerable else intentionally_vulnerable(checkout, name)
         if deliberate:
             # a training app, CTF or vulnerable-by-design demo: its findings are the point, nobody is to be warned
             result.outcome, result.retryable = "done", False
             result.reason = "intentionally vulnerable project (%s): not verified" % deliberate
             return result
+        if not opts.verify_intentionally_vulnerable:
+            # findings in a project's own vulnerable fixtures, benchmarks or vulnerable-by-name routes: not verified
+            marked = 0
+            for descriptor in descriptors:
+                why = deliberate_code(descriptor) if getattr(descriptor, "classification", "") == "causal" else None
+                if why:
+                    descriptor.classification, descriptor.classification_reason = "static-only", (
+                        "deliberately vulnerable code: %s" % why)
+                    marked += 1
+            if marked and not any(getattr(d, "classification", "") == "causal" for d in descriptors):
+                result.outcome, result.retryable = "done", False
+                result.reason = "every causal finding is in deliberately vulnerable code (%d): not verified" % marked
+                return result
         acquired_verification_slot = False
         if ctx.verification_slots is not None:
             ctx.phase = "waiting for verification"
@@ -1660,11 +1673,40 @@ _DELIBERATE = re.compile(
     r"design|(?:contains|includes|has) (?:intentional|deliberate) vulnerabilit|intentional(?:ly)? (?:security )?"
     r"(?:flaws|vulnerabilities|bugs)|damn vulnerable|\bDVWA\b|(?:is )?(?:to be used )?for testing only|testing only!|(?:zero|no) (?:actual |real )?authentication|lets you fake authentication|mock (?:oauth|auth) server|vulnerable (?:web )?app(?:lication)?"
     r" for (?:training|learning|practice|education)|for educational purposes only|security training (?:lab|app)|"
-    r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场", re.I)
+    r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场|"
+    # as observed in the projects' own READMEs
+    r"intentionally (?:\w+ ){0,3}insecure|classroom demonstration|testbed endpoints?|"
+    r"(?:vulnerables?|explotables?) a prop[oó]sito|bewust (?:\w+ ){0,3}(?:kwetsba\w*|[\w-]*risico)|oefenomgeving",
+    re.I)
+#: A repository named after the vulnerability it demonstrates ("sql-injection-web-demo", "FitZone-SQL-Injection").
+_DELIBERATE_NAME = re.compile(r"(?:^|[-_.])sql[-_]?injection(?:$|[-_.])", re.I)
+#: A part of a finding's path that marks code vulnerable on purpose inside a project: a vulnerable module or fixture
+#: ("app/routes_vuln.py", "benchmarks/repos/vuln_py/...").
+_DELIBERATE_PART = re.compile(r"^vuln[-_.]|[-_]vuln(?:$|[-_.])|^benchmarks$", re.I)
+#: A route of the app that is vulnerable by name ("/vuln/ping").
+_DELIBERATE_ROUTE = re.compile(r"(?:^|/)vuln(?:/|$)", re.I)
 
 
-def intentionally_vulnerable(checkout: Path) -> Optional[str]:
-    """The phrase of the project's root README (or SECURITY.md) that declares it vulnerable on purpose, or ``None``."""
+def deliberate_code(descriptor: Any) -> Optional[str]:
+    """Why a finding sits in code vulnerable on purpose (a fixture, benchmark or vulnerable-by-name module or route of
+    an otherwise ordinary project), or ``None``."""
+    path = str(getattr(descriptor, "file_path", "") or "").replace("\\", "/")
+    for part in [p for p in path.split("/") if p not in ("", ".")]:
+        if _DELIBERATE_PART.search(part):
+            return "its file %s is in deliberately vulnerable code (%s)" % (path, part)
+    entry = getattr(descriptor, "entry", None)
+    route = getattr(getattr(entry, "route", None), "path", None) if entry is not None else None
+    if route and _DELIBERATE_ROUTE.search(str(route)):
+        return "its route %s is vulnerable by name" % route
+    return None
+
+
+def intentionally_vulnerable(checkout: Path, name: Optional[str] = None) -> Optional[str]:
+    """Why the project is vulnerable on purpose - its name (``owner/repo``) is a vulnerability class or a vulnerable
+    target, or its root README (or SECURITY.md) says so - or ``None``."""
+    repository = str(name or "").rsplit("/", 1)[-1]
+    if repository and _DELIBERATE_NAME.search(repository):
+        return "its name %r is a vulnerability" % repository
     for name in sorted(os.listdir(str(checkout))) if checkout.is_dir() else []:
         if not name.casefold().startswith(("readme", "security")):
             continue

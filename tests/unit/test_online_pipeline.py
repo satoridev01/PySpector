@@ -802,3 +802,56 @@ def test_local_remote_url_is_never_accepted_by_default():
     from pyspector.evolve import gitpush
     assert not gitpush.remote_url_allowed("/tmp/anything.git")
     assert not gitpush.remote_url_allowed("https://github.com/someone/else")
+
+
+
+
+# the deliberately vulnerable projects below, and the ordinary ones, are the online run's, verbatim
+
+def test_a_project_named_after_the_vulnerability_it_shows_is_deliberately_vulnerable(tmp_path):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    for name in ("pastircaksamuel0-boop/FitZone-SQL-Injection", "jjbaek35/sql-injection-web-demo"):
+        assert intentionally_vulnerable(tmp_path, name), name
+    for name in ("kennedy-blip/arch-ai-legacy", "SmartTasksOrg/sf-smartpolicytranslator"):
+        assert intentionally_vulnerable(tmp_path, name) is None, name
+
+
+@pytest.mark.parametrize("readme", [
+    "> \u26a0\ufe0f Vulnerable a prop\u00f3sito. Solo para practicar SAST; no lo expongas a internet.",
+    "> Las rutas `/vuln` son explotables a prop\u00f3sito. Correlas solo en local (el compose expone en `127.0.0.1`).",
+    "**Local-only demonstration.** The Flask application binds to `127.0.0.1:5000` and intentionally contains insecure "
+    "code.",
+    "A five-minute, Linux-based classroom demonstration of **SQL injection authentication bypass**",
+    "De Python-code bevat bewust een SQL-injection-risico; `requirements.txt` bevat bewust een kwetsbare dependency.",
+    "| CWE ID | Vulnerability Class | CVSS Severity | Testbed Endpoint | Empirical Corpus Hit Rate |",
+])
+def test_a_readme_saying_it_is_vulnerable_on_purpose_is_recognized(tmp_path, readme):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    (tmp_path / "README.md").write_text(readme, encoding="utf-8")
+    assert intentionally_vulnerable(tmp_path, "someone/project")
+
+
+def test_a_tools_readme_is_not_deliberately_vulnerable(tmp_path):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    (tmp_path / "README.md").write_text(
+        "AI Engineering Auditor reviews a Python, JavaScript or TypeScript codebase and explains what it\ncontains, "
+        "what is wrong with it, and what to fix first, with evidence for every finding.", encoding="utf-8")
+    assert intentionally_vulnerable(tmp_path, "SJ-Hariharan/ai-engineering-auditor") is None
+
+
+@pytest.mark.parametrize("path,route,deliberate", [
+    ("benchmarks/repos/vuln_py/app/main.py", "/cmd/popen", True),           # the tool's own vulnerable benchmark
+    ("comments-service/app/routes_vuln.py", "/vuln/ping", True),
+    ("backend/app/api/explain.py", "/api/v1/file-content", False),
+    ("src/sf_smartpolicytranslator/ingestion.py", "/translate", False),
+])
+def test_a_finding_in_a_projects_own_vulnerable_code_is_deliberate(path, route, deliberate):
+    from types import SimpleNamespace
+
+    from pyspector.online.pipeline import deliberate_code
+
+    descriptor = SimpleNamespace(file_path=path, entry=SimpleNamespace(route=SimpleNamespace(path=route)))
+    assert bool(deliberate_code(descriptor)) is deliberate
