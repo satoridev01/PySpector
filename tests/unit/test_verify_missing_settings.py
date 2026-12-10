@@ -362,3 +362,15 @@ def test_a_value_the_app_refuses_is_replaced_by_one_it_accepts(detail, name, che
     assert list(found) == [name] and found[name].startswith("=!") and check(found[name][2:])
     again = {n: kind for n, _literal, kind in missing_settings(detail, None)}
     assert again == found                         # the same value on a retry: a remedy that did not help is not new
+
+
+def test_a_key_the_crypto_library_refuses_gets_a_valid_fernet_key(tmp_path):
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core" / "crypto.py").write_text(
+        "from cryptography.fernet import Fernet\nfrom core.config import VAULT_KEY\n\nBOX = Fernet(VAULT_KEY.encode())\n")
+    detail = ('Traceback (most recent call last):\n  File "/app/core/crypto.py", line 4, in <module>\n'
+              '    BOX = Fernet(VAULT_KEY.encode())\nValueError: Fernet key must be 32 url-safe base64-encoded bytes.\n')
+    found = {n: kind for n, _literal, kind in missing_settings(detail, tmp_path)}
+    import base64
+
+    assert list(found) == ["VAULT_KEY"] and len(base64.urlsafe_b64decode(found["VAULT_KEY"][2:])) == 32

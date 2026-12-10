@@ -341,6 +341,18 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
                 source = path.read_text(encoding="utf-8", errors="replace").splitlines()[int(line) - 1]
             except (OSError, ValueError, IndexError):
                 continue
+            if "Fernet key must be" in text:
+                # cryptography refuses the key without naming the setting: the setting on the line that built it
+                # (``Fernet(ENCRYPTION_KEY.encode())``, ``Fernet(settings.fernet_key)``) gets a valid key
+                call = re.search(r"Fernet\((.*)\)", source)
+                argument = call.group(1) if call else source
+                keyed = re.findall(r"\b([A-Z][A-Z0-9_]{2,80})\b", argument) + [
+                    n.upper() for n in re.findall(r"\.([A-Za-z_][A-Za-z0-9_]{2,80})\b", argument) if "key" in n.lower()]
+                keyed = [n for n in keyed if n not in ("FERNET",)]
+                if keyed:
+                    for name in keyed[:2]:
+                        overrides[name] = fernet_key(name)
+                    break
             names = _LINE_ENV.findall(source)
             if names:
                 literal = bool(re.search(r"literal_eval|json\.loads", source))
