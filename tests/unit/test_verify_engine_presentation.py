@@ -107,6 +107,23 @@ def test_a_control_that_compares_its_response_gets_a_fingerprint(tmp_path):
     assert plain.fingerprint is None and compared.fingerprint and compared.passed
 
 
+def test_a_compared_control_that_echoes_its_replays_canary_keeps_one_fingerprint(tmp_path):
+    # the fix proof replays the plan before and after the fix, each time with canaries of its own; the fixture app
+    # answers ``value: <the seeded attribute>``, so the documented control's response carries the canary
+    engine, _descriptor, _route, _app, plan, _result = _setup(tmp_path)
+    verifier = SimpleNamespace(legitimate_response_stable=False, evaluate=None)
+    control = ControlSpec(name="documented", kind="legitimate", request=plan.controls[0].request,
+                          compare_response=True)
+    prints = []
+    for canary in ("pys3fa2c9e1b7d5a0c4", "pysa1b2c3d4e5f6a7b8"):          # one replay's canary each
+        running = FakeRunning(lambda v, canary=canary: "value: %s" % canary)
+        prints.append(engine._run_control(verifier, plan, control, running, SimpleNamespace(issued=[canary]))
+                      .fingerprint)
+    assert prints[0] and prints[0] == prints[1]
+    other = FakeRunning(lambda v: "value: n/a")
+    assert engine._run_control(verifier, plan, control, other, SimpleNamespace(issued=[])).fingerprint != prints[0]
+
+
 def test_the_demonstration_is_attached_only_when_it_shows_the_identity(tmp_path):
     engine, _descriptor, _route, _app, plan, _result = _setup(tmp_path)
     demo_value = "('pysT' and __import__('os').popen('id').read())"

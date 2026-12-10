@@ -1193,9 +1193,10 @@ class VerificationEngine:
         expect = control.expect_status or list(_DEFAULT_LEGIT_STATUSES)
         passed = response.ok and response.status in expect
         compare = verifier.legitimate_response_stable or getattr(control, "compare_response", False)
+        canaries = factory.issued if factory is not None else ()
         return ControlResult(name=control.name, kind="legitimate", passed=passed, effect_observed=False,
                              status=response.status, detail="" if passed else "unexpected status %r" % response.status,
-                             fingerprint=response_fingerprint(response) if compare else None)
+                             fingerprint=response_fingerprint(response, canaries) if compare else None)
 
     # ------------------------------------------------------------------------------------
     # presentation (the evidence standard; never part of the verdict)
@@ -1301,7 +1302,8 @@ class VerificationEngine:
             first, second = running.request(request), running.request(request)
             if not (first.ok and second.ok and 200 <= first.status < 400 and first.status == second.status):
                 continue
-            print_first, print_second = response_fingerprint(first), response_fingerprint(second)
+            canaries = _plan_canaries(plan)
+            print_first, print_second = response_fingerprint(first, canaries), response_fingerprint(second, canaries)
             if not print_first or print_first != print_second:
                 continue                                   # the response varies by itself: nothing to compare
             name = "documented" if not kept else "documented-%d" % (len(kept) + 1)
@@ -1354,13 +1356,7 @@ class VerificationEngine:
                          verifier: Any = None) -> ExploitPlan:
         """Re-mint every token/canary-dir/oracle-url of ``plan`` for a replay run (and, through the verifier's
         ``rebind_payloads``, every request value that carries them only in encoded form)."""
-        old_tokens = list(plan.oracle.params.get("tokens") or [])
-        for control in (plan.oracle.params.get("controls") or {}).values():
-            old_tokens.extend(control.get("tokens") or [])
-        replacements: List[Tuple[str, str]] = []
-        for old in dict.fromkeys(old_tokens):
-            if old:
-                replacements.append((old, factory.token("replay").token))
+        replacements: List[Tuple[str, str]] = [(old, factory.token("replay").token) for old in _plan_canaries(plan)]
         old_dir = plan.oracle.params.get("canary_dir")
         if old_dir:
             replacements.append((str(old_dir), running.canary_dir))
@@ -1383,12 +1379,27 @@ class VerificationEngine:
 _VOLATILE = re.compile(r"[0-9]+|[0-9a-f]{8,}", re.I)
 
 
-def response_fingerprint(response: Any) -> Optional[str]:
-    """``status|content-type|digest`` of a response with volatile tokens (digit runs, long hex ids) removed:
-    two replays of the same benign request on the same behaviour yield the same fingerprint."""
+def _plan_canaries(plan: ExploitPlan) -> List[str]:
+    """The canary tokens ``plan`` carries, its oracle's and its controls', each once."""
+    tokens = list(plan.oracle.params.get("tokens") or [])
+    for control in (plan.oracle.params.get("controls") or {}).values():
+        tokens.extend(control.get("tokens") or [])
+    return [token for token in dict.fromkeys(tokens) if token]
+
+
+def response_fingerprint(response: Any, canaries: Sequence[str] = ()) -> Optional[str]:
+    """``status|content-type|digest`` of a response with volatile tokens (the run's ``canaries``, digit runs, long
+    hex ids) removed: two replays of the same benign request on the same behaviour yield the same fingerprint.
+
+    A replay mints canaries of its own, and a response that echoes one (``value: pys3fa2...``) must not differ from
+    the replay that echoed another: digit and hex runs alone reduce ``pys3fa2c9e1b7d5a0c4`` and
+    ``pysa1b2c3d4e5f6a7b8`` differently, so the canaries are taken out whole first."""
     try:
         ctype = str(response.header("content-type") or "").split(";")[0].strip().lower()
-        text = " ".join(_VOLATILE.sub("#", response.text()[:65536]).split())
+        text = response.text()[:65536]
+        for canary in sorted({str(c) for c in canaries if c}, key=len, reverse=True):
+            text = text.replace(canary, "#")
+        text = " ".join(_VOLATILE.sub("#", text).split())
         return "%s|%s|%s" % (response.status, ctype, hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:20])
     except Exception:  # noqa: BLE001
         return None
