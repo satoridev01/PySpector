@@ -205,6 +205,27 @@ def test_context_parameterised_statement_has_no_slot():
     assert sc.refusal and "no attacker-controlled slot" in sc.refusal
 
 
+@pytest.mark.parametrize("body,line", [
+    ("    session.execute(select(User).where(User.email == email).order_by(User.id))\n", 2),
+    ("    stmt = select(User.id).where(User.email == email)\n    session.execute(stmt)\n", 3),
+    ("    session.execute(update(User).where(User.id == 1).values(email=email))\n", 2),
+    ("    session.execute(select(User).where(User.name.in_([email])).where(text('active = 1')))\n", 2),
+])
+def test_expression_api_statements_bind_their_values(body, line):
+    sc = ctx_of("def h(email):\n" + body, call="session.execute", name="email", line=line)
+    assert sc.refusal and "SQLAlchemy's expression API" in sc.refusal and "bound parameters" in sc.refusal
+
+
+@pytest.mark.parametrize("body", [
+    "    session.execute(select(User).where(text(f\"email = '{email}'\")))\n",
+    "    session.execute(select(User).order_by(literal_column(email)))\n",
+    "    session.execute(text(f\"SELECT * FROM users WHERE email = '{email}'\"))\n",
+])
+def test_raw_sql_inside_or_instead_of_a_construct_is_still_analysed(body):
+    sc = ctx_of("def h(email):\n" + body, call="session.execute", name="email")
+    assert not (sc.refusal and "expression API" in sc.refusal)
+
+
 def test_context_without_source_uses_expression_then_flow_shape():
     d = descriptor(expression="\"SELECT 1 FROM t WHERE n = '\" + name + \"'\"")
     sc = analyze_sql_context(d, source_text=None)

@@ -340,6 +340,54 @@ def context_from_parts(parts: List[_Part], *, kind: str = "statement", call: str
     return sc
 
 
+#: SQLAlchemy expression-API constructors: the statement they build binds every value as a parameter.
+_SA_CONSTRUCTS = frozenset({"select", "insert", "update", "delete", "union", "union_all", "except_", "intersect",
+                            "exists", "values", "lambda_stmt"})
+#: SQLAlchemy calls that put raw SQL text (or a raw name) into a statement.
+_SA_RAW = frozenset({"text", "literal_column", "column", "table", "quoted_name", "TextClause"})
+
+
+def _sa_root(node: ast.AST) -> Optional[str]:
+    """The constructor at the root of a call chain (``select(X).where(...).order_by(...)`` -> ``select``)."""
+    while isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
+            node = func.value
+            continue
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        return name
+    return None
+
+
+def _assigned_construct(name: str, function: Optional[ast.AST], before: int) -> Optional[ast.AST]:
+    """The single expression assigned to local ``name`` before line ``before`` (``stmt = select(...)``)."""
+    if function is None:
+        return None
+    values = [n.value for n in ast.walk(function) if isinstance(n, ast.Assign) and n.lineno < before
+              and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == name]
+    return values[0] if len(values) == 1 else None
+
+
+def expression_api_refusal(node: Optional[ast.AST], function: Optional[ast.AST] = None, line: int = 0
+                           ) -> Optional[str]:
+    """Why a statement built with SQLAlchemy's expression API cannot be injected through its values (they are bound
+    parameters), or ``None`` when the argument is SQL text or the statement embeds raw SQL built at runtime
+    (``text(f"...")``, ``literal_column(name)``)."""
+    if isinstance(node, ast.Name):
+        node = _assigned_construct(node.id, function, line) or node
+    root = _sa_root(node) if node is not None else None
+    if root not in _SA_CONSTRUCTS:
+        return None
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Call):
+            func = inner.func
+            called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if called in _SA_RAW and any(not isinstance(a, ast.Constant) for a in inner.args):
+                return None
+    return ("the statement is built with SQLAlchemy's expression API (%s(...)): the request values are bound "
+            "parameters, not SQL text" % root)
+
+
 def analyze_sql_context(descriptor: FindingDescriptor, source_text: Optional[str] = None) -> SqlContext:
     """Static analysis of the SQL text around the tainted slot of a ``db-execute`` finding."""
     call_name = descriptor.sink.call
@@ -349,7 +397,11 @@ def analyze_sql_context(descriptor: FindingDescriptor, source_text: Optional[str
             "%s() runs write statements without returning rows: a read-only differential cannot prove it" % last))
     located = locate_call(descriptor, source_text)
     if located is not None:
-        node = _unwrap_text(_danger_node(located.call, descriptor))
+        argument = _danger_node(located.call, descriptor)
+        bound = expression_api_refusal(argument, located.function, located.call.lineno)
+        if bound:
+            return SqlContext(call=call_name, refusal=bound)
+        node = _unwrap_text(argument)
         if node is not None:
             sc = context_from_parts(located.evaluator.parts(node), call=call_name, source="ast")
             return sc
