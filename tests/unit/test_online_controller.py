@@ -705,6 +705,27 @@ def test_github_discovery_goes_through_the_injected_client_only(plain):
     assert rows["o/top"].url == "https://github.com/o/top.git" and rows["o/top"].stars == 50
 
 
+def test_a_pass_discovers_only_the_windows_the_last_pass_did_not_walk(plain):
+    from test_online_discover import busy_github, leaf
+
+    def run(**kw):
+        http, queried = busy_github()
+        opts = options(plain, None, local_only=False, repos_file=None, since="3h", min_stars=0, **kw)
+        summary = controller(opts, Job(), github_client=client(http)).run()
+        return summary, [w for w in queried if leaf(w)]
+
+    first, walked_first = run()
+    assert first.status == "finished" and len(walked_first) == 2
+    kept = json.loads((plain / "state" / "discovery.json").read_text())
+    older = walked_first[1]                       # the newest window reaches the present: walked again next time
+    assert kept["spans"] == [[older[0], older[1]]] and "pushed:" not in kept["query"]
+    second, walked_second = run()
+    assert older not in walked_second and walked_second
+    assert [e for e in events_of(plain) if e["event"] == "discover.end"][-1]["walked_hours"] > 0
+    run(resume=False)                             # every repository is new again: so is every window
+    assert list((plain / "state" / "archive").glob("discovery-*.json"))
+
+
 def test_local_only_never_touches_github_and_ignores_remote_entries(plain):
     repos = make_repos(plain, 2)
     mixed = plain / "mixed.txt"

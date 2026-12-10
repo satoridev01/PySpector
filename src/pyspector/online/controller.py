@@ -47,11 +47,13 @@ import threading
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from pyspector.online.discover import (DiscoveryOptions, RepoCandidate, discover_github, import_repos_file)
+from pyspector.online.discover import (Coverage, DiscoveryOptions, RepoCandidate, discover_github, discovery_query,
+                                       import_repos_file)
 from pyspector.online.estimate import Estimate, estimate, load_history
 from pyspector.online.github import GitHubClient, get_token
 from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, OnlineOptionsError, RepoContext,
@@ -75,6 +77,8 @@ POLL_S = 0.2
 JOB_GRACE_S = 2.0
 #: Every this often, verify/probe images older than :data:`IMAGE_MAX_AGE_S` are removed (whatever built them).
 IMAGE_SWEEP_S = 600.0
+#: The GitHub ``pushed:`` windows discovery has walked (:class:`~pyspector.online.discover.Coverage`).
+DISCOVERY_COVERAGE = "discovery.json"
 IMAGE_MAX_AGE_S = 3600.0
 
 
@@ -488,6 +492,9 @@ class OnlineController:
             src = Path(str(queue) + suffix)
             if src.exists():
                 shutil.move(str(src), str(archive / ("queue-%s.sqlite%s" % (stamp, suffix))))
+        walked = run_dir.root / DISCOVERY_COVERAGE          # the windows walked for that queue go with it
+        if walked.exists():
+            shutil.move(str(walked), str(archive / ("discovery-%s.json" % stamp)))
         events.emit("queue.archived", archive=str(archive))
 
     def _docker_in_use(self) -> bool:
@@ -632,16 +639,25 @@ class OnlineController:
             detail = {"source": "repos-file", "errors": len(parsed.errors), "duplicates": parsed.duplicates}
         else:
             client = self.github_client or GitHubClient(token=get_token(), should_stop=self._stop.is_set)
+            wanted = DiscoveryOptions(
+                language=opts.language, since=parse_since(opts.since),
+                until=parse_timestamp(opts.until) if opts.until else None, min_stars=opts.min_stars,
+                max_size_kb=opts.max_size_kb, limit=opts.limit)
+            # streamed windows are in the queue once walked: the next pass goes on from where this one stops
+            coverage, coverage_path = None, Path(opts.state_dir).expanduser() / DISCOVERY_COVERAGE
+            if stream and not opts.limit and wanted.since is not None:
+                coverage = Coverage.load(coverage_path, discovery_query(wanted), wanted.since)
             found = discover_github(
-                client, DiscoveryOptions(
-                    language=opts.language, since=parse_since(opts.since),
-                    until=parse_timestamp(opts.until) if opts.until else None, min_stars=opts.min_stars,
-                    max_size_kb=opts.max_size_kb, limit=opts.limit),
-                should_stop=self._stop.is_set, on_batch=on_batch if stream else None)
+                client, wanted, should_stop=self._stop.is_set, on_batch=on_batch if stream else None,
+                coverage=coverage, on_covered=lambda walked: walked.save(coverage_path))
             candidates = list(found.candidates)
             notes.extend(found.notes)
             detail = {"source": "github", "queries": found.queries, "raw": found.raw, "rejected": found.rejected,
                       "truncated": found.truncated}
+            if coverage is not None and wanted.since is not None:
+                until = wanted.until or datetime.now(timezone.utc)
+                detail["walked_hours"] = round(coverage.walked_within(wanted.since, until).total_seconds() / 3600, 1)
+                detail["window_hours"] = round((until - wanted.since).total_seconds() / 3600, 1)
         new = (queue.enqueue_many(candidates) if candidates else 0) + streamed["enqueued"]
         events.emit("discover.end", discovered=len(candidates), enqueued=new, **detail)
         self.progress("discovered %d repositories (%d new)" % (len(candidates), new))
