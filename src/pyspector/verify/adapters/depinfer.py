@@ -84,6 +84,12 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "jwt": "PyJWT", "jose": "python-jose", "jwcrypto": "jwcrypto", "cryptography": "cryptography",
     "Crypto": "pycryptodome", "Cryptodome": "pycryptodomex", "nacl": "PyNaCl", "bcrypt": "bcrypt",
     "passlib": "passlib", "argon2": "argon2-cffi", "oauthlib": "oauthlib",
+    "pwdlib": "pwdlib", "timeago": "timeago", "pytesseract": "pytesseract", "pdfplumber": "pdfplumber",
+    "json_repair": "json-repair", "django_extensions": "django-extensions", "spotipy": "spotipy", "groq": "groq",
+    "webauthn": "webauthn", "prometheus_fastapi_instrumentator": "prometheus-fastapi-instrumentator",
+    "soundfile": "soundfile", "firebase_admin": "firebase-admin", "rapidfuzz": "rapidfuzz", "uvloop": "uvloop",
+    "daphne": "daphne", "barcode": "python-barcode", "presidio_analyzer": "presidio-analyzer",
+    "langchain_core": "langchain-core", "git": "GitPython",
     "requests_oauthlib": "requests-oauthlib", "authlib": "Authlib", "pyotp": "pyotp", "OpenSSL": "pyOpenSSL",
     # bots and messaging
     "telegram": "python-telegram-bot", "telebot": "pyTelegramBotAPI", "aiogram": "aiogram",
