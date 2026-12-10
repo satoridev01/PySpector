@@ -419,3 +419,14 @@ def test_a_schema_revision_check_runs_the_projects_migrations(tmp_path, message)
     launch = LaunchSpec(command=["uvicorn", "main:app"], workdir="api")
     new, kind, _note = remedy(launch, message + "\nERROR:    Application startup failed. Exiting.", root=tmp_path)
     assert kind == "migrate-schema" and new.command[:2] == ["sh", "-c"] and "alembic upgrade head" in new.command[2]
+
+
+def test_every_setting_a_length_rule_names_gets_a_value_and_passwords_keep_the_sandbox_one():
+    from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD
+
+    detail = "ValueError: DEMO_PASSWORD and ADMIN_PASSWORD must contain at least 12 characters\n"
+    found = {n: kind[2:] for n, _literal, kind in missing_settings(detail, None)}
+    assert found == {"DEMO_PASSWORD": SANDBOX_PASSWORD, "ADMIN_PASSWORD": SANDBOX_PASSWORD}
+    longer = {n: kind[2:] for n, _l, kind in missing_settings("ValueError: OPS_PASSWORD must be at least 40 characters",
+                                                                 None)}
+    assert len(longer["OPS_PASSWORD"]) >= 40

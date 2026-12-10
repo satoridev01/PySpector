@@ -149,7 +149,8 @@ _PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required
 #: a key that must have a fixed format: the setting gets a value long enough / of that format.
 _TOO_SHORT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+(?:String|Value) should have at least (\d{1,4}) characters",
                         re.M)
-_AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must|should|needs to|has to|debe|deve|muss|doit)\b[^\n]{0,60}?"
+_AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|/|(?i:and|or|y|e|und|et|ou))\s*[A-Z][A-Z0-9_]{2,80})*)\s+"
+                       r"(?i:must|should|needs to|has to|debe|deben|deve|devem|muss|müssen|doit|doivent)\b[^\n]{0,60}?"
                        r"(?i:at least|al menos|pelo menos|mindestens|au moins|a minimum of)\s+(\d{1,4})\s*"
                        r"(?i:characters|chars|caracteres|zeichen|caract\u00e8res|bytes|letters)")
 _FERNET = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must be|should be|is not|isn't|debe ser|n'est pas)\b[^\n]{0,40}?"
@@ -275,7 +276,13 @@ _GENERATED: Dict[Tuple[str, str], str] = {}
 
 
 def long_value(minimum: int, name: str = "") -> str:
-    """A random value of at least ``minimum`` characters (and never fewer than 64), stable per setting name."""
+    """A random value of at least ``minimum`` characters (and never fewer than 64), stable per setting name.  A
+    password setting the minimum allows keeps the sandbox's password, so an account the app seeds from it still
+    signs in (``verify.seed_accounts``)."""
+    from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD
+
+    if re.search(r"PASS(?:WORD|WD)?$", name.upper()) and int(minimum) <= len(SANDBOX_PASSWORD):
+        return SANDBOX_PASSWORD
     key = (name, "long:%d" % int(minimum))
     if key not in _GENERATED or not name:
         _GENERATED[key] = secrets.token_hex(max(32, (int(minimum) + 1) // 2 + 8))
@@ -327,8 +334,9 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             if prefix is None:
                 prefix = _env_prefix(root)
             defaults[(prefix + field).upper()] = default
-    for name, minimum in _AT_LEAST.findall(text):
-        overrides[name] = long_value(int(minimum), name)
+    for names, minimum in _AT_LEAST.findall(text):
+        for name in re.findall(r"[A-Z][A-Z0-9_]{2,80}", names):
+            overrides[name] = long_value(int(minimum), name)
     for name in _FERNET.findall(text):
         overrides[name] = fernet_key(name)
     for match in _NOT_SET.finditer(text):
