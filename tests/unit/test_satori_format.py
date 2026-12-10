@@ -6,7 +6,7 @@ import json
 
 from cvss import CVSS4
 
-from pyspector.satori_format import jsspector_findings
+from pyspector.satori_format import PROOF_HEADING, advisory_markdown, jsspector_findings
 
 VERIFIED = {
     "rule_id": "PY-SQLI-001", "cwe": "CWE-89", "description": "SQL injection: a query is built from user input.",
@@ -151,3 +151,27 @@ def test_the_v2_report_carries_findings_beside_issues(tmp_path):
     assert "findings" not in v1
     v2 = json.loads(Reporter([Issue()], "json", scan_root=str(tmp_path), meta={"verified": False}).to_json())
     assert v2["issues"] and v2["findings"][0]["class"] == "PY-X" and v2["findings"][0]["severity"] == "high"
+
+
+def test_an_advisory_reads_as_the_issue_summary_proof_fix_and_code():
+    (f,) = jsspector_findings({"issues": [dict(VERIFIED, poc=dict(VERIFIED["poc"], evidence=(
+        "differential oracle observed the effect at app.py:12; negative controls clean\n"
+        "Payload: the query parameter `name` is set to `x' OR '1'='1`.\n"
+        "Observed: the response lists every row:\n[{\"id\":1}]\n"
+        "Negative control (the same request with a benign value): one row")))]})
+    body = advisory_markdown(f, "Satori finding: https://dashboard.example/reports/r/issue/i")
+    sections = [line for line in body.splitlines() if line.startswith("### ")]
+    assert sections == ["### Summary", PROOF_HEADING, "### Fix", "### Affected code"]
+    assert "**%s**" % f["title"] in body and f["cvss_vector"] in body
+    assert "```bash\n" + f["poc"]["command"] + "\n```" in body and "```http\nHTTP/1.1 200 OK" in body
+    assert "- **Payload:** the query parameter" in body and "- **Verification:** differential oracle" in body
+    assert "- **Negative control (the same request with a benign value):** one row" in body
+    assert '[{"id":1}]\n```' not in body.split("Response:")[0]          # the excerpt is the response, shown once
+    assert "```diff\n" + VERIFIED["fix"]["diff"].rstrip("\n") + "\n```" in body and "(HTTP 200)" in body
+    assert body.rstrip().endswith("Satori finding: https://dashboard.example/reports/r/issue/i")
+
+
+def test_an_advisory_fences_text_with_backticks_and_bounds_long_outputs():
+    (f,) = jsspector_findings({"issues": [dict(VERIFIED, poc=dict(VERIFIED["poc"], stdout="```\n" + "x" * 9000))]})
+    body = advisory_markdown(f)
+    assert "````http\n```" in body and "characters omitted" in body and len(body) < 20000

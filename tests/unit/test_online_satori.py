@@ -13,9 +13,10 @@ import pytest
 from cvss import CVSS4
 
 from pyspector.online.satori import (
-    SatoriClient, SatoriError, SyncState, approved_findings, build_label, draft_synced_advisories, playbook_commands,
-    satori_error, sync_key, sync_report, synchronize,
+    ADVISORY_FORMAT, SatoriClient, SatoriError, SyncState, approved_findings, build_label, draft_synced_advisories,
+    playbook_commands, satori_error, sync_key, sync_report, synchronize,
 )
+from pyspector.satori_format import PROOF_HEADING
 
 REV = "a" * 40
 REPO = "owner/app"
@@ -90,15 +91,21 @@ class FakeSatori:
             if self.refuse_advisory:
                 return subprocess.CompletedProcess(argv, 1, json.dumps(
                     {"status_code": self.refuse_advisory, "detail": "an advisory already represents it"}), "")
+            # Satori drafts its generic text for the finding, with a link to the issue
             advisory = self.advisories.setdefault(args[1], {
                 "id": "adv-%d" % (len(self.advisories) + 1), "finding_id": args[1], "kind": "SECURITY_ADVISORY",
-                "external_id": None, "cvss_vector": None, "severity": "HIGH"})
+                "external_id": None, "cvss_vector": None, "severity": "HIGH",
+                "description": "### Affected:\n\n- File: app.py (line 5)\n\n### Analysis:\n\ncommand injection\n\n"
+                               "Satori finding: https://dashboard.example/reports/r/issue/%s" % args[1]})
             return ok(json.dumps(advisory))
         if args[0] == "advisory" and args[2] == "edit":
             advisory = next(a for a in self.advisories.values() if a["id"] == args[1])
             assert advisory["external_id"] is None                     # a published advisory is never edited
-            advisory["cvss_vector"] = args[args.index("--cvss-vector") + 1]
-            advisory["severity"] = args[args.index("--severity") + 1].upper()
+            if "--cvss-vector" in args:
+                advisory["cvss_vector"] = args[args.index("--cvss-vector") + 1]
+                advisory["severity"] = args[args.index("--severity") + 1].upper()
+            if "--body-file" in args:
+                advisory["description"] = Path(args[args.index("--body-file") + 1]).read_text()
             return ok("updated")
         if args[0] == "issue" and args[2] == "status":
             for items in self.issues.values():
@@ -116,6 +123,8 @@ def finding(fp="fp-1", decision="publish_fixed", root="/work/checkout", line=5):
     return {"rule_id": "PY101", "fingerprint": fp, "file_path": root + "/app.py", "line_number": line,
             "description": "command injection", "severity": "High",
             "exploitation": {"outcome": "verified"}, "fix": {"outcome": "proven", "diff": "--- a\n+++ b\n"},
+            "poc": {"command": "curl -sS -i 'http://app:8000/run?host=x;id'", "stdout": "HTTP/1.1 200 OK\r\n\r\nuid=0",
+                    "evidence": "Payload: the query parameter `host` is set to `x;id`."},
             "peer_review": {"decision": decision, "finding_fingerprint": fp, "artifact_sha256": "f" * 64}}
 
 
@@ -180,7 +189,23 @@ def test_every_synced_issue_reaches_satori_with_its_advisory_draft_and_the_cvss_
         vector = rated[(issue["snapshot"]["filePath"], issue["snapshot"]["lineNumber"])]
         # Satori publishes an advisory only with a CVSS 4.0 vector and the severity it derives
         assert advisory["cvss_vector"] == vector and advisory["severity"] == CVSS4(vector).severity.upper()
-    assert json.loads(state.path.read_text())["synced"][out.key]["advisories_drafted"] is True
+        # the advisory reads as the issue: the proof and the fix, not Satori's generic text, and still the link
+        assert advisory["description"].startswith("### Summary") and PROOF_HEADING in advisory["description"]
+        assert "### Analysis:" not in advisory["description"]
+        assert advisory["description"].rstrip().endswith("Satori finding: https://dashboard.example/reports/r/"
+                                                         "issue/%s" % issue["id"])
+    assert json.loads(state.path.read_text())["synced"][out.key]["advisories_format"] == ADVISORY_FORMAT
+
+
+def test_a_description_a_person_wrote_is_kept_and_only_the_vector_is_set(state):
+    fake = FakeSatori()
+    fake.advisories["rep-1-i0"] = {"id": "adv-h", "finding_id": "rep-1-i0", "kind": "SECURITY_ADVISORY",
+                                   "external_id": None, "cvss_vector": None, "severity": "HIGH",
+                                   "description": "Written by the reporter."}
+    out = sync(fake, state, finding())
+    advisory = fake.advisories["rep-1-i0"]
+    assert out.success and advisory["description"] == "Written by the reporter." and advisory["cvss_vector"]
+    assert out.advisories[0]["body"] == "kept"
 
 
 def test_an_advisory_already_published_or_already_rated_is_left_as_it_is(state):
@@ -198,7 +223,7 @@ def test_an_advisory_already_published_or_already_rated_is_left_as_it_is(state):
 def test_a_draft_satori_refuses_leaves_the_sync_done_and_the_drafts_pending(state):
     out = sync(FakeSatori(refuse_advisory=409), state, finding())
     assert out.success and out.advisories == [] and len(out.advisory_errors) == 1
-    assert "advisories_drafted" not in json.loads(state.path.read_text())["synced"][out.key]
+    assert "advisories_format" not in json.loads(state.path.read_text())["synced"][out.key]
 
 
 def test_findings_synced_before_the_drafts_existed_get_them_from_their_report(tmp_path):
@@ -216,8 +241,31 @@ def test_findings_synced_before_the_drafts_existed_get_them_from_their_report(tm
     drafted = draft_synced_advisories(client, state, tmp_path / "runs")
     assert [d["issue"] for d in drafted] == ["old-1"]
     assert fake.advisories["old-1"]["cvss_vector"] == drafted[0]["vector"]
-    assert json.loads(state.path.read_text())["synced"]["k1"]["advisories_drafted"] is True
+    assert fake.advisories["old-1"]["description"].startswith("### Summary")
+    assert json.loads(state.path.read_text())["synced"]["k1"]["advisories_format"] == ADVISORY_FORMAT
     assert draft_synced_advisories(client, state, tmp_path / "runs") == []         # an execution is drafted once
+
+
+def test_drafts_written_in_an_older_layout_are_rewritten_once(tmp_path):
+    repo_dir = tmp_path / "runs" / "owner__app"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "report.json").write_text(json.dumps(document(finding(root=str(repo_dir / "checkout")))))
+    state = SyncState(tmp_path / "satori-sync.json")
+    state.update(lambda d: d["synced"].update({"k1": {"repository": REPO, "execution_id": "rep-9", "fingerprints":
+                                                      ["fp-1"], "confirmed_status": "TP", "advisories_drafted": True}}))
+    fake = FakeSatori()
+    fake.reports.append({"id": "rep-9", "tags": {}, "polls": 0})
+    fake.issues["rep-9"] = [{"id": "old-1", "source": "TOOL", "repository": REPO, "status": "TP",
+                             "snapshot": {"filePath": "app.py", "lineNumber": 5}}]
+    rated = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N"
+    fake.advisories["old-1"] = {"id": "adv-o", "finding_id": "old-1", "kind": "SECURITY_ADVISORY",
+                                "external_id": None, "cvss_vector": rated, "severity": "MEDIUM",
+                                "description": "### Affected:\n\n- File: app.py (line 5)\n\n### Analysis:\n\nx"}
+    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
+    drafted = draft_synced_advisories(client, state, tmp_path / "runs")
+    assert [d["body"] for d in drafted] == ["rewritten"] and fake.advisories["old-1"]["cvss_vector"] == rated
+    assert fake.advisories["old-1"]["description"].startswith("### Summary")
+    assert draft_synced_advisories(client, state, tmp_path / "runs") == []
 
 
 def test_every_writer_of_a_state_file_takes_the_same_lock(tmp_path):
