@@ -715,3 +715,39 @@ def test_sql_verifier_is_auto_discovered():
         assert verifier.supports(descriptor())
     finally:
         families_base.reset_registry()
+
+
+
+# two statements of the online run: one built with SQLAlchemy's expression API (refused), one from SQL text
+EXPRESSION_API = """from sqlalchemy import select, update
+
+
+def refresh(body, db, stored):
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == stored.user_id)
+        .values(revoked=True)
+    )
+"""
+SQL_TEXT = """def search(conn, author):
+    rows = conn.execute(f"SELECT id, author, body FROM comments WHERE author = '{author}'").fetchall()
+    return rows
+"""
+
+
+def _at(path, line, expression):
+    return FindingDescriptor(
+        finding_id="pys1-%016x" % line, fingerprint="f" * 40, rule_id="SQL", family="sql-injection",
+        sink_family="db-execute", classification="causal",
+        sink=SinkInfo(call="db.execute", location=Location(file=path, line=line),
+                      argument=ArgumentInfo(index=0, expression=expression)),
+        verifier="sql", file_path=path, line_number=line, code="db.execute(")
+
+
+def test_a_statement_built_with_the_expression_api_is_refused_from_its_source_before_any_app_is_built(tmp_path):
+    (tmp_path / "auth.py").write_text(EXPRESSION_API)
+    (tmp_path / "comments.py").write_text(SQL_TEXT)
+    refused = sqlmod.VERIFIER.static_refusal(_at("auth.py", 5, "update(RefreshToken)"), tmp_path)
+    assert refused and "expression API (update(...))" in refused
+    assert sqlmod.VERIFIER.static_refusal(_at("comments.py", 2, "f'SELECT ...'"), tmp_path) is None
+    assert sqlmod.VERIFIER.static_refusal(_at("missing.py", 1, "x"), tmp_path) is None     # unreadable: no opinion

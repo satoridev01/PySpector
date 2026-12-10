@@ -113,16 +113,21 @@ class PlanContext:
 
     def read_project_file(self, rel: Optional[str], limit: int = 1024 * 1024) -> Optional[str]:
         """Static read of a project file (``None`` when unavailable or outside the root)."""
-        if self.project_root is None or not rel:
-            return None
-        try:
-            base = Path(self.project_root).resolve()
-            target = (base / rel).resolve()
-            target.relative_to(base)
-            with open(target, "rb") as fh:
-                return fh.read(limit).decode("utf-8", "replace")
-        except (OSError, ValueError):
-            return None
+        return read_project_file(self.project_root, rel, limit)
+
+
+def read_project_file(project_root: Optional[Any], rel: Optional[str], limit: int = 1024 * 1024) -> Optional[str]:
+    """Static read of a project file (``None`` when unavailable or outside ``project_root``)."""
+    if project_root is None or not rel:
+        return None
+    try:
+        base = Path(project_root).resolve()
+        target = (base / rel).resolve()
+        target.relative_to(base)
+        with open(target, "rb") as fh:
+            return fh.read(limit).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
 
 
 @dataclass
@@ -195,6 +200,11 @@ class FamilyVerifier(ABC):
     @abstractmethod
     def evaluate(self, ctx: EvalContext) -> EvalOutcome:
         """Did the expected effect happen for the evaluated request?"""
+
+    def static_refusal(self, descriptor: FindingDescriptor, project_root: Path) -> Optional[str]:
+        """Why no exploit plan can exist for ``descriptor``, decided from its source alone, so no app is built and
+        started for it; ``None`` when only planning against the running app can tell (the default)."""
+        return None
 
     def precheck(self, ctx: EvalContext) -> Optional[str]:
         """Return a reason when the oracle is *already* satisfied before the request is sent (stale or

@@ -582,6 +582,11 @@ class VerificationEngine:
                                       reason="no family verifier registered for %r" % (descriptor.verifier
                                                                                        or descriptor.family),
                                       framework=app.framework)
+        refused = verifier.static_refusal(descriptor, self.project_root)
+        if refused:
+            # planning would refuse it from the source alone: no app is built and started for it
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", verifier=verifier.id,
+                                      reason="no exploit plan could be built; %s" % refused, framework=app.framework)
         key = (adapter.name, detection.app_dir)
         group = groups.get(key)
         if group is None:

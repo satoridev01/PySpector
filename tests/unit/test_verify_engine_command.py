@@ -274,6 +274,22 @@ def test_batches_of_one_app_instrument_the_same_copy_so_its_image_is_built_once(
     assert copies[0][1] != copies[1][1]
 
 
+def test_a_finding_its_verifier_refuses_from_the_source_never_builds_or_starts_the_app(tmp_path, monkeypatch):
+    root = write_project(tmp_path)
+    descriptor = make_descriptor("/run", line_of(SERVER_SOURCE, "VULNERABLE"), "pys1-" + "c" * 16)
+    real = engine_module.verifier_for(descriptor)
+
+    class Refusing(type(real)):
+        def static_refusal(self, d, project_root):
+            return "the statement binds the request values"
+
+    monkeypatch.setattr(engine_module, "verifier_for", lambda d: Refusing())
+    monkeypatch.setattr(engine_module, "select_sandbox", lambda *a, **k: pytest.fail("a sandbox was selected"))
+    result = make_engine(root, {"/run": make_route("/run")}).verify([descriptor])[descriptor.finding_id]
+    assert result.outcome == "skipped"
+    assert result.reason == "no exploit plan could be built; the statement binds the request values"
+
+
 # --------------------------------------------------------------------------------------------
 # fresh canaries: a stale marker created before the run must not verify
 # --------------------------------------------------------------------------------------------

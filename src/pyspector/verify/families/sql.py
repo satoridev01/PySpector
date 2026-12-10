@@ -67,6 +67,7 @@ from pyspector.verify.families.base import (
     legitimate_control,
     negative_control,
     new_plan,
+    read_project_file,
 )
 from pyspector.verify.families.command import (
     _Evaluator,
@@ -981,6 +982,12 @@ class SqlVerifier(SqlDifferentialVerifier):
 
     def analyze(self, ctx: PlanContext) -> SqlContext:
         return analyze_sql_context(ctx.descriptor, self.source_text(ctx))
+
+    def static_refusal(self, descriptor: FindingDescriptor, project_root: Any) -> Optional[str]:
+        """The refusal planning would reach from the statement's source (a statement built with SQLAlchemy's
+        expression API binds the request values): decided before the app is built."""
+        source = read_project_file(project_root, descriptor.sink.location.file or descriptor.file_path)
+        return analyze_sql_context(descriptor, source).refusal if source is not None else None
 
 
 VERIFIER = SqlVerifier()
