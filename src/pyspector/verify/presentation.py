@@ -356,6 +356,25 @@ def _templates(root: Path, app_dir: str, names: Iterable[str]) -> List[Path]:
     return found[:6]
 
 
+#: A value shaped like an attack on any family: a documented use must be normal use, never a payload (an
+#: intentionally vulnerable app's tests often send the exploit itself).
+_ATTACK_SHAPED = re.compile(
+    r"\.\.[/\\]|%2e%2e|%00|\x00|^/(?:etc|proc|sys|root|var|usr|bin|dev|boot|home)(?:/|$)|^[A-Za-z]:\\|"
+    r"[;|`]|&&|\$\(|\$\{|<\s*/?\s*(?:script|iframe|img|svg)\b|\bon[a-z]+\s*=|javascript:|\{\{|\{%|#\{|"
+    r"'\s*(?:or|and|union)\b|\bunion\b.+\bselect\b|\bselect\b.+\bfrom\b|--\s|/\*|\b(?:sleep|benchmark|pg_sleep)\s*\(|"
+    r"__import__|__class__|\bos\.(?:system|popen)|\b(?:eval|exec|compile)\s*\(|"
+    r"\b(?:file|gopher|dict|ftp|jar|php)://|169\.254\.|metadata\.google|\blocalhost\b|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]",
+    re.I)
+#: Test files and functions that exercise attacks rather than normal use.
+_ATTACK_TEST = re.compile(r"payload|exploit|attack|malicious|inject|traversal|xss|sqli|ssrf|rce|vuln|security|"
+                          r"pentest|fuzz|bypass|evil|hack", re.I)
+
+
+def is_attack_shaped(value: str) -> bool:
+    """Whether ``value`` looks like an attack payload rather than a normal input."""
+    return bool(_ATTACK_SHAPED.search(value or ""))
+
+
 def documented_examples(project_root: Path, app: Any, route: Any, name: str, location: str = ""
                         ) -> List[Tuple[str, str]]:
     """Values the application itself documents for input ``name`` of ``route``: ``(value, "path:line")``, the
@@ -369,7 +388,7 @@ def documented_examples(project_root: Path, app: Any, route: Any, name: str, loc
     tiers: Dict[str, List[Tuple[str, str]]] = {"test": [], "template": [], "schema": [], "default": []}
 
     def add(tier: str, value: Optional[str], source: str) -> None:
-        if value and all(value != v for found in tiers.values() for v, _s in found):
+        if value and not is_attack_shaped(value) and all(value != v for found in tiers.values() for v, _s in found):
             tiers[tier].append((value, source))
 
     if not name or not re.match(r"^[\w.\-\[\]]{1,80}$", name):
@@ -381,11 +400,16 @@ def documented_examples(project_root: Path, app: Any, route: Any, name: str, loc
     if path_literal and path_literal != "/":
         tests_root = root / app_dir if app_dir not in ("", ".") else root
         for test in sorted(tests_root.rglob("test*.py"))[:40]:
+            if _ATTACK_TEST.search(test.relative_to(root).as_posix()):
+                continue                                  # a test of attacks documents the exploit, not normal use
             try:
                 text = test.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             for m in re.finditer(re.escape(path_literal) + r"['\"][^\n]{0,200}", text):
+                function = re.findall(r"^\s*(?:async\s+)?def\s+(\w+)", text[:m.start()], re.M)
+                if function and _ATTACK_TEST.search(function[-1]):
+                    continue
                 window = text[m.start():m.start() + 400]
                 v = re.search(r"['\"]%s['\"]\s*:\s*['\"]([^'\"\n]{1,%d})['\"]" % (quoted, _MAX_EXAMPLE), window)
                 if v:

@@ -165,6 +165,44 @@ def test_documented_examples_come_from_the_app_itself_strongest_first(tmp_path):
     assert examples == [("2+3", "tests/test_calc.py:2"), ("7*7", "templates/calc.html:1"), ("0", "app.py:6")]
 
 
+def test_attack_shaped_values_and_attack_tests_are_never_documented_use(tmp_path):
+    write(tmp_path, "app.py", '''
+        from flask import Flask, request
+        app = Flask(__name__)
+
+        @app.route("/files")
+        def files():
+            return open("files/" + request.args.get("name", "../outside.txt")).read()
+        ''')
+    write(tmp_path, "tests/test_payloads.py", '''
+        def test_reads(client):
+            client.get("/files", query_string={"name": "notes.txt"})
+        ''')
+    write(tmp_path, "tests/test_files.py", '''
+        def test_traversal_is_possible(client):
+            client.get("/files", query_string={"name": "report.txt"})
+
+        def test_listing(client):
+            client.get("/files", query_string={"name": "../secret.txt"})
+
+        def test_download(client):
+            client.get("/files", query_string={"name": "readme.txt"})
+        ''')
+    examples = P.documented_examples(tmp_path, SimpleNamespace(app_dir="."), _route("/files", "app.py", 4, 6), "name",
+                                     "query")
+    # the attack tests (by file or function name) and the payload-shaped values (a test's, the default) are out
+    assert examples == [("readme.txt", "tests/test_files.py:8")]
+
+
+@pytest.mark.parametrize("value,attack", [
+    ("../secret.txt", True), ("/etc/passwd", True), ("localhost ; id", True), ("' OR '1'='1", True),
+    ("{{7*7}}", True), ("http://127.0.0.1:8000/", True), ("<script>x</script>", True),
+    ("7*7", False), ("google.com", False), ("blogs/blog1.txt", False), ("http://example.com/a.png", False),
+])
+def test_attack_shaped_values(value, attack):
+    assert P.is_attack_shaped(value) is attack
+
+
 @pytest.mark.parametrize("placeholder,expected", [
     ("e.g., 7*7", "7*7"),
     ("Enter domain (e.g., google.com)", "google.com"),
