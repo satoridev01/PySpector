@@ -27,6 +27,7 @@ _PASSWORD = re.compile(r"^(?P<stem>%s)_?(?:USER_)?PASS(?:WORD|WD)?$" % _STEM)
 _SERVICE = re.compile(r"(?:^|_)(?:DB|DATABASE|POSTGRES|PG|PGADMIN|MYSQL|MARIADB|MONGO|MONGODB|REDIS|RABBIT|RABBITMQ|AMQP|"
                       r"SMTP|MAIL|LDAP|S3|MINIO|AWS|GCP|AZURE|KEYCLOAK|ELASTIC|ES|OPENSEARCH|KAFKA|NEO4J|INFLUX|"
                       r"GRAFANA|FTP|SSH|SFTP|VAULT|CELERY|BROKER|SUPABASE|FIREBASE)(?:_|$)")
+SERVICE_CREDENTIAL = _SERVICE
 #: The identity setting of the same account: the bare stem (``FIRST_SUPERUSER``) or the stem with a suffix.
 _IDENTITY_SUFFIXES = ("", "_EMAIL", "_MAIL", "_USERNAME", "_USER", "_NAME", "_LOGIN", "_USER_EMAIL", "_USER_NAME")
 _ENV_READ = re.compile(r"""(?:getenv|environ\.get|environ\[|env\.(?:str|bool|int)|config)\(?\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]""")
@@ -151,4 +152,4 @@ def apply_seeded_accounts(app: Any, project_root: Path) -> List[str]:
     return changed
 
 
-__all__ = ["account_value", "apply_seeded_accounts", "read_settings", "seeded_accounts"]
+__all__ = ["SERVICE_CREDENTIAL", "account_value", "apply_seeded_accounts", "read_settings", "seeded_accounts"]

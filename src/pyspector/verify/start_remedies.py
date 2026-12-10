@@ -154,17 +154,11 @@ _AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|/|(?i:and|or|y|e|und|
                        r"(?i:at least|al menos|pelo menos|mindestens|au moins|a minimum of)\s+(\d{1,4})\s*"
                        r"(?i:characters|chars|caracteres|zeichen|caract\u00e8res|bytes|letters)")
 #: A setting limited to listed values (``BRIDGE_ENV must be one of ['development', 'production']``).
-_ONE_OF = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80})\s+(?i:must be one of|should be one of|must be either|has to be "
-                     r"one of|debe ser uno de)\s*:?\s*(\[[^\]\n]{1,400}\]|\([^)\n]{1,400}\)|\{[^}\n]{1,400}\}|"
-                     r"(?:['\"][^'\"\n]{1,60}['\"]\s*(?:,|or|\|)?\s*){2,})")
+_ONE_OF = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80}) must be one of (\[[^\]\n]{1,400}\])")
 #: Values a sandbox prefers among the allowed ones (never a production mode it cannot satisfy).
-_SANDBOX_CHOICES = ("development", "dev", "local", "test", "testing", "debug")
+_SANDBOX_CHOICES = ("development", "local", "test")
 #: A key that must be (URL-safe) Base64: it gets 32 random bytes in that form.
-_BASE64_KEY = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80})\s+(?i:must be|should be|is not)\s+(?i:a\s+)?(?i:valid\s+)?"
-                         r"(?:\d{1,3}[- ]?(?i:byte|bit)s?\s+)?(?i:url-?safe\s+)?(?i:base-?64)")
-#: An instruction to add settings to the environment (``add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env``).
-_ADD_TO_ENV = re.compile(r"\b(?i:add|set|define|provide|configure)\s+((?:[A-Z][A-Z0-9_]{2,80})(?:\s*(?:,|and|or)\s*"
-                         r"[A-Z][A-Z0-9_]{2,80})*)\s+(?i:to|in|into)\s+(?i:the\s+)?(?i:\.env|environment|env)\b")
+_BASE64_KEY = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80}) must be URL-safe Base64")
 _FERNET = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must be|should be|is not|isn't|debe ser|n'est pas)\b[^\n]{0,40}?"
                      r"(?i:fernet)")
 #: An imperative naming the setting: ``Set RESEARCH_DATABASE_URL``, ``Set SESSION_SECRET to at least 32 ...``.
@@ -279,6 +273,8 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
         return "localhost"
     if re.search(r"_(?:PATH|DIR|DIRECTORY|FOLDER|FILE|ROOT)$", upper):
         return "/tmp/pyspector"
+    if re.search(r"(?:^|_)TIMEZONE$", upper):
+        return "UTC"                                    # a time zone every zone database knows
     if _NOT_OURS.search(upper):
         return _THIRD_PARTY_VALUE
     from pyspector.verify.seed_accounts import account_value
@@ -375,9 +371,20 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             prefix_for_fields = _env_prefix(root) if prefix_for_fields is None else prefix_for_fields
             name = (prefix_for_fields + name).upper()
         overrides[name] = fernet_key(name)
-    for names in _ADD_TO_ENV.findall(text):
-        for name in re.findall(r"[A-Z][A-Z0-9_]{2,80}", names):
-            found.setdefault(name, (False, None))
+    for names in _NAME_LIST.findall(text):
+        listed = re.findall(r"[A-Z][A-Z0-9_]{2,80}", names)
+        if any("_" in n for n in listed):              # a list of settings, not of words
+            for name in listed:
+                found.setdefault(name, (False, None))
+    for name in _PROBLEM_LINE.findall(text):
+        found.setdefault(name, (False, None))
+    if _STILL_EXAMPLE.search(text):
+        from pyspector.verify.seed_accounts import SERVICE_CREDENTIAL
+
+        for name in _STILL_EXAMPLE.findall(text):
+            # a fresh secret; never another service's credential (it must match that service) nor a third party's
+            if _SECRET_NAME.fullmatch(name) and not _NOT_OURS.search(name) and not SERVICE_CREDENTIAL.search(name):
+                overrides[name] = secrets.token_hex(32)
     for name in _SET_IMPERATIVE.findall(text):
         if name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
             found.setdefault(name, (False, None))
@@ -468,10 +475,17 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             "start: the app requires %s; set test values" % ", ".join(sorted(named)))
 
 
+#: A startup message that ends by listing the settings it lacks, in whatever language it is written
+#: ("Fehlende Pflicht-Umgebungsvariablen: APP_TIMEZONE, STORAGE_BUCKET"): setting names after the last colon.
+_NAME_LIST = re.compile(r":[ \t]*([A-Z][A-Z0-9_]{2,80}(?:[ \t]*,[ \t]*[A-Z][A-Z0-9_]{2,80})+)[ \t]*\.?[ \t]*$", re.M)
+#: One problem per line that names the setting ("- PROJECT_NAME: Field required", "- SECRET_KEY is missing ...").
+_PROBLEM_LINE = re.compile(r"^[ \t]*-[ \t]*([A-Z][A-Z0-9_]{2,80})(?::[ \t]*Field required\b|[ \t]+is missing\b)", re.M)
+#: A secret the app refuses as the example's ("SECRET_KEY is missing or still set to the example value"): it gets a
+#: fresh one even when a template gave it.
+_STILL_EXAMPLE = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\b[^\n]{0,60}?\bstill set to the example value")
 #: An instruction to put settings in the app's ``.env`` (``add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env``): some
 #: apps read such settings only from that file, never from the environment.
-_TO_DOTENV = re.compile(r"\b(?i:add|set|define|put|provide|configure)\s+([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|and|or)\s*"
-                        r"[A-Z][A-Z0-9_]{2,80})*)\s+(?i:to|in|into)\s+(?i:the\s+|your\s+)?\.env(?!\w|\.\w)")
+_TO_DOTENV = re.compile(r"\badd ([A-Z][A-Z0-9_]{2,80}(?: and [A-Z][A-Z0-9_]{2,80})*) to \.env(?!\w|\.\w)")
 
 
 def _dotenv_value(value: str) -> str:

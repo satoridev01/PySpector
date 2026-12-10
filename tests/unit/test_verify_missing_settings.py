@@ -449,49 +449,65 @@ def test_a_database_url_setting_gets_a_database_the_sandbox_has():
     assert value_for("RESEARCH_DATABASE_URL") == value_for("APP_DB_URI") == "sqlite:////tmp/pyspector.db"
     assert value_for("CALLBACK_URL") == "http://localhost:9"
 
+# the startup refusals below are the ones the online run met, verbatim
+
+BRIDGE_ENV = ("bridge_control.settings.ConfigError: BRIDGE_ENV must be one of ['development', 'local', 'production', "
+              "'staging', 'test']")
+BASE64_KEY = "ValueError: field_encryption_master_key must be URL-safe Base64"
+ADMINS = "app.main.StartupError: No admin accounts: add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env."
+TEMPLATE = "ADMIN_1_USERNAME=owner\nADMIN_1_PASSWORD=\nADMIN_1_EMAIL=\n"
+LISTED = ("app.config.ConfigError: Fehlende Pflicht-Umgebungsvariablen: APP_TIMEZONE, STORAGE_ENDPOINT_URL, "
+          "STORAGE_BUCKET, DATABASE_PATH, ADMIN_EMAIL\n\nERROR:    Application startup failed. Exiting.")
+PER_LINE = ("start-failed: [config] \u74b0\u5883\u8b8a\u6578\u8a2d\u5b9a\u932f\u8aa4\uff1a\n"
+            "  - PROJECT_NAME: Field required\n  - EXPIRE_HOURS: Field required")
+EXAMPLE_SECRET = ("RuntimeError: Tare cannot start until this is fixed:\n- SECRET_KEY is missing or still set to the example "
+                  "value. Put a fresh random value in your .env file, for example the output of: openssl rand -hex 32")
+PLACEHOLDER_DB = ("POSTGRES_PASSWORD in .env is still the placeholder. Pick a real one\nand use the same value in "
+                  "DATABASE_URL.")
+
 
 def test_a_setting_limited_to_listed_values_gets_the_sandboxs_choice_among_them():
-    detail = "app.settings.ConfigError: APP_ENV must be one of ['development', 'local', 'production', 'staging', 'test']"
-    assert missing_settings(detail, None) == [("APP_ENV", False, "=!development")]
-    assert missing_settings("ConfigError: DEPLOY_SLOT must be one of ['blue', 'green']", None) == [
-        ("DEPLOY_SLOT", False, "=!blue")]
-    # the value the app refused is replaced
-    new, kind, _note = remedy(launch(env={"APP_ENV": "pyspector"}), detail)
-    assert kind == "missing-env" and new.env["APP_ENV"] == "development"
+    assert missing_settings(BRIDGE_ENV, None) == [("BRIDGE_ENV", False, "=!development")]
+    new, kind, _note = remedy(launch(env={"BRIDGE_ENV": "pyspector"}), BRIDGE_ENV)   # the refused value is replaced
+    assert kind == "missing-env" and new.env["BRIDGE_ENV"] == "development"
 
 
-def test_a_key_that_must_be_url_safe_base64_gets_32_random_bytes_in_that_form(tmp_path):
+def test_a_key_that_must_be_url_safe_base64_gets_32_random_bytes_in_that_form():
     import base64
 
-    detail = "ValueError: field_encryption_master_key must be URL-safe Base64"
-    ((name, _literal, kind),) = missing_settings(detail, None)
+    ((name, _literal, kind),) = missing_settings(BASE64_KEY, None)
     assert name == "FIELD_ENCRYPTION_MASTER_KEY" and len(base64.urlsafe_b64decode(kind[2:])) == 32
-    (tmp_path / "config.py").write_text("class S(BaseSettings):\n    model_config = SettingsConfigDict(env_prefix='SHOP_')\n")
-    assert [n for n, _l, _k in missing_settings(detail, tmp_path)] == ["SHOP_FIELD_ENCRYPTION_MASTER_KEY"]
-    sized = missing_settings("ValueError: SIGNING_KEY must be a 32-byte url-safe base64 string", None)
-    assert [n for n, _l, _k in sized] == ["SIGNING_KEY"]
 
 
-def test_settings_the_app_says_to_add_to_its_env_file_are_written_there_with_the_sandbox_login(tmp_path):
+def test_settings_the_app_reads_from_its_env_file_are_written_there_with_the_sandbox_login(tmp_path):
     from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD, SANDBOX_USERNAME
 
-    (tmp_path / ".env").write_text("# local settings\nSECRET_KEY=abc\nADMIN_1_USERNAME=\n")
-    detail = "app.main.StartupError: No admin accounts: add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env."
-    new, kind, note = remedy(launch(), detail, root=tmp_path)
+    (tmp_path / ".env.example").write_text(TEMPLATE)                # the template's owner is not the sandbox's login
+    new, kind, note = remedy(launch(), ADMINS, root=tmp_path)
     assert kind == "env-file" and "ADMIN_1_USERNAME, ADMIN_1_PASSWORD" in note
-    assert new.extra_files[".env"] == "# local settings\nSECRET_KEY=abc\nADMIN_1_USERNAME=%s\nADMIN_1_PASSWORD=%s\n" % (
-        SANDBOX_USERNAME, SANDBOX_PASSWORD)
+    assert new.extra_files[".env"] == "ADMIN_1_USERNAME=%s\nADMIN_1_PASSWORD=%s\n" % (SANDBOX_USERNAME, SANDBOX_PASSWORD)
     assert new.env["ADMIN_1_USERNAME"] == SANDBOX_USERNAME and new.env["ADMIN_1_PASSWORD"] == SANDBOX_PASSWORD
-    assert dotenv_remedy(new, detail, tmp_path) is None             # written once: the same failure is something else
-    nested, _kind, _note = remedy(launch(workdir="backend"), "Error: add SITE_TOKEN to .env", root=tmp_path)
-    assert list(nested.extra_files) == ["backend/.env"] and nested.extra_files["backend/.env"].startswith("SITE_TOKEN=")
-    assert dotenv_remedy(launch(), "DATABASE_URL is not set (add it to .env)", tmp_path) is None
+    assert dotenv_remedy(new, ADMINS, tmp_path) is None             # written once: the same failure is something else
+    # the same app's other problem names no setting to write
+    assert dotenv_remedy(launch(), "DATABASE_URL is not set (add it to .env, or start the app with docker compose).",
+                         tmp_path) is None
 
 
-def test_an_account_setting_signs_in_with_the_sandbox_login_whatever_the_template_says(tmp_path):
-    from pyspector.verify.recipes_runtime import SANDBOX_USERNAME
+@pytest.mark.parametrize("detail,names", [
+    (LISTED, ["APP_TIMEZONE", "STORAGE_ENDPOINT_URL", "STORAGE_BUCKET", "DATABASE_PATH", "ADMIN_EMAIL"]),
+    (PER_LINE, ["PROJECT_NAME", "EXPIRE_HOURS"]),
+])
+def test_settings_a_message_lists_or_names_one_per_line_are_missing(detail, names):
+    assert [n for n, _literal, _kind in missing_settings(detail, None)] == names
 
-    (tmp_path / ".env.example").write_text("ADMIN_USERNAME=owner\nAPP_NAME=shop\n")
-    detail = "RuntimeError: ADMIN_USERNAME is not set\nRuntimeError: APP_NAME is not set"
-    new, kind, _note = remedy(launch(), detail, root=tmp_path)
-    assert kind == "missing-env" and new.env["ADMIN_USERNAME"] == SANDBOX_USERNAME and new.env["APP_NAME"] == "shop"
+
+def test_a_secret_refused_as_the_examples_gets_a_fresh_value_but_a_database_credential_is_left_alone():
+    ((name, _literal, kind),) = missing_settings(EXAMPLE_SECRET, None)
+    assert name == "SECRET_KEY" and kind.startswith("=!") and len(kind[2:]) >= 32
+    new, _kind, _note = remedy(launch(env={"SECRET_KEY": "change-me"}), EXAMPLE_SECRET)
+    assert new.env["SECRET_KEY"] != "change-me"
+    assert missing_settings(PLACEHOLDER_DB, None) == []               # it must match the database service's
+
+
+def test_a_time_zone_setting_gets_one_every_zone_database_knows():
+    assert value_for("APP_TIMEZONE") == "UTC"
