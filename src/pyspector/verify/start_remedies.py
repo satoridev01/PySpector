@@ -153,6 +153,18 @@ _AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|/|(?i:and|or|y|e|und|
                        r"(?i:must|should|needs to|has to|debe|deben|deve|devem|muss|müssen|doit|doivent)\b[^\n]{0,60}?"
                        r"(?i:at least|al menos|pelo menos|mindestens|au moins|a minimum of)\s+(\d{1,4})\s*"
                        r"(?i:characters|chars|caracteres|zeichen|caract\u00e8res|bytes|letters)")
+#: A setting limited to listed values (``BRIDGE_ENV must be one of ['development', 'production']``).
+_ONE_OF = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80})\s+(?i:must be one of|should be one of|must be either|has to be "
+                     r"one of|debe ser uno de)\s*:?\s*(\[[^\]\n]{1,400}\]|\([^)\n]{1,400}\)|\{[^}\n]{1,400}\}|"
+                     r"(?:['\"][^'\"\n]{1,60}['\"]\s*(?:,|or|\|)?\s*){2,})")
+#: Values a sandbox prefers among the allowed ones (never a production mode it cannot satisfy).
+_SANDBOX_CHOICES = ("development", "dev", "local", "test", "testing", "debug")
+#: A key that must be (URL-safe) Base64: it gets 32 random bytes in that form.
+_BASE64_KEY = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80})\s+(?i:must be|should be|is not)\s+(?i:a\s+)?(?i:valid\s+)?"
+                         r"(?:\d{1,3}[- ]?(?i:byte|bit)s?\s+)?(?i:url-?safe\s+)?(?i:base-?64)")
+#: An instruction to add settings to the environment (``add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env``).
+_ADD_TO_ENV = re.compile(r"\b(?i:add|set|define|provide|configure)\s+((?:[A-Z][A-Z0-9_]{2,80})(?:\s*(?:,|and|or)\s*"
+                         r"[A-Z][A-Z0-9_]{2,80})*)\s+(?i:to|in|into)\s+(?i:the\s+)?(?i:\.env|environment|env)\b")
 _FERNET = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must be|should be|is not|isn't|debe ser|n'est pas)\b[^\n]{0,40}?"
                      r"(?i:fernet)")
 #: An imperative naming the setting: ``Set RESEARCH_DATABASE_URL``, ``Set SESSION_SECRET to at least 32 ...``.
@@ -269,6 +281,11 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
         return "/tmp/pyspector"
     if _NOT_OURS.search(upper):
         return _THIRD_PARTY_VALUE
+    from pyspector.verify.seed_accounts import account_value
+
+    account = account_value(upper)
+    if account is not None:
+        return account                                  # the seeded login signs in with it
     if re.search(r"SECRET|_KEY$|TOKEN|SALT|PASSWORD|PASSWD|PEPPER", upper) or "secret" in lowered:
         return secrets.token_hex(32)
     return "pyspector"
@@ -343,6 +360,24 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             overrides[name] = long_value(int(minimum), name)
     for name in _FERNET.findall(text):
         overrides[name] = fernet_key(name)
+    prefix_for_fields = None
+    for name, choices_text in _ONE_OF.findall(text):
+        choices = re.findall(r"['\"]([^'\"\n]{1,60})['\"]", choices_text)
+        if not choices:
+            continue
+        preferred = next((c for c in _SANDBOX_CHOICES if c in choices), choices[0])
+        if name != name.upper():
+            prefix_for_fields = _env_prefix(root) if prefix_for_fields is None else prefix_for_fields
+            name = (prefix_for_fields + name).upper()
+        overrides[name] = preferred
+    for name in _BASE64_KEY.findall(text):
+        if name != name.upper():
+            prefix_for_fields = _env_prefix(root) if prefix_for_fields is None else prefix_for_fields
+            name = (prefix_for_fields + name).upper()
+        overrides[name] = fernet_key(name)
+    for names in _ADD_TO_ENV.findall(text):
+        for name in re.findall(r"[A-Z][A-Z0-9_]{2,80}", names):
+            found.setdefault(name, (False, None))
     for name in _SET_IMPERATIVE.findall(text):
         if name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
             found.setdefault(name, (False, None))
@@ -412,8 +447,12 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
     env = dict(launch.env)
     named = []
     database_url = launch.env.get("DATABASE_URL")
+    from pyspector.verify.seed_accounts import account_value
+
     for name, literal, kind in missing[:MAX_ENV_NAMES]:
-        value = templates.get(name) if not literal else None
+        account = account_value(name) if not literal and not str(kind or "").startswith("=") else None
+        # a seeded account's settings sign in with the sandbox's login, whatever the template suggests
+        value = account if account is not None else (templates.get(name) if not literal else None)
         if value is None and database_url and re.search(r"(?:DATABASE|DB)\w*_(?:URL|URI|DSN)", name.upper()):
             # another spelling of the database the sandbox started (a sync driver for *_SYNC)
             value = re.sub(r"\+(?:asyncpg|aiosqlite|aiomysql|asyncmy|psycopg_async)", "", database_url) \
@@ -427,6 +466,45 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             env[name] = templates.get(name) or test_value(name)
     return (replace(launch, env=env), "missing-env",
             "start: the app requires %s; set test values" % ", ".join(sorted(named)))
+
+
+#: An instruction to put settings in the app's ``.env`` (``add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env``): some
+#: apps read such settings only from that file, never from the environment.
+_TO_DOTENV = re.compile(r"\b(?i:add|set|define|put|provide|configure)\s+([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|and|or)\s*"
+                        r"[A-Z][A-Z0-9_]{2,80})*)\s+(?i:to|in|into)\s+(?i:the\s+|your\s+)?\.env(?!\w|\.\w)")
+
+
+def _dotenv_value(value: str) -> str:
+    return value if re.fullmatch(r"[\w.@:/+=,-]*", value) else "'%s'" % value.replace("'", "")
+
+
+def dotenv_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """Settings the app says to add to its ``.env`` (some apps read them only from that file): written into the
+    copy's ``.env``, keeping what the repository's own ``.env`` says, and into the environment, with test values; a
+    seeded account's settings get the sandbox's login."""
+    from pyspector.verify.seed_accounts import account_value
+
+    names = list(dict.fromkeys(n for group in _TO_DOTENV.findall(detail or "")
+                               for n in re.findall(r"[A-Z][A-Z0-9_]{2,80}", group)))[:MAX_ENV_NAMES]
+    if not names:
+        return None
+    workdir = safe_relative(launch.workdir)
+    target = posixpath.join(workdir, ".env") if workdir != "." else ".env"
+    current = launch.extra_files.get(target)
+    if current is None:
+        try:
+            current = (Path(root) / target).read_text(encoding="utf-8", errors="replace")[:64 * 1024] if root else ""
+        except OSError:
+            current = ""
+    values = {n: account_value(n) or str(launch.env.get(n) or "").strip() or test_value(n) for n in names}
+    assigns = re.compile(r"^\s*(?:export\s+)?(?:%s)\s*=" % "|".join(map(re.escape, names)))
+    kept = [line for line in current.splitlines() if not assigns.match(line)]
+    content = "\n".join(kept + ["%s=%s" % (n, _dotenv_value(v)) for n, v in values.items()]) + "\n"
+    env = {**launch.env, **values}
+    if launch.extra_files.get(target) == content and env == dict(launch.env):
+        return None                                    # already written: the failure is about something else
+    return (replace(launch, env=env, extra_files={**launch.extra_files, target: content}), "env-file",
+            "start: the app reads %s from its .env; wrote test values there" % ", ".join(names))
 
 
 _ASYNC_DRIVER = re.compile(r"requires an async driver to be used\. The loaded '(\w+)' is not async")
@@ -792,6 +870,9 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     driver = async_driver_remedy(launch, text)
     if driver is not None:
         return driver
+    dotenv = dotenv_remedy(launch, text, root)
+    if dotenv is not None:
+        return dotenv
     settings = settings_remedy(launch, text, root)
     if settings is not None:
         return settings
@@ -800,4 +881,4 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     return None
 
 
-__all__ = ["BUILD_TOOLS", "RUNTIME_DIR_NAMES", "with_runtime_dirs", "missing_settings", "project_module_missing", "remedy", "settings_remedy", "test_value"]
+__all__ = ["BUILD_TOOLS", "RUNTIME_DIR_NAMES", "with_runtime_dirs", "dotenv_remedy", "missing_settings", "project_module_missing", "remedy", "settings_remedy", "test_value"]

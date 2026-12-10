@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from pyspector.verify.sandbox.base import LaunchSpec
-from pyspector.verify.start_remedies import missing_settings, remedy, test_value as value_for
+from pyspector.verify.start_remedies import dotenv_remedy, missing_settings, remedy, test_value as value_for
 
 
 def launch(**kw):
@@ -448,3 +448,50 @@ def test_a_sentence_starting_with_set_is_not_a_setting():
 def test_a_database_url_setting_gets_a_database_the_sandbox_has():
     assert value_for("RESEARCH_DATABASE_URL") == value_for("APP_DB_URI") == "sqlite:////tmp/pyspector.db"
     assert value_for("CALLBACK_URL") == "http://localhost:9"
+
+
+def test_a_setting_limited_to_listed_values_gets_the_sandboxs_choice_among_them():
+    detail = "app.settings.ConfigError: APP_ENV must be one of ['development', 'local', 'production', 'staging', 'test']"
+    assert missing_settings(detail, None) == [("APP_ENV", False, "=!development")]
+    assert missing_settings("ConfigError: DEPLOY_SLOT must be one of ['blue', 'green']", None) == [
+        ("DEPLOY_SLOT", False, "=!blue")]
+    # the value the app refused is replaced
+    new, kind, _note = remedy(launch(env={"APP_ENV": "pyspector"}), detail)
+    assert kind == "missing-env" and new.env["APP_ENV"] == "development"
+
+
+def test_a_key_that_must_be_url_safe_base64_gets_32_random_bytes_in_that_form(tmp_path):
+    import base64
+
+    detail = "ValueError: field_encryption_master_key must be URL-safe Base64"
+    ((name, _literal, kind),) = missing_settings(detail, None)
+    assert name == "FIELD_ENCRYPTION_MASTER_KEY" and len(base64.urlsafe_b64decode(kind[2:])) == 32
+    (tmp_path / "config.py").write_text("class S(BaseSettings):\n    model_config = SettingsConfigDict(env_prefix='SHOP_')\n")
+    assert [n for n, _l, _k in missing_settings(detail, tmp_path)] == ["SHOP_FIELD_ENCRYPTION_MASTER_KEY"]
+    sized = missing_settings("ValueError: SIGNING_KEY must be a 32-byte url-safe base64 string", None)
+    assert [n for n, _l, _k in sized] == ["SIGNING_KEY"]
+
+
+def test_settings_the_app_says_to_add_to_its_env_file_are_written_there_with_the_sandbox_login(tmp_path):
+    from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD, SANDBOX_USERNAME
+
+    (tmp_path / ".env").write_text("# local settings\nSECRET_KEY=abc\nADMIN_1_USERNAME=\n")
+    detail = "app.main.StartupError: No admin accounts: add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env."
+    new, kind, note = remedy(launch(), detail, root=tmp_path)
+    assert kind == "env-file" and "ADMIN_1_USERNAME, ADMIN_1_PASSWORD" in note
+    assert new.extra_files[".env"] == "# local settings\nSECRET_KEY=abc\nADMIN_1_USERNAME=%s\nADMIN_1_PASSWORD=%s\n" % (
+        SANDBOX_USERNAME, SANDBOX_PASSWORD)
+    assert new.env["ADMIN_1_USERNAME"] == SANDBOX_USERNAME and new.env["ADMIN_1_PASSWORD"] == SANDBOX_PASSWORD
+    assert dotenv_remedy(new, detail, tmp_path) is None             # written once: the same failure is something else
+    nested, _kind, _note = remedy(launch(workdir="backend"), "Error: add SITE_TOKEN to .env", root=tmp_path)
+    assert list(nested.extra_files) == ["backend/.env"] and nested.extra_files["backend/.env"].startswith("SITE_TOKEN=")
+    assert dotenv_remedy(launch(), "DATABASE_URL is not set (add it to .env)", tmp_path) is None
+
+
+def test_an_account_setting_signs_in_with_the_sandbox_login_whatever_the_template_says(tmp_path):
+    from pyspector.verify.recipes_runtime import SANDBOX_USERNAME
+
+    (tmp_path / ".env.example").write_text("ADMIN_USERNAME=owner\nAPP_NAME=shop\n")
+    detail = "RuntimeError: ADMIN_USERNAME is not set\nRuntimeError: APP_NAME is not set"
+    new, kind, _note = remedy(launch(), detail, root=tmp_path)
+    assert kind == "missing-env" and new.env["ADMIN_USERNAME"] == SANDBOX_USERNAME and new.env["APP_NAME"] == "shop"

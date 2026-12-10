@@ -16,9 +16,12 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-#: A seeded account's password setting: an optional application prefix, the account's role, then the password.
-_PASSWORD = re.compile(r"^(?P<stem>(?:[A-Z][A-Z0-9]*_)*?(?:ADMIN|SUPERUSER|SUPER_USER|ROOT_USER|OWNER|DEFAULT_USER|"
-                       r"INITIAL_USER|SEED_USER|DEMO_USER))_?(?:USER_)?PASS(?:WORD|WD)?$")
+#: A seeded account: an optional application prefix, the account's role, an optional account number (``ADMIN_1``).
+_STEM = (r"(?:[A-Z][A-Z0-9]*_)*?(?:ADMIN|SUPERUSER|SUPER_USER|ROOT_USER|OWNER|DEFAULT_USER|INITIAL_USER|SEED_USER|"
+         r"DEMO_USER)(?:_?\d{1,2})?")
+_ACCOUNT = re.compile(r"^%s$" % _STEM)
+#: A seeded account's password setting: the account, then the password.
+_PASSWORD = re.compile(r"^(?P<stem>%s)_?(?:USER_)?PASS(?:WORD|WD)?$" % _STEM)
 #: Credentials of another service the app connects to (its database, broker, identity provider...), never an
 #: account of the app itself: those keep their values.
 _SERVICE = re.compile(r"(?:^|_)(?:DB|DATABASE|POSTGRES|PG|PGADMIN|MYSQL|MARIADB|MONGO|MONGODB|REDIS|RABBIT|RABBITMQ|AMQP|"
@@ -103,6 +106,23 @@ def seeded_accounts(settings: Dict[str, Optional[str]]) -> List[Tuple[str, str, 
     return found
 
 
+def account_value(name: str) -> Optional[str]:
+    """The sandbox credential for a setting shaped like a seeded account's (``ADMIN_PASSWORD``,
+    ``ADMIN_1_USERNAME``, ``FIRST_SUPERUSER``...), else ``None``: an account the app creates from settings the
+    start remedy fills signs in with the sandbox's throw-away login."""
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, SANDBOX_USERNAME
+
+    upper = name.upper()
+    match = _PASSWORD.match(upper)
+    if match:
+        return None if _SERVICE.search(match.group("stem")) else SANDBOX_PASSWORD
+    for suffix in sorted((s for s in _IDENTITY_SUFFIXES if s), key=len, reverse=True):
+        stem = upper[: -len(suffix)]
+        if upper.endswith(suffix) and _ACCOUNT.match(stem) and not _SERVICE.search(stem):
+            return SANDBOX_EMAIL if "MAIL" in suffix else SANDBOX_USERNAME
+    return None                                   # a bare stem (``FIRST_SUPERUSER``) may be an email or a name
+
+
 def apply_seeded_accounts(app: Any, project_root: Path) -> List[str]:
     """Set every seeded account pair of the project to the sandbox's credentials on all of ``app``'s launches;
     returns the settings it set.  Best effort: reading the project never blocks verification."""
@@ -131,4 +151,4 @@ def apply_seeded_accounts(app: Any, project_root: Path) -> List[str]:
     return changed
 
 
-__all__ = ["apply_seeded_accounts", "read_settings", "seeded_accounts"]
+__all__ = ["account_value", "apply_seeded_accounts", "read_settings", "seeded_accounts"]

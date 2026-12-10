@@ -11,7 +11,7 @@ from pyspector.verify.adapters.base import RouteSpec
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, SANDBOX_USERNAME
 from pyspector.verify.sandbox.base import LaunchSpec
-from pyspector.verify.seed_accounts import apply_seeded_accounts, read_settings, seeded_accounts
+from pyspector.verify.seed_accounts import account_value, apply_seeded_accounts, read_settings, seeded_accounts
 from pyspector.verify.session import email_identity, login_steps
 from pyspector.findings.model import InputSpec
 
@@ -31,9 +31,20 @@ def write(root: Path, rel: str, text: str) -> None:
     # another service's credentials, a password without its identity, a token: nothing
     ({"DB_ADMIN_USER": "x", "DB_ADMIN_PASSWORD": "x", "KEYCLOAK_ADMIN": "x", "KEYCLOAK_ADMIN_PASSWORD": "x"}, []),
     ({"ADMIN_PASSWORD": "x", "ADMIN_TOKEN": "x"}, []),
+    # numbered accounts
+    ({"ADMIN_1_USERNAME": None, "ADMIN_1_PASSWORD": None}, [("ADMIN_1_USERNAME", "ADMIN_1_PASSWORD", False)]),
 ])
 def test_seeded_account_pairs(settings, expected):
     assert seeded_accounts(settings) == expected
+
+
+def test_a_setting_shaped_like_a_seeded_accounts_gets_the_sandbox_credential():
+    assert account_value("ADMIN_PASSWORD") == account_value("ADMIN_2_PASSWORD") == SANDBOX_PASSWORD
+    assert account_value("ADMIN_1_USERNAME") == account_value("SUPERUSER_LOGIN") == SANDBOX_USERNAME
+    assert account_value("DEFAULT_USER_EMAIL") == SANDBOX_EMAIL
+    # another service's credential, a secret that is no login, and a bare identity that may be a name or an email
+    assert account_value("DB_ADMIN_PASSWORD") is None and account_value("ADMIN_TOKEN") is None
+    assert account_value("FIRST_SUPERUSER") is None
 
 
 def test_settings_are_read_from_code_settings_classes_and_env_templates(tmp_path):
