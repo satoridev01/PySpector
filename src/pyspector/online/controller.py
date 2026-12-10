@@ -426,6 +426,13 @@ class OnlineController:
                     signal.signal(signum, handler)
                 except (ValueError, OSError):
                     pass
+            if not opts.local_only:
+                # the pass is over: its work images go with it (an image another live run still uses stays)
+                from pyspector.verify.sandbox.image import remove_work_images
+
+                removed = remove_work_images()
+                if events is not None and removed:
+                    events.emit("docker.images.removed", count=len(removed))
             if events is not None:
                 events.close()
             run_dir.lock.release()

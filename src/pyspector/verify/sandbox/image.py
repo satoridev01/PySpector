@@ -46,6 +46,44 @@ from pyspector.verify.sandbox.network import DockerCLI, DockerError, label_args
 DEFAULT_PYTHON = "3.12"
 ORACLE_BASE_PYTHON = "3.12"
 APP_UID = 10001
+#: Work images: what a run builds (or reuses) to do its work - the project, probe, service, oracle and browser
+#: images.  They are removed when the run exits (``remove_work_images``); official base images it pulls stay.
+WORK_IMAGE_REPOS = ("pyspector-verify", "pyspector-probe", "pyspector-svc", "pyspector-oracle", "pyspector-browser")
+_WORK_IMAGES: set = set()
+_WORK_LOCK = __import__("threading").Lock()
+_WORK_ATEXIT = [False]
+
+
+def note_work_image(tag: str) -> str:
+    """Record ``tag`` as one of this process's work images (removed at exit); returns it."""
+    if isinstance(tag, str) and tag.split(":", 1)[0] in WORK_IMAGE_REPOS:
+        with _WORK_LOCK:
+            _WORK_IMAGES.add(tag)
+            if not _WORK_ATEXIT[0]:
+                __import__("atexit").register(remove_work_images)
+                _WORK_ATEXIT[0] = True
+    return tag
+
+
+def remove_work_images(docker: str = "docker") -> List[str]:
+    """Remove every work image this process recorded (``docker rmi`` without force: an image a container still uses
+    - another run's live sandbox - stays) and forget them.  Returns the tags that were removed."""
+    import subprocess as _subprocess
+
+    with _WORK_LOCK:
+        tags = sorted(_WORK_IMAGES)
+        _WORK_IMAGES.clear()
+    removed: List[str] = []
+    for start in range(0, len(tags), 20):
+        batch = tags[start:start + 20]
+        try:
+            res = _subprocess.run([docker, "rmi"] + batch, capture_output=True, text=True, timeout=300, check=False)
+        except (OSError, _subprocess.SubprocessError):
+            continue
+        removed.extend(t for t in batch if ("Untagged: %s" % t) in (res.stdout or ""))
+    return removed
+
+
 VERIFY_REPO = "pyspector-verify"
 ORACLE_REPO = "pyspector-oracle"
 PROBE_REPO = "pyspector-probe"
@@ -458,13 +496,13 @@ def ensure_project_image(
     with image_lock(tag, cancelled=cancelled):
         if image_exists(cli, tag, cancelled):
             events.emit("sandbox.image.cached", tag=tag)
-            return ImageInfo(tag, digest, base, True)
+            return ImageInfo(note_work_image(tag), digest, base, True)
         started = time.monotonic()
         with events.phase("sandbox.image.build", tag=tag, base=base):
             build_image(cli, tag, context_dir,
                         label_args("verify-image", run_id, {"pyspector.hash": digest}),
                         limits.build_timeout_s, markers, events=events, kind="project", cancelled=cancelled)
-        return ImageInfo(tag, digest, base, False, time.monotonic() - started)
+        return ImageInfo(note_work_image(tag), digest, base, False, time.monotonic() - started)
 
 
 def oracle_sources() -> Dict[str, bytes]:
@@ -499,7 +537,7 @@ def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, wor
     tag = "%s:%s" % (ORACLE_REPO, digest[:20])
     with image_lock(tag, cancelled=cancelled):
         if image_exists(cli, tag, cancelled):
-            return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, True)
+            return ImageInfo(note_work_image(tag), digest, "python:%s-slim" % ORACLE_BASE_PYTHON, True)
         ctx = workdir / "oracle-context"
         (ctx / "oracle").mkdir(parents=True, exist_ok=True)
         for name, data in sources.items():
@@ -509,7 +547,8 @@ def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, wor
         with events.phase("sandbox.oracle_image.build", tag=tag):
             build_image(cli, tag, ctx, label_args("oracle-image", run_id, {"pyspector.hash": digest}),
                         limits.build_timeout_s, events=events, kind="oracle", cancelled=cancelled)
-        return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False, time.monotonic() - started)
+        return ImageInfo(note_work_image(tag), digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False,
+                         time.monotonic() - started)
 
 
 def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: str, limits: ResourceLimits,
@@ -535,7 +574,7 @@ def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: st
     with events.phase("sandbox.probe_image.build", tag=tag):
         build_image(cli, tag, ctx, label_args("probe-image", run_id), limits.build_timeout_s,
                     slots=_AUX_BUILD_SLOTS, events=events, kind="probe", cancelled=cancelled)
-    return tag
+    return note_work_image(tag)
 
 
 def remove_probe_image(cli: DockerCLI, tag: str) -> bool:

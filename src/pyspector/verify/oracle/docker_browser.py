@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.oracle.browser import BrowserOracle, BrowserResult
 from pyspector.verify.sandbox.base import VerificationCancelled
-from pyspector.verify.sandbox.image import build_image, image_lock
+from pyspector.verify.sandbox.image import build_image, image_lock, note_work_image
 
 PLAYWRIGHT_VERSION = "1.49.1"
 BROWSER_BASE_IMAGE = "mcr.microsoft.com/playwright/python:v%s-noble" % PLAYWRIGHT_VERSION
@@ -92,7 +92,7 @@ def ensure_browser_image(cli: Any, labels: Sequence[str] = (), events: Optional[
         cancel_kw = {"cancelled": cancelled} if cancelled is not None else {}
         if cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False,
                    **cancel_kw).returncode == 0:
-            return tag
+            return note_work_image(tag)
         with tempfile.TemporaryDirectory(prefix="pyspector-browser-") as tmp:
             root = Path(tmp)
             for name, text in files.items():
@@ -103,7 +103,7 @@ def ensure_browser_image(cli: Any, labels: Sequence[str] = (), events: Optional[
             with events.phase("sandbox.browser_image.build", tag=tag):
                 build_image(cli, tag, root, list(labels), 1800, events=events, kind="browser",
                             cancelled=cancelled)
-    return tag
+    return note_work_image(tag)
 
 
 def browser_run_args(name: str, network: str, image: str, labels: Sequence[str]) -> list:

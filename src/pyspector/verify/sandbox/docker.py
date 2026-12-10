@@ -69,6 +69,7 @@ from pyspector.verify.sandbox.image import (
     ensure_project_image,
     image_exists,
     image_lock,
+    note_work_image,
     runtime_base_image,
     base_image_digest,
     remove_probe_image,
@@ -367,7 +368,7 @@ class DockerPreparedApp(PreparedApp):
             if not image_exists(self.cli, tag, self.cancelled):
                 build_image(self.cli, tag, context, label_args("svc", self.run_id), 600,
                             events=self.events, kind="service", cancelled=self.cancelled)
-        return tag
+        return note_work_image(tag)
 
     def environment(self) -> Dict[str, str]:
         env = {"runtime": "docker", "base_image": runtime_base_image(self.launch)}
