@@ -1552,6 +1552,10 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     bundles_dir = repo_dir / "peer-reviews"
     if bundle_namespace:
         bundles_dir /= bundle_namespace
+    else:
+        # this processing's first review: what an interrupted earlier attempt staged here is stale, and a bundle is
+        # never staged over another ("File exists" failed the review of a repository resumed after a hot swap)
+        shutil.rmtree(bundles_dir, ignore_errors=True)
     summary = review_report(document, subject=checkout, repository=name, revision=result.revision or "unknown",
                             config=ctx.options.peer_review_config(), reviewer=reviewer,
                             cache=ReviewCache(ctx.run_dir.root / "peer-reviews.json"),

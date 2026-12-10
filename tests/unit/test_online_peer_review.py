@@ -510,3 +510,32 @@ def test_concurrent_workers_with_their_own_stores_do_not_lose_precedents(tmp_pat
         thread.join()
     stored = json.loads(path.read_text())
     assert len(stored) == 40 and not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_repository_processed_again_is_reviewed_over_its_interrupted_attempts_bundles(checkout, tmp_path):
+    # a hot swap stopped a repository after its first review; processed again, its review failed with
+    # "cannot stage the evidence: [Errno 17] File exists: .../peer-reviews/4-283152fd6384b28b"
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from pyspector.online.pipeline import _peer_review
+    from pyspector.online.report import RepoResult
+
+    def reviewer(bundle):
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 2.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    repo_dir = tmp_path / "repo"
+    stale = repo_dir / "peer-reviews" / "1-fp-1"
+    stale.mkdir(parents=True)
+    (stale / "prompt.md").write_text("the interrupted attempt's prompt\n")
+    (repo_dir / "peer-reviews" / "fix-retry-1" / "1-fp-1").mkdir(parents=True)
+    report = repo_dir / "report.json"
+    report.write_text(json.dumps({"issues": [finding(checkout)]}))
+    ctx = SimpleNamespace(options=SimpleNamespace(reviewer=lambda: reviewer, peer_review_config=PeerReviewConfig),
+                          run_dir=SimpleNamespace(root=tmp_path), cancelled=threading.Event().is_set)
+    result = RepoResult(repo="o/r", revision=REV, verified=1)
+    reviewed = _peer_review(ctx, repo_dir, checkout, "o/r", result, report)
+    assert result.peer_review == {"publish_fixed": 1} and reviewed is not None and len(reviewed[1]) == 1
+    assert (stale / "evidence.json").is_file() and not (repo_dir / "peer-reviews" / "fix-retry-1").exists()
