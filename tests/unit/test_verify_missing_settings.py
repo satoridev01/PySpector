@@ -374,3 +374,29 @@ def test_a_key_the_crypto_library_refuses_gets_a_valid_fernet_key(tmp_path):
     import base64
 
     assert list(found) == ["VAULT_KEY"] and len(base64.urlsafe_b64decode(found["VAULT_KEY"][2:])) == 32
+
+
+def test_a_complex_setting_is_given_as_json(tmp_path):
+    (tmp_path / "svc").mkdir()
+    (tmp_path / "svc" / "settings.py").write_text(
+        "from pydantic_settings import BaseSettings\n\n\nclass Settings(BaseSettings):\n"
+        "    cors_origins: list[str] = []\n    extra_headers: dict[str, str] = {}\n")
+    launch = LaunchSpec(command=["uvicorn", "main:app"], workdir="svc",
+                        env={"CORS_ORIGINS": "http://a.example, http://b.example"})
+    detail = 'pydantic_settings.exceptions.SettingsError: error parsing value for field "%s" from source "EnvSettingsSource"'
+    new, kind, _note = remedy(launch, detail % "cors_origins", root=tmp_path)
+    assert kind == "settings-json" and new.env["CORS_ORIGINS"] == '["http://a.example", "http://b.example"]'
+    new, kind, _note = remedy(launch, detail % "extra_headers", root=tmp_path)
+    assert new.env["EXTRA_HEADERS"] == "{}"
+    assert remedy(new, detail % "extra_headers", root=tmp_path) is None or \
+        remedy(new, detail % "extra_headers", root=tmp_path)[1] != "settings-json"   # already JSON: not offered again
+
+
+def test_a_directory_the_app_serves_but_the_repository_lacks_is_mounted_empty(tmp_path):
+    launch = LaunchSpec(command=["uvicorn", "main:app"], workdir="backend")
+    new, kind, _note = remedy(launch, "RuntimeError: Directory './api/static/' does not exist", root=tmp_path)
+    assert kind == "missing-dir" and new.writable_dirs == ["backend/api/static"]
+    new, _kind, _note = remedy(launch, "RuntimeError: Directory '/app/backend/../web/dist' does not exist", root=tmp_path)
+    assert new.writable_dirs == ["web/dist"]
+    assert remedy(launch, "RuntimeError: Directory '/srv/elsewhere' does not exist", root=tmp_path) is None or \
+        remedy(launch, "RuntimeError: Directory '/srv/elsewhere' does not exist", root=tmp_path)[1] != "missing-dir"

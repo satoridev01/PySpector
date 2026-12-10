@@ -498,12 +498,80 @@ def project_module_missing(detail: str, root: Optional[Path] = None) -> bool:
                                                               skip_root=True) is not None)
 
 
+#: A directory the app serves that the repository does not ship (Starlette's ``StaticFiles`` checks it at startup:
+#: a frontend build output, a generated assets folder).
+_MISSING_DIR = re.compile(r"RuntimeError: Directory '([^'\n]{1,200})' does not exist")
+#: pydantic-settings reads a complex field (a list, a dict) from the environment as JSON.
+_SETTINGS_PARSE = re.compile(r'SettingsError: error parsing value for field "([A-Za-z_][A-Za-z0-9_]{0,80})" from source')
+
+
+def missing_dir_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app refuses to start without a directory it serves and the repository does not ship: it is mounted empty
+    (inside the project)."""
+    workdir = safe_relative(launch.workdir)
+    for path in reversed(_MISSING_DIR.findall(detail or "")):
+        if path.startswith("/app/"):
+            joined = posixpath.normpath(path[len("/app/"):])
+        elif path.startswith("/"):
+            continue
+        else:
+            joined = posixpath.normpath(posixpath.join(workdir, path)) if workdir != "." else posixpath.normpath(path)
+        if joined.startswith("..") or joined in (".", ""):
+            continue
+        try:
+            rel = safe_relative(joined)
+        except ValueError:
+            continue
+        if rel in launch.writable_dirs or rel in launch.seeded_dirs:
+            continue
+        new = replace(launch, writable_dirs=list(launch.writable_dirs) + [rel])
+        return new, "missing-dir", "start: the app serves %s, which the repository does not ship; mounted it empty" % rel
+    return None
+
+
+def settings_json_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """A list or dict setting pydantic-settings could not parse (it reads them as JSON): the value given as JSON - the
+    items of a comma-separated value, else the empty value of its declared type."""
+    import json as _json
+
+    names = _SETTINGS_PARSE.findall(detail or "")
+    if not names:
+        return None
+    env = dict(launch.env)
+    changed: List[str] = []
+    templates = _template_values(root, launch.workdir)
+    for field in dict.fromkeys(names):
+        name = (_env_prefix(root) + field).upper()
+        current = env.get(name) or templates.get(name) or env.get(field) or ""
+        kind = (_annotation(root, field) or _annotation(root, field.lower()) or "").replace(" ", "").lower()
+        try:
+            _json.loads(current)
+            continue                                   # already JSON: the failure is about something else
+        except ValueError:
+            pass
+        if kind.startswith(("dict", "mapping", "optional[dict", "optional[mapping")):
+            value = "{}"
+        else:
+            items = [item.strip() for item in current.split(",") if item.strip()]
+            value = _json.dumps(items)
+        if env.get(name) != value:
+            env[name] = value
+            changed.append(name)
+    if not changed:
+        return None
+    return (replace(launch, env=env), "settings-json",
+            "start: pydantic-settings reads %s as JSON; gave the value as JSON" % ", ".join(changed))
+
+
 def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False,
            reason: str = ""
            ) -> Optional[Tuple[LaunchSpec, str, str]]:
     """``(new launch, kind, note)`` for the first remedy ``detail`` calls for, or ``None``.  ``kind`` is
     ``writable-dir``, ``build-tools``, ``install-project``, ``strong-secret``, ``missing-env`` or ``index-retry``; ``index_retried`` says the one index retry was used."""
     text = detail or ""
+    for found_remedy in (missing_dir_remedy(launch, text), settings_json_remedy(launch, text, root)):
+        if found_remedy is not None:
+            return found_remedy
     for path in reversed(_READ_ONLY.findall(text)):
         found = _writable_rel(path, root, launch.workdir)
         if found is None:
