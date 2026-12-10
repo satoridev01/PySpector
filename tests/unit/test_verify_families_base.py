@@ -299,6 +299,26 @@ def test_auth_endpoints_are_judged_by_their_most_specific_segment(paths, login, 
         login, register)
 
 
+def test_sign_in_bodies_carry_every_field_the_route_requires_under_the_apps_own_names():
+    # the runs' FastAPI apps answered 422 "Field required" for contrasena, loginName, userId: the body only carried the
+    # fields whose names were recognised
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, _credentials_request
+
+    def route(path, *fields):
+        r = FakeRoute(path=path, params=[InputSpec(name=n, location="json", required=True, type_hint="str")
+                                         for n in fields])
+        r.body_kind = "json"
+        return r
+
+    login = _credentials_request(route("/api/v1/auth/login", "email", "contrasena"), registering=False)
+    assert login.json["email"] == SANDBOX_EMAIL and login.json["contrasena"] == SANDBOX_PASSWORD
+    register = _credentials_request(route("/api/auth/register", "loginName", "password"), registering=True)
+    signin = _credentials_request(route("/api/auth/login", "userId", "password"), registering=False)
+    assert register.json["loginName"] == signin.json["userId"]          # the same account on both requests
+    optional = FakeRoute(path="/auth/login", params=[InputSpec(name="nota", location="form", required=False)])
+    assert "nota" not in _credentials_request(optional, registering=False).form
+
+
 def test_discover_auth_endpoints_refuses_when_none_found():
     app = FakeApp([FakeRoute(path="/users/<id>", methods=["POST"])])
     login, register = discover_auth_endpoints(app)

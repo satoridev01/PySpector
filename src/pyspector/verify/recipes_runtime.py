@@ -506,8 +506,17 @@ def discover_auth_endpoints(app: "AppModel") -> Tuple[Optional["RouteSpec"], Opt
     return login, register
 
 
+def _account_value(spec: InputSpec) -> str:
+    """The value of a field a registration or login route requires under a name of its own (``contrasena``,
+    ``loginName``, ``userId``): a typed value for numbers and flags, else the sandbox password, the same for every
+    such field, so registration and login agree on the account whichever field holds the secret."""
+    match = re.search(r"\b(int|integer|float|number|bool|boolean)\b", (spec.type_hint or "").lower())
+    return _TYPE_VALUES[match.group(1)] if match else SANDBOX_PASSWORD
+
+
 def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpec:
-    names = [p.name for p in route.params if p.location in ("json", "form", "body", "query")]
+    declared = [p for p in route.params if p.location in ("json", "form", "body", "query")]
+    names = [p.name for p in declared]
     fields: Dict[str, str] = {}
     for name in names:
         low = name.lower()
@@ -517,6 +526,11 @@ def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpe
             fields[name] = SANDBOX_EMAIL
         elif low in ("username", "user", "login", "name", "uname", "handle"):
             fields[name] = SANDBOX_USERNAME
+    for spec in declared:
+        # the other fields the route requires: left out, the app refuses the request as incomplete (FastAPI's 422
+        # "Field required" on contrasena, correo, loginName, userId, nombre in the runs)
+        if spec.required and spec.name not in fields and "/" not in spec.name:
+            fields[spec.name] = _account_value(spec)
     if not any("pass" in n.lower() for n in fields):
         fields["password"] = SANDBOX_PASSWORD
     if not any(n.lower() in ("username", "user", "login", "name", "uname", "handle", "email") or "email" in n.lower()
