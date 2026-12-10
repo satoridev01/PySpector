@@ -183,6 +183,14 @@ def _kill_group(proc: "subprocess.Popen[bytes]", grace_s: float = 3.0) -> None:
         pass
 
 
+def host_python() -> str:
+    """The Python interpreter that runs a project's code on this host: this interpreter, or, in the standalone
+    binary (whose ``sys.executable`` is the binary itself, so ``-m venv`` would run PySpector), the system's."""
+    if not getattr(sys, "frozen", False) and sys.executable:
+        return sys.executable
+    return shutil.which("python3") or shutil.which("python") or "python3"
+
+
 class LocalSandbox(Sandbox):
     kind = "local"
 
@@ -198,7 +206,7 @@ class LocalSandbox(Sandbox):
         """``python``: interpreter for the app (default: this interpreter; with ``install_deps`` it
         creates the venv).  ``install_env``: extra variables for dependency installs only (e.g.
         ``PIP_INDEX_URL``/proxy settings) - the host env is otherwise never forwarded."""
-        self.python = python or sys.executable
+        self.python = python or host_python()
         self.install_deps = install_deps
         self.allow_unsafe = allow_unsafe
         self.work_root = work_root

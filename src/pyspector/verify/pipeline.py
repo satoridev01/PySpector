@@ -692,7 +692,9 @@ def _tests_runner(options: PipelineOptions, vopts: VerifyOptions, runtime: Optio
         return TestsRunner(DockerCommandExecutor(vopts.limits, events, work_root=vopts.work_root,
                                                  cancelled=vopts.cancelled), python="python",
                            timeout_s=options.tests_timeout_s)
-    return TestsRunner(HostExecutor(allow_host=vopts.allow_unsafe_local), python=vopts.python or sys.executable,
+    from pyspector.verify.sandbox.local import host_python
+
+    return TestsRunner(HostExecutor(allow_host=vopts.allow_unsafe_local), python=vopts.python or host_python(),
                        timeout_s=options.tests_timeout_s)
 
 

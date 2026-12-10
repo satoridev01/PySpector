@@ -381,3 +381,18 @@ def test_disposable_env_var_or_dockerenv_enables_local(project: Path, tmp_path: 
     assert sandbox_base.require_disposable() is True
     with LocalSandbox(python=sys.executable, install_deps=False).prepare(project, launch()) as prepared:
         assert prepared.work.exists()
+
+
+
+def test_the_standalone_binary_creates_venvs_with_the_systems_python(monkeypatch):
+    """In the standalone binary sys.executable is PySpector itself: ``<it> -m venv`` printed PySpector's usage and
+    every finding of a scan ended "build-failed: venv creation failed".  The app's interpreter is the system's."""
+    import shutil as _shutil
+
+    from pyspector.verify.sandbox import local as local_module
+
+    assert local_module.host_python() == sys.executable                     # a normal install: this interpreter
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", "/opt/pyspector/bin/pyspector")
+    monkeypatch.setattr(_shutil, "which", lambda name: "/usr/bin/python3" if name == "python3" else None)
+    assert local_module.host_python() == "/usr/bin/python3"

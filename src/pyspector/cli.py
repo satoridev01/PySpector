@@ -765,6 +765,9 @@ def _build_verify_config(
               help="Enable or disable the rotating contact message shown below the "
                    "banner (--msg=True / --msg=False). The setting persists across "
                    "future runs until changed again, so it only needs to be set once.")
+@click.option('--json', 'json_only', is_flag=True, default=False,
+              help="Write only the JSON report to stdout (as -f json, without the banner or messages), for "
+                   "tools that read the output.")
 @click.option('--verify', 'verify_mode', is_flag=False, flag_value='strict', default=None,
               type=click.Choice(list(_VERIFY_MODES), case_sensitive=False), metavar='[strict|lenient]',
               help="Verify findings by exploiting them in an isolated sandbox. Bare --verify means "
@@ -828,6 +831,7 @@ def run_scan_command(
     show_stats:       bool,
     debug:            bool,
     show_msg:         Optional[bool],
+    json_only:        bool,
     verify_mode:      Optional[str],
     fix:              bool,
     runtime:          Optional[str],
@@ -856,8 +860,11 @@ def run_scan_command(
     exit_code = 0
 
 
-    _print_banner()
-    handle_msg_flag(show_msg)
+    if json_only:
+        report_format = "json"               # stdout carries the report alone: the reader parses all of it
+    else:
+        _print_banner()
+        handle_msg_flag(show_msg)
 
     # --- Wizard Mode ---
     if wizard:
