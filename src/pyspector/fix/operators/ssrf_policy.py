@@ -210,9 +210,9 @@ PINNED_SOURCE = r'''def _public_http():
 
     The URL and every redirect target must be http(s) without credentials and resolve only to public addresses
     (not loopback, private, link-local or cloud metadata, reserved or multicast, also inside an IPv6 form); each
-    connection then goes to the very address that was checked, so DNS rebinding cannot swap in an internal one.
-    TLS still verifies the host name.  A refused destination raises ``ValueError``.  The session closes after its
-    request.
+    connection then goes to an address that was checked, so DNS rebinding cannot swap in an internal one, trying
+    them in the resolver's order as requests does when one cannot be reached.  TLS still verifies the host name.
+    A refused destination raises ``ValueError``.  The session closes after its request.
     """
     import ipaddress
     import socket
@@ -222,6 +222,7 @@ PINNED_SOURCE = r'''def _public_http():
     from requests.adapters import HTTPAdapter
     from urllib3.connection import HTTPConnection, HTTPSConnection
     from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.exceptions import ConnectTimeoutError
 
     def public(address):
         ip = ipaddress.ip_address(address.split("%", 1)[0])
@@ -239,7 +240,7 @@ PINNED_SOURCE = r'''def _public_http():
             raise ValueError("outbound host cannot be resolved")
         if not infos or not all(public(str(info[4][0])) for info in infos):
             raise ValueError("outbound host resolves to a non-public address")
-        return str(infos[0][4][0])
+        return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
     def check(url):
         text = str(url)
@@ -255,8 +256,15 @@ PINNED_SOURCE = r'''def _public_http():
 
     def connect(connection, base):
         host = connection._dns_host
-        connection._dns_host = resolve(host, connection.port)
+        addresses = resolve(host, connection.port)
         try:
+            for address in addresses[:-1]:
+                connection._dns_host = address
+                try:
+                    return base._new_conn(connection)
+                except ConnectTimeoutError:        # refused too: the next checked address, as requests does
+                    pass
+            connection._dns_host = addresses[-1]
             return base._new_conn(connection)
         finally:
             connection._dns_host = host

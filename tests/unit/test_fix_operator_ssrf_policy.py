@@ -1413,6 +1413,37 @@ def test_https_pinning_keeps_the_host_name_for_tls(monkeypatch):
     assert seen == [("socket", "Https", "93.184.216.34"), ("tls", "secure.example")]
 
 
+def test_a_checked_address_that_cannot_be_reached_gives_way_to_the_next(monkeypatch):
+    """example.com answered two IPv6 and two IPv4 addresses and its first one timed out now and then: requests itself
+    moved on to the next address, so the pinned connection must too, or normal use breaks after the fix."""
+    import urllib3.connection
+    from urllib3.exceptions import ConnectTimeoutError
+
+    tried = []
+
+    class Reached(Exception):
+        pass
+
+    def fake_socket(connection):                       # no network: the first address times out, the next answers
+        tried.append(connection._dns_host)
+        if len(tried) == 1:
+            raise ConnectTimeoutError(connection, "Connection to example.com timed out. (connect timeout=3)")
+        raise Reached()
+
+    answers = ["2606:4700:10::ac42:93f3", "2606:4700:10::6814:179a", "104.20.23.154", "172.66.147.243"]
+
+    def resolve(host, port, *args, **kwargs):
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0))
+                for ip in answers]
+
+    monkeypatch.setattr(urllib3.connection.HTTPConnection, "_new_conn", fake_socket)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    _original, patched = pair("requests")
+    with pytest.raises(Reached):
+        patched["run"]("http://example.com/")
+    assert tried == answers[:2]                        # the second checked address, not a failure of normal use
+
+
 def test_pinned_api_keeps_the_requests_signatures_and_defaults(net):
     ns = load("import requests\n\n\n" + SAFE + "\n\n" + PINNED)
     api = ns["_public_http"]()
