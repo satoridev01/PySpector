@@ -143,6 +143,15 @@ _SCALAR_VALUE = {"integer": "1", "number": "1.0", "boolean": "false"}
 _UNINTERPOLATED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n[^\n]*input_value='\$\{([A-Za-z_][A-Za-z0-9_]*)"
                              r"(?::?-([^}']*))?\}'", re.M)
 _PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required", re.M | re.I)
+#: A value the app refuses as too short (a field constraint, or a validator naming the setting in its message), and
+#: a key that must have a fixed format: the setting gets a value long enough / of that format.
+_TOO_SHORT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+(?:String|Value) should have at least (\d{1,4}) characters",
+                        re.M)
+_AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must|should|needs to|has to|debe|deve|muss|doit)\b[^\n]{0,60}?"
+                       r"(?i:at least|al menos|pelo menos|mindestens|au moins|a minimum of)\s+(\d{1,4})\s*"
+                       r"(?i:characters|chars|caracteres|zeichen|caract\u00e8res|bytes|letters)")
+_FERNET = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must be|should be|is not|isn't|debe ser|n'est pas)\b[^\n]{0,40}?"
+                     r"(?i:fernet)")
 _NOT_SET = re.compile(
     r"(?:setting|set|provide|define|export) (?:the )?[`'\"]?([A-Z][A-Z0-9_]{2,80})[`'\"]? (?:environment|env) "
     r"var(?:iable)?|"
@@ -258,6 +267,29 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
     return "pyspector"
 
 
+#: Values generated for a setting, kept for the process: a retry offers the same value, so a remedy that did not
+#: satisfy the app is not offered again as if it were new.
+_GENERATED: Dict[Tuple[str, str], str] = {}
+
+
+def long_value(minimum: int, name: str = "") -> str:
+    """A random value of at least ``minimum`` characters (and never fewer than 64), stable per setting name."""
+    key = (name, "long:%d" % int(minimum))
+    if key not in _GENERATED or not name:
+        _GENERATED[key] = secrets.token_hex(max(32, (int(minimum) + 1) // 2 + 8))
+    return _GENERATED[key]
+
+
+def fernet_key(name: str = "") -> str:
+    """A valid Fernet key (32 random bytes, URL-safe base64), stable per setting name."""
+    import base64
+
+    key = (name, "fernet")
+    if key not in _GENERATED or not name:
+        _GENERATED[key] = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+    return _GENERATED[key]
+
+
 def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool, Optional[str]]]:
     """``(name, parsed as a literal, declared type)`` of each setting ``detail`` says the app requires."""
     found: Dict[str, Tuple[bool, Optional[str]]] = {}
@@ -282,12 +314,21 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             if prefix is None:
                 prefix = _env_prefix(root)
             overrides[(prefix + field).upper()] = allowed
+        for field, minimum in _TOO_SHORT.findall(match.group(3)):
+            if prefix is None:
+                prefix = _env_prefix(root)
+            name = (prefix + field).upper()
+            overrides[name] = long_value(int(minimum), name)
         for field, _var, default in _UNINTERPOLATED.findall(match.group(3)):
             # the repository's .env is written for Docker Compose (``X=${APP_X:-dev}``) and pydantic reads it
             # literally; the environment wins over the file, so the field gets the expression's default
             if prefix is None:
                 prefix = _env_prefix(root)
             defaults[(prefix + field).upper()] = default
+    for name, minimum in _AT_LEAST.findall(text):
+        overrides[name] = long_value(int(minimum), name)
+    for name in _FERNET.findall(text):
+        overrides[name] = fernet_key(name)
     for match in _NOT_SET.finditer(text):
         name = next((g for g in match.groups() if g), None)
         if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):

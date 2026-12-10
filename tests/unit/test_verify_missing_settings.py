@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from pyspector.verify.sandbox.base import LaunchSpec
 from pyspector.verify.start_remedies import missing_settings, remedy, test_value as value_for
 
@@ -339,3 +341,24 @@ def test_numpy_abi_mismatches_and_suggested_extras():
     assert kind == "suggested-install" and ["pip", "install", "pydantic[email]"] in new.install_commands
     assert remedy(launch(), '#12 4.2 ERROR: failed to solve: process "pip install x" failed',
                   reason="dependency-install-failed") is None or True
+
+
+# ---- values the app refuses as too short or in the wrong format ------------------------------------------------
+
+@pytest.mark.parametrize("detail,name,check", [
+    ("pydantic_core._pydantic_core.ValidationError: 2 validation errors for Settings\nsecret_key\n  String should "
+     "have at least 32 characters [type=string_too_short, input_value='x', input_type=str]\n    For further "
+     "information visit https://errors.pydantic.dev/2.14/v/string_too_short\n", "SECRET_KEY", lambda v: len(v) >= 32),
+    ("pydantic_core._pydantic_core.ValidationError: 1 validation error for Settings\n  Value error, VAULT_KEY debe "
+     "tener al menos 48 caracteres en produccion. [type=value_error]\n", "VAULT_KEY", lambda v: len(v) >= 48),
+    ("pydantic_core._pydantic_core.ValidationError: 1 validation error for Settings\n  Value error, MODE=production: "
+     "SIGNING_KEY must be at least 40 characters [type=value_error]\n", "SIGNING_KEY", lambda v: len(v) >= 40),
+    ("pydantic_core._pydantic_core.ValidationError: 1 validation error for Settings\n  Value error, FIELD_KEY must be "
+     "a Fernet key (urlsafe base64, 32 bytes) [type=value_error]\n", "FIELD_KEY",
+     lambda v: len(__import__("base64").urlsafe_b64decode(v)) == 32),
+])
+def test_a_value_the_app_refuses_is_replaced_by_one_it_accepts(detail, name, check):
+    found = {n: kind for n, _literal, kind in missing_settings(detail, None)}
+    assert list(found) == [name] and found[name].startswith("=!") and check(found[name][2:])
+    again = {n: kind for n, _literal, kind in missing_settings(detail, None)}
+    assert again == found                         # the same value on a retry: a remedy that did not help is not new
