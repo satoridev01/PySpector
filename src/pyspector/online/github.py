@@ -89,10 +89,12 @@ class HttpResponse:
 
 
 class HttpClient(Protocol):
-    """Minimal transport: ``get`` returns a response for any HTTP status and raises ``OSError`` for
+    """Minimal transport: ``get``/``post`` return a response for any HTTP status and raise ``OSError`` for
     transport failures."""
 
     def get(self, url: str, headers: Mapping[str, str], timeout: float) -> HttpResponse: ...
+
+    def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse: ...
 
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -121,9 +123,15 @@ class UrllibClient:
     """Default transport (only used for real runs)."""
 
     def get(self, url: str, headers: Mapping[str, str], timeout: float) -> HttpResponse:
-        if not url.startswith("https://"):
+        return self._send(urllib.request.Request(url, headers=dict(headers)), timeout)
+
+    def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        return self._send(urllib.request.Request(url, data=body, headers=dict(headers), method="POST"), timeout)
+
+    @staticmethod
+    def _send(request: urllib.request.Request, timeout: float) -> HttpResponse:
+        if not request.full_url.startswith("https://"):
             raise OSError("refusing non-https URL")
-        request = urllib.request.Request(url, headers=dict(headers))
         try:
             with _OPENER.open(request, timeout=timeout) as resp:  # noqa: S310 - https enforced above
                 return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
@@ -155,8 +163,14 @@ class RateLimitExceeded(GitHubError):
         self.wait = wait
 
 
+def _graphql_rate_limited(answer: Any) -> bool:
+    return isinstance(answer, dict) and any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED"
+                                            for e in answer.get("errors") or [])
+
+
 class GitHubClient:
-    """GET-only REST client with pacing, rate-limit waits and retries.  ``sleep``/``clock`` are injectable."""
+    """Read-only client (REST GETs and GraphQL queries) with pacing, rate-limit waits and retries.  ``sleep``/``clock``
+    are injectable."""
 
     def __init__(self, http: Optional[HttpClient] = None, *, token: Optional[str] = None,
                  api_url: str = API_URL, sleep: Callable[[float], None] = time.sleep,
@@ -168,8 +182,8 @@ class GitHubClient:
         self.api_url = api_url.rstrip("/")
         self.sleep = sleep
         self.clock = clock
-        self.intervals = {"search": search_interval, "core": core_interval}
-        self._next_ok = {"search": 0.0, "core": 0.0}
+        self.intervals = {"search": search_interval, "core": core_interval, "graphql": core_interval}
+        self._next_ok = {"search": 0.0, "core": 0.0, "graphql": 0.0}
         self.max_wait = max_wait
         self.retries = retries
         self.timeout = timeout
@@ -204,6 +218,23 @@ class GitHubClient:
         url = self.api_url + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
+        return self._request(path, lambda: self.http.get(url, self._headers(), self.timeout), bucket)
+
+    def graphql(self, query: str, variables: Mapping[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """POST a GraphQL ``query`` -> ``(data, errors)``: GitHub answers a query whose parts failed (a repository
+        that does not exist) with the data of the others and one error per failed part.  Raises ``GitHubError``
+        when GitHub answers no data (an invalid query, a missing token) and when retries are exhausted."""
+        body = json.dumps({"query": query, "variables": dict(variables)}).encode("utf-8")
+        answer = self._request("/graphql", lambda: self.http.post(self.api_url + "/graphql", self._headers(), body,
+                                                                  self.timeout), "graphql")
+        data = answer.get("data") if isinstance(answer, dict) else None
+        errors = [e for e in (answer.get("errors") or []) if isinstance(e, dict)] if isinstance(answer, dict) else []
+        if not isinstance(data, dict):
+            raise GitHubError("GitHub GraphQL answered no data (%s)" % "; ".join(
+                redact(str(e.get("message") or e.get("type") or ""), self._token)[:200] for e in errors[:3]))
+        return data, errors
+
+    def _request(self, path: str, send: Callable[[], HttpResponse], bucket: str) -> Any:
         last = "no attempt"
         for attempt in range(self.retries):
             if self.should_stop():
@@ -213,16 +244,22 @@ class GitHubClient:
             self._next_ok[bucket] = self.clock() + self.intervals[bucket]
             self.requests += 1
             try:
-                resp = self.http.get(url, self._headers(), self.timeout)
+                resp = send()
             except OSError as err:
                 last = "network error: %s" % redact(str(err), self._token)
                 self._wait(min(2.0 ** attempt, 30.0))
                 continue
             if 200 <= resp.status < 300:
                 try:
-                    return resp.json()
+                    answer = resp.json()
                 except ValueError:
                     raise GitHubError("invalid JSON from GitHub", resp.status) from None
+                if not _graphql_rate_limited(answer):
+                    return answer
+                # GraphQL reports its spent budget with a 200 and a RATE_LIMITED error: wait for the reset
+                last = "rate limited (GraphQL)"
+                self._wait(self._rate_limit_pause(resp, limited=True) or 60.0)
+                continue
             pause = self._rate_limit_pause(resp)
             if pause is not None:
                 last = "rate limited (status %d)" % resp.status
@@ -235,9 +272,10 @@ class GitHubClient:
             raise GitHubError("GitHub API %d for %s" % (resp.status, path), resp.status)
         raise GitHubError("GitHub API failed after %d attempts (%s)" % (self.retries, last))
 
-    def _rate_limit_pause(self, resp: HttpResponse) -> Optional[float]:
-        """Seconds to wait if ``resp`` is a rate-limit response, else ``None``."""
-        if resp.status not in (403, 429):
+    def _rate_limit_pause(self, resp: HttpResponse, *, limited: bool = False) -> Optional[float]:
+        """Seconds to wait if ``resp`` is a rate-limit response (or, ``limited``, one GitHub said was), else
+        ``None``."""
+        if resp.status not in (403, 429) and not limited:
             return None
         retry_after = resp.header("Retry-After")
         if retry_after and retry_after.strip().isdigit():

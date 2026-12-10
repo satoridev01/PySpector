@@ -160,6 +160,9 @@ def _echo_err(message: str) -> None:
 @click.option("--verify-intentionally-vulnerable", "verify_intentionally_vulnerable", is_flag=True, default=False,
               help="Also verify projects that declare themselves intentionally vulnerable (training apps, CTFs, "
                    "vulnerable-by-design demos), which an online run records but skips by default.")
+@click.option("--analyze-uncontactable", "analyze_uncontactable", is_flag=True, default=False,
+              help="Also analyze repositories whose maintainers publish no contact channel (an email, a LinkedIn "
+                   "profile, GitHub private vulnerability reporting), which an online run skips by default.")
 @click.option("--verify-all-families", "verify_all_families", is_flag=True, default=False,
               help="Also exploit low-value families (file operations, dynamic attributes, ORM, logs...), which an "
                    "online run records but does not exploit by default.")
@@ -262,6 +265,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         verify_all_families=bool(params.get("verify_all_families")),
         verify_heavy_ml=bool(params.get("verify_heavy_ml")),
         verify_intentionally_vulnerable=bool(params.get("verify_intentionally_vulnerable")),
+        analyze_uncontactable=bool(params.get("analyze_uncontactable")),
         parallel_ai=params.get("parallel_ai"), parallel_no_ai=params.get("parallel_no_ai"),
         satori_profile=params.get("satori_profile"))
 

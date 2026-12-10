@@ -171,6 +171,11 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
     }, probes)
     add = report.checks.append
     env = probes.env()
+    if not options.local_only and not options.analyze_uncontactable:
+        add(Check("contacts", OK, "repositories whose maintainers publish no contact channel are skipped")
+            if get_token(env) else
+            Check("contacts", FAIL, "the contact check of each repository needs a GitHub token (GraphQL)",
+                  "export GITHUB_TOKEN, or pass --analyze-uncontactable"))
     docker = probes.docker_version() is not None if options.runtime != "local" else False
     if options.runtime == "docker":
         pass  # the generic docker check already fails when the daemon is unreachable

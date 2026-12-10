@@ -1,9 +1,12 @@
-"""Per-repository pipeline of ``pyspector online``: clone -> scan -> verify -> fix -> evidence -> learn.
+"""Per-repository pipeline of ``pyspector online``: clone -> contacts -> scan -> verify -> fix -> evidence -> learn.
 
 ``process_repo(repo, ctx)`` turns one queue row into a :class:`~pyspector.online.report.RepoResult`:
 
 1. **clone** the pinned commit (``github.clone_repo``: hardened, shallow, size-checked; a local path only
    when ``--local-only`` allows it) into ``runs/<owner>__<repo>/checkout``;
+   **contacts**: unless ``--analyze-uncontactable``, a GitHub repository whose maintainers publish no channel (an
+   email, a LinkedIn profile, private vulnerability reporting: ``online.contacts``) is skipped before the scan, and
+   one whose channels GitHub did not answer for is retried later;
 2. **scan** with the same code path as ``pyspector scan`` (:func:`scan_repository` calls
    ``get_python_file_asts`` + ``run_scan`` exactly like ``cli._execute_scan``: same config, recipe-extended
    rules, baseline and severity filtering);
@@ -144,6 +147,7 @@ class OnlineOptions:
     verify_all_families: bool = False           # False: low-value families are recorded, not exploited
     verify_heavy_ml: bool = False               # False: projects with heavy ML dependencies are recorded, not built
     verify_intentionally_vulnerable: bool = False  # False: training apps/CTFs (SECURITY.md, README...) are recorded only
+    analyze_uncontactable: bool = False         # False: repositories nobody can be told about are skipped (contacts)
     satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
     satori_cli: str = "satori-v2"
@@ -1275,6 +1279,16 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.outcome, result.retryable = "skipped", False
             result.reason = "exact source tree already processed as %s" % duplicate
             return result
+        # ---- contacts -----------------------------------------------------------------------
+        if not opts.analyze_uncontactable and ctx.github is not None and _GITHUB_NAME.match(name):
+            ctx.phase = "contacts"
+            with rlog.phase("contact_check") as extra:
+                uncontactable = _contact_skip(ctx, checkout, name)
+                extra["skip"] = uncontactable[0] if uncontactable else None
+            if uncontactable is not None:
+                result.outcome, result.retryable, result.reason = uncontactable
+                return result
+            check()
         # ---- scan ---------------------------------------------------------------------------
         t0 = time.monotonic()
         try:
@@ -1346,7 +1360,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         result.shape = anonymize.repository_shape(result.framework, facts)
         report_path = _write_evidence(repo_dir, checkout, scanned, descriptors, pr)
         result.result_path = str(report_path)
-        if result.verified and _verified_severe(report_path):
+        if result.verified:
             check()
             ctx.phase = "contacts"
             with rlog.phase("contacts") as extra:
@@ -1624,28 +1638,31 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
         ctx.satori_refused.set()
 
 
-_SEVERE = ("critical", "high")
 _GITHUB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
 
 
-def _verified_severe(report_path: Path) -> bool:
-    """Whether the report holds a verified finding of high or critical severity (worth reaching the maintainers)."""
+def _contact_skip(ctx: RepoContext, checkout: Path, name: str) -> Optional[Tuple[str, bool, str]]:
+    """``(outcome, retryable, reason)`` when an online run does not analyze ``name``: nobody could be told about
+    what it finds, since its maintainers publish no channel (``skipped``), or GitHub did not answer whether they do
+    (``failed`` and retried, as the channels exist independently of the commit); ``None`` when one is found."""
+    from pyspector.online.contacts import contact_skip_reason, repository_contacts
+
     try:
-        document = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    for issue in document.get("issues") or [] if isinstance(document, dict) else []:
-        if not isinstance(issue, dict):
-            continue
-        ex = issue.get("exploitation") if isinstance(issue.get("exploitation"), dict) else {}
-        if ex.get("outcome") == "verified" and str(issue.get("severity") or "").casefold() in _SEVERE:
-            return True
-    return False
+        found = repository_contacts(name, checkout, ctx.github, first_channel=True)
+    except Exception as exc:  # noqa: BLE001 - contact metadata never fails a repository for good
+        return "failed", True, "contactability unknown: %s: %s" % (type(exc).__name__, _short(exc, 200))
+    reason = contact_skip_reason(found)
+    if reason == "no-contact-channel":
+        return "skipped", False, "no contact channel: no email, LinkedIn profile or private vulnerability reporting"
+    if reason == "contactability-unknown":
+        return "failed", True, "contactability unknown: %s" % _short("; ".join(found.errors), 200)
+    return None
 
 
 def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult) -> None:
-    """How to reach the maintainers of a repository with a verified high/critical finding (``online.contacts``):
-    kept in the result and in ``contacts.json`` so a person can decide how to tell them."""
+    """How to reach the maintainers of a repository with a verified finding (``online.contacts``): kept in the
+    result and in ``contacts.json`` (Satori shows them with each synchronized issue) so a person can decide how to
+    tell them."""
     from pyspector.online.contacts import repository_contacts
 
     # GitHub is asked only for a remote GitHub repository (the controller passes its client); otherwise the

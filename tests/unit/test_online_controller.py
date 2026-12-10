@@ -805,6 +805,21 @@ def test_preflight_local_only_never_probes_the_network(plain):
     assert not any(c.name == "network" for c in report.checks)
 
 
+def test_preflight_needs_a_github_token_to_check_the_contacts_of_each_repository(plain):
+    def contacts(opts, env):
+        found = [c for c in ctl.online_preflight(opts, GoodProbes(env={"PYSPECTOR_DISPOSABLE": "1", **env}),
+                                                 host=HOST).checks if c.name == "contacts"]
+        return found[0] if found else None
+
+    online = options(plain, make_repos(plain, 1), runtime="local", local_only=False)
+    missing = contacts(online, {})
+    assert missing.status == "fail" and "--analyze-uncontactable" in missing.fix_hint
+    assert contacts(online, {"GITHUB_TOKEN": "t"}).status == "ok"
+    online.analyze_uncontactable = True
+    assert contacts(online, {}) is None
+    assert contacts(options(plain, make_repos(plain, 1), runtime="local"), {}) is None      # --local-only
+
+
 def test_preflight_checks_the_corpus_and_publish_prerequisites(plain, tmp_path):
     from pyspector.online.pipeline import EvolutionPlan
 

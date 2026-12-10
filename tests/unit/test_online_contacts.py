@@ -1,15 +1,14 @@
-"""How to reach the maintainers of a repository with a verified high/critical finding (``online.contacts``)."""
+"""How to reach the maintainers of a repository, and whether an online run analyzes it (``online.contacts``)."""
 from __future__ import annotations
 
-import base64
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from pyspector.online.contacts import (contacts_from_checkout, contacts_from_profile, emails_in, merge,
-                                       repository_contacts)
+from pyspector.online.contacts import (contact_skip_reason, contacts_from_checkout, contacts_from_profile, emails_in,
+                                       merge, repository_contacts)
 from pyspector.online.github import GitHubError
 
 
@@ -62,10 +61,32 @@ def test_profile_readme_keeps_only_presented_contacts():
                                            ("ann.work@corp.io", "GitHub owner profile README: Reach me", "general"))
 
 
+def owner_answer(*, owner_type="User", email="", socials=(), policy_url=None, profile=None, policies=None,
+                 errors=()):
+    """GitHub's answer to ``OWNER_QUERY`` (as observed: a missing profile or ``.github`` repository is a NOT_FOUND
+    error on that part, the others still answered)."""
+    holder = {"__typename": owner_type, "email": email}
+    if owner_type == "User":
+        holder["socialAccounts"] = {"nodes": [{"provider": p, "url": u} for p, u in socials]}
+    data = {"repository": {"isSecurityPolicyEnabled": policy_url is not None, "securityPolicyUrl": policy_url,
+                           "owner": holder},
+            "profile": {"readme": {"text": profile, "isTruncated": False}} if profile is not None else None,
+            "policies": {place: {"text": text, "isTruncated": False} if text else None
+                         for place, text in (policies or {}).items()} if policies is not None else None}
+    found = list(errors)
+    for part, name in (("profile", "acme/acme"), ("policies", "acme/.github")):
+        if data[part] is None:
+            found.append({"type": "NOT_FOUND", "path": [part],
+                          "message": "Could not resolve to a Repository with the name '%s'." % name})
+    return data, found
+
+
 class FakeGitHub:
-    def __init__(self, answers):
+    def __init__(self, answers, graphql=None):
         self.answers = answers
+        self.graphql_answer = graphql if graphql is not None else owner_answer()
         self.paths = []
+        self.queries = []
 
     def get_json(self, path, params=None, *, bucket="core"):
         self.paths.append(path)
@@ -74,57 +95,72 @@ class FakeGitHub:
             raise GitHubError("GitHub API %d" % value, value)
         return value
 
+    def graphql(self, query, variables):
+        self.queries.append(dict(variables))
+        if isinstance(self.graphql_answer, Exception):
+            raise self.graphql_answer
+        return self.graphql_answer
 
-def _b64(text):
-    return base64.b64encode(text.encode()).decode()
 
-
-def test_github_lookups_pvr_policy_owner_email_and_profile(tmp_path):
-    gh = FakeGitHub({
-        "/repos/acme/app/private-vulnerability-reporting": {"enabled": True},
-        "/repos/acme/app/community/profile": {"files": {"security": {
-            "html_url": "https://github.com/acme/.github/blob/main/SECURITY.md",
-            "url": "https://api.github.com/repos/acme/.github/contents/SECURITY.md"}}},
-        "/repos/acme/.github/contents/SECURITY.md": {"content": _b64("Email security@acme.io")},
-        "/users/acme": {"type": "Organization", "email": None},
-        "/orgs/acme": {"email": "hello@acme.io"},
-        "/repos/acme/acme/readme": {"content": _b64("## Contact\nowner@acme.io\n")},
-    })
+def test_github_lookups_pvr_policy_owner_email_and_profile():
+    gh = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": True}},
+                    owner_answer(owner_type="Organization", email="hello@acme.io",
+                                 policy_url="https://github.com/acme/app/security/policy",
+                                 policies={"github": None, "root": "Email security@acme.io", "docs": None},
+                                 profile="## Contact\nowner@acme.io\n"))
     found = repository_contacts("acme/app", None, gh)
+    assert gh.queries == [{"owner": "acme", "name": "app"}] and not found.errors
     assert found.security_advisories == "enabled" and found.reachable
-    assert found.security_policy_url == "https://github.com/acme/.github/blob/main/SECURITY.md"
-    assert found.emails[0] == ("security@acme.io", "effective SECURITY.md", "security")
+    assert found.security_policy_url == "https://github.com/acme/app/security/policy"
+    assert found.emails[0] == ("security@acme.io", "owner's default SECURITY.md (.github)", "security")
     assert {e for e, _, _ in found.emails} == {"security@acme.io", "hello@acme.io", "owner@acme.io"}
     data = found.to_dict()
-    assert data["contact_emails"][0] == {"email": "security@acme.io", "source": "effective SECURITY.md",
+    assert data["contact_emails"][0] == {"email": "security@acme.io", "source": "owner's default SECURITY.md (.github)",
                                          "confidence": "security"}
     json.dumps(data)
 
 
 def test_a_foreign_policy_url_is_refused_and_unanswered_pvr_is_unknown():
-    gh = FakeGitHub({
-        "/repos/acme/app/private-vulnerability-reporting": 500,
-        "/repos/acme/app/community/profile": {"files": {"security": {
-            "html_url": "https://github.com/evil/app/blob/main/SECURITY.md"}}},
-    })
+    gh = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": 500},
+                    owner_answer(policy_url="https://github.com/evil/app/security/policy"))
     found = repository_contacts("acme/app", None, gh)
     assert found.security_advisories == "unknown" and found.security_policy_url is None
-    assert not found.reachable
-    assert repository_contacts("acme/app", None, FakeGitHub({})).security_advisories == "disabled"
+    assert not found.reachable and contact_skip_reason(found) == "contactability-unknown"
+    nobody = repository_contacts("acme/app", None, FakeGitHub({}))
+    assert nobody.security_advisories == "disabled" and not nobody.errors      # no profile, no .github: nothing failed
+    assert contact_skip_reason(nobody) == "no-contact-channel"
 
 
-def test_the_pipeline_records_contacts_only_for_verified_severe_findings(tmp_path):
+def test_the_first_channel_found_is_enough_to_analyze_a_repository(tmp_path):
+    root = _repo(tmp_path, {"pyproject.toml": '[project]\nauthors = [{name = "Ann", email = "ann@corp.io"}]\n'})
+    gh = FakeGitHub({})
+    assert contact_skip_reason(repository_contacts("acme/app", root, gh, first_channel=True)) is None
+    assert gh.paths == [] and gh.queries == []                                # the checkout answered
+    linked = FakeGitHub({}, owner_answer(socials=[("LINKEDIN", "https://www.linkedin.com/in/ann-owner")]))
+    assert contact_skip_reason(repository_contacts("acme/app", None, linked, first_channel=True)) is None
+    assert linked.queries and linked.paths == []                              # no private reporting request
+    reporting = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": True}})
+    assert contact_skip_reason(repository_contacts("acme/app", None, reporting, first_channel=True)) is None
+    assert reporting.paths == ["/repos/acme/app/private-vulnerability-reporting"]
+
+
+def test_a_lookup_github_did_not_answer_leaves_the_contactability_unknown():
+    disabled = {"/repos/acme/app/private-vulnerability-reporting": {"enabled": False}}
+    down = FakeGitHub(disabled, GitHubError("GitHub API failed after 5 attempts (server error 502)"))
+    found = repository_contacts("acme/app", None, down, first_channel=True)
+    assert contact_skip_reason(found) == "contactability-unknown" and "server error 502" in found.errors[0]
+    gone = FakeGitHub(disabled, ({"repository": None, "profile": None, "policies": None},
+                                 [{"type": "NOT_FOUND", "path": ["repository"],
+                                   "message": "Could not resolve to a Repository with the name 'acme/app'."}]))
+    found = repository_contacts("acme/app", None, gone, first_channel=True)
+    assert contact_skip_reason(found) == "contactability-unknown" and "acme/app" in found.errors[0]
+
+
+def test_the_pipeline_keeps_the_contacts_of_a_repository(tmp_path):
     from types import SimpleNamespace
 
-    from pyspector.online.pipeline import _record_contacts, _verified_severe
+    from pyspector.online.pipeline import _record_contacts
     from pyspector.online.report import RepoResult
-
-    report = tmp_path / "report.json"
-    report.write_text(json.dumps({"issues": [{"severity": "MEDIUM", "exploitation": {"outcome": "verified"}},
-                                             {"severity": "HIGH", "exploitation": {"outcome": "not-reproduced"}}]}))
-    assert not _verified_severe(report)
-    report.write_text(json.dumps({"issues": [{"severity": "Critical", "exploitation": {"outcome": "verified"}}]}))
-    assert _verified_severe(report)
 
     root = _repo(tmp_path, {"SECURITY.md": "sec@corp.io\n"})
     gh = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": False}})
@@ -136,7 +172,7 @@ def test_the_pipeline_records_contacts_only_for_verified_severe_findings(tmp_pat
     # a local repository: no GitHub lookup at all
     local = FakeGitHub({})
     _record_contacts(SimpleNamespace(github=local), tmp_path, root, "local:/x", RepoResult(repo="local:/x"))
-    assert local.paths == []
+    assert local.paths == [] and local.queries == []
 
 
 def test_the_satori_sync_carries_the_contacts_as_tags_and_report_fields(tmp_path, monkeypatch):
@@ -195,18 +231,14 @@ def test_linkedin_profile_urls_are_canonicalized_and_hostile_ones_refused(value,
 
 
 def test_the_owner_linkedin_comes_only_from_the_social_accounts_published_on_github():
-    gh = FakeGitHub({
-        "/repos/acme/app/private-vulnerability-reporting": {"enabled": False},
-        "/users/acme/social_accounts": [
-            {"provider": "linkedin", "url": "https://linkedin.com/in/ann-owner/?trk=github"},
-            {"provider": "linkedin", "url": "https://www.LinkedIn.com/in/ann-owner"},           # the same profile
-            {"provider": "twitter", "url": "https://twitter.com/ann"},
-            {"provider": "generic", "url": "https://www.linkedin.com/in/someone-else"},       # not published as LinkedIn
-            {"provider": "linkedin", "url": "https://linkedin.com.attacker.invalid/in/ann"},
-        ],
-    })
+    gh = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": False}}, owner_answer(socials=[
+        ("LINKEDIN", "https://linkedin.com/in/ann-owner/?trk=github"),
+        ("LINKEDIN", "https://www.LinkedIn.com/in/ann-owner"),                  # the same profile
+        ("TWITTER", "https://twitter.com/ann"),
+        ("GENERIC", "https://www.linkedin.com/in/someone-else"),                # not published as LinkedIn
+        ("LINKEDIN", "https://linkedin.com.attacker.invalid/in/ann"),
+    ]))
     found = repository_contacts("acme/app", None, gh)
-    assert "/users/acme/social_accounts" in gh.paths
     assert found.socials == (("linkedin", "https://www.linkedin.com/in/ann-owner", "GitHub owner social account"),)
     assert found.reachable and not found.emails and found.security_advisories == "disabled"
     assert found.to_dict()["contact_socials"] == [{"provider": "linkedin", "url": "https://www.linkedin.com/in/ann-owner",
@@ -214,12 +246,10 @@ def test_the_owner_linkedin_comes_only_from_the_social_accounts_published_on_git
 
 
 def test_at_most_four_profiles_are_kept_and_an_unanswered_lookup_finds_none():
-    from pyspector.online.contacts import public_owner_socials
-
-    many = [{"provider": "linkedin", "url": "https://www.linkedin.com/in/owner-%d" % i} for i in range(6)]
-    assert len(public_owner_socials(FakeGitHub({"/users/acme/social_accounts": many}), "acme/app")) == 4
-    assert public_owner_socials(FakeGitHub({"/users/acme/social_accounts": 500}), "acme/app") == ()
-    assert public_owner_socials(FakeGitHub({"/users/acme/social_accounts": {"message": "x"}}), "acme/app") == ()
+    many = [("LINKEDIN", "https://www.linkedin.com/in/owner-%d" % i) for i in range(6)]
+    assert len(repository_contacts("acme/app", None, FakeGitHub({}, owner_answer(socials=many))).socials) == 4
+    down = repository_contacts("acme/app", None, FakeGitHub({}, GitHubError("GitHub API failed after 5 attempts")))
+    assert down.socials == () and down.errors
     assert not repository_contacts("acme/app", None, FakeGitHub({})).socials
 
 
@@ -235,7 +265,7 @@ def test_stored_socials_are_validated_again_and_survive_a_resumed_result(tmp_pat
               {"provider": "linkedin", "url": "https://www.linkedin.com/in/ann"},             # no provenance
               "not a contact"]
     assert stored_socials(stored) == (("linkedin", "https://www.linkedin.com/in/ann", "x" * 80),)
-    gh = FakeGitHub({"/users/acme/social_accounts": [{"provider": "linkedin", "url": "https://linkedin.com/in/ann"}]})
+    gh = FakeGitHub({}, owner_answer(socials=[("LINKEDIN", "https://linkedin.com/in/ann")]))
     result = RepoResult(repo="acme/app")
     _record_contacts(SimpleNamespace(github=gh), tmp_path, tmp_path, "acme/app", result)
     assert json.loads((tmp_path / "contacts.json").read_text())["contact_socials"][0]["url"] == \
@@ -284,3 +314,36 @@ def test_the_satori_sync_carries_the_linkedin_contacts_as_a_tag_within_its_limit
     result.contacts["contact_socials"] = []
     _satori_sync(ctx, tmp_path, tmp_path, "acme/app", result, {"issues": []}, [])
     assert "repository_contact_socials" not in dict(seen["tags"])
+
+
+def test_an_online_run_skips_a_repository_nobody_can_be_told_about_before_scanning_it(tmp_path):
+    from test_online_pipeline import make_ctx, row, verified_pipeline
+
+    from pyspector.online.pipeline import process_repo
+
+    scanned = []
+
+    def scan(root, **kw):
+        scanned.append(root)
+        raise RuntimeError("scanned")
+
+    def run(name, github, **opts):
+        ctx = make_ctx(tmp_path / name, scan=scan, **opts)
+        ctx.github = github
+        return process_repo(row("acme/app"), ctx)
+
+    nobody = FakeGitHub({})
+    r = run("nobody", nobody)
+    assert (r.outcome, r.retryable) == ("skipped", False) and "no contact channel" in r.reason and not scanned
+    r = run("unknown", FakeGitHub({}, GitHubError("GitHub API failed after 5 attempts (server error 502)")))
+    assert (r.outcome, r.retryable) == ("failed", True) and "server error 502" in r.reason and not scanned
+    r = run("reporting", FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": True}}))
+    assert "scan failed: RuntimeError: scanned" in r.reason and len(scanned) == 1
+    unchecked = FakeGitHub({})
+    r = run("unchecked", unchecked, analyze_uncontactable=True)
+    assert len(scanned) == 2 and unchecked.paths == [] and unchecked.queries == []
+    # a reachable repository that verifies keeps every channel for its synchronization
+    ctx = make_ctx(tmp_path / "verified", pipeline=verified_pipeline())
+    ctx.github = FakeGitHub({}, owner_answer(email="ann@corp.io"))
+    r = process_repo(row("acme/app"), ctx)
+    assert r.verified and r.contacts["contact_emails"][0]["email"] == "ann@corp.io"

@@ -294,3 +294,94 @@ def test_a_body_cut_mid_read_is_a_retryable_network_error(monkeypatch):
     monkeypatch.setattr(G._OPENER, "open", lambda request, timeout=None: Cut())
     with pytest.raises(OSError, match="IncompleteRead"):
         G.UrllibClient().get("https://api.github.com/search/repositories", {}, 5.0)
+
+
+# --------------------------------------------------------------------------------------------
+# GraphQL
+# --------------------------------------------------------------------------------------------
+
+class Posts:
+    """Scripted POST transport: each answer in turn (an ``HttpResponse`` or an exception)."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.sent = []
+
+    def post(self, url, headers, body, timeout):
+        import json
+
+        self.sent.append((url, dict(headers), json.loads(body)))
+        out = self.answers.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+def graphql_client(http):
+    sleeps = []
+    client = gh.GitHubClient(http, token="tok-123", sleep=sleeps.append, clock=lambda: 1000.0 + sum(sleeps),
+                             core_interval=0)
+    return client, sleeps
+
+
+def answer(body, headers=None):
+    import json
+
+    return gh.HttpResponse(200, headers or {}, json.dumps(body).encode("utf-8"))
+
+
+def test_a_graphql_query_is_posted_and_answers_its_data_with_the_errors_of_its_failed_parts():
+    # GitHub's answer when the owner has no profile repository: the other parts' data and one error for that part
+    body = {"data": {"repository": {"isSecurityPolicyEnabled": False}, "profile": None},
+            "errors": [{"type": "NOT_FOUND", "path": ["profile"],
+                        "message": "Could not resolve to a Repository with the name 'pallets/pallets'."}]}
+    http = Posts(answer(body))
+    client, _ = graphql_client(http)
+    assert client.graphql("query($owner: String!) { x }", {"owner": "pallets"}) == (body["data"], body["errors"])
+    url, headers, sent = http.sent[0]
+    assert url == "https://api.github.com/graphql" and headers["Authorization"] == "Bearer tok-123"
+    assert sent == {"query": "query($owner: String!) { x }", "variables": {"owner": "pallets"}}
+
+
+def test_a_spent_graphql_budget_waits_for_its_reset_and_retries():
+    limited = {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded for user ID 1."}]}
+    http = Posts(answer(limited, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1300"}),
+                 answer({"data": {"repository": None}}))
+    client, sleeps = graphql_client(http)
+    assert client.graphql("{ x }", {}) == ({"repository": None}, [])
+    assert sleeps == [301.0] and len(http.sent) == 2
+
+
+def test_a_graphql_answer_without_data_is_an_error():
+    refused = {"errors": [{"type": "INTROSPECTION_LIMIT_EXCEEDED",
+                           "message": "Introspection fields may only be used 2 times"}]}
+    client, _ = graphql_client(Posts(answer(refused)))
+    with pytest.raises(gh.GitHubError, match="no data .*Introspection"):
+        client.graphql("{ x }", {})
+
+
+def test_the_transport_posts_the_body_over_https_only(monkeypatch):
+    from pyspector.online import github as G
+
+    seen = []
+
+    class Answer:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"data": {}}'
+
+    monkeypatch.setattr(G._OPENER, "open", lambda request, timeout=None: seen.append(request) or Answer())
+    resp = G.UrllibClient().post("https://api.github.com/graphql", {"X-Test": "1"}, b'{"query": "{ x }"}', 5.0)
+    assert resp.status == 200 and resp.json() == {"data": {}}
+    assert seen[0].get_method() == "POST" and seen[0].data == b'{"query": "{ x }"}'
+    with pytest.raises(OSError, match="non-https"):
+        G.UrllibClient().post("http://api.github.com/graphql", {}, b"{}", 5.0)
+    assert len(seen) == 1
