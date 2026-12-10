@@ -271,7 +271,7 @@ def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
     assert "1193359" in poc["stdout"] and len(poc["stdout"]) < len(poc["stdout_full"])
     for needle in ("Payload: the form field", "Observed: the response contains 1193359",
                    "Negative control (the same request with a benign value): HTTP 200; no effect",
-                   "Demonstration (the same slot evaluates id): <pre>uid=10001(app) gid=10001(app)</pre>",
+                   "Demonstration (the same slot evaluates id): uid=10001(app) gid=10001(app)",
                    "Documented use: '7*7' (templates/calc.html:1) answers HTTP 200"):
         assert needle in poc["evidence"], needle
     issue = {"rule_id": "PY001", "family": "code-injection", "file_path": "app.py", "line_number": 3,
@@ -282,3 +282,46 @@ def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
                                               "confirmed": True}
     assert ("External reference: the hit was mirrored to https://abc123.callback.satori.ci/cb/pysT (recorded by "
             "Satori)") in result.to_report_fields()["poc"]["evidence"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("<pre>uid=10001(app) gid=10001(app) groups=10001(app)\n</pre>", "uid=10001(app) gid=10001(app) groups=10001(app)"),
+    ("pysT uid=0(root) gid=0(root) groups=0(root),1(bin)<br>", "uid=0(root) gid=0(root) groups=0(root),1(bin)"),
+    ("uid=33(www-data)", "uid=33(www-data)"),
+    ("no identity here", ""),
+])
+def test_the_identity_is_read_out_of_any_markup(text, expected):
+    assert P.id_output(text) == expected
+
+
+def _observed(result):
+    from pyspector.verify.models import ProbeObservation
+
+    result.sink_observation = ProbeObservation(sink_id="s", file="app.py", line=3, call="sink",
+                                               matched_planned_sink=True, carries_canary=True)
+    result.controls.append(ControlResult(name="negative", kind="negative", passed=True, effect_observed=False,
+                                         status=200, detail="no effect"))
+    return result
+
+
+def test_an_out_of_band_effect_leads_the_poc_output():
+    transcript = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>Invalid user data</p>" + "z" * 4000
+    canary = _observed(_result("canary-file", {"tokens": ["pysT"], "marker_path": "/canary/pysT_deser.txt"},
+                               stdout=transcript))
+    canary.presentation = {"canary": {"path": "/canary/pysT_deser.txt",
+                                      "content": "pysT uid=10001(app) gid=10001(app) groups=10001(app)\n"}}
+    stdout = canary.to_report_fields()["poc"]["stdout"]
+    assert stdout.startswith("== effect in the sandbox: /canary/pysT_deser.txt (written by the exploited process) ==\n"
+                             "pysT uid=10001(app) gid=10001(app) groups=10001(app)\n" + P.HTTP_SECTION + "\nHTTP/1.1 200 OK")
+    assert len(stdout) <= P.TRANSCRIPT_LIMIT + 50                    # still fits a consumer that keeps 2000
+    hits = [{"method": "GET", "path": "/cb/pysT", "query": "", "remote": "172.18.0.3",
+             "headers": {"user-agent": "Python-urllib/3.9", "host": "oracle:9000"}, "token": "pysT"}]
+    callback = _observed(_result("http-callback", {"tokens": ["pysT"]}, stdout="HTTP/1.1 200 OK\r\n\r\nok"))
+    callback.presentation = {"oracle_log": P.oracle_log(hits)}
+    poc = callback.to_report_fields()["poc"]
+    assert poc["stdout"].startswith("== request received by the isolated oracle (sandbox network, no internet access) "
+                                    "==\nGET /cb/pysT from 172.18.0.3 (User-Agent: Python-urllib/3.9)\n")
+    assert "Oracle log: GET /cb/pysT from 172.18.0.3 (User-Agent: Python-urllib/3.9)" in poc["evidence"]
+    in_band = _observed(_result("response-contains", {"tokens": ["pysT"], "product": 12, "operands": [3, 4]},
+                                stdout="HTTP/1.1 200 OK\r\n\r\n12"))
+    assert in_band.to_report_fields()["poc"]["stdout"].startswith("HTTP/1.1 200 OK")   # the effect is the response

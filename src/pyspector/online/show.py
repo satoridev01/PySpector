@@ -23,6 +23,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from pyspector.verify.presentation import HTTP_SECTION, id_output
+
 _ANSI = {"b": "\033[1m", "d": "\033[2m", "r": "\033[31m", "g": "\033[32m", "y": "\033[33m", "c": "\033[36m",
          "m": "\033[35m", "x": "\033[0m"}
 _PLAIN = {k: "" for k in _ANSI}
@@ -135,8 +137,8 @@ def render(repo: str, issue: Mapping[str, Any], *, state_dir: Path, colour: bool
         lines.append("%snegative control%s: %s" % (c["b"], c["x"], negative["observed"]))
     demo = poc.get("demonstration") or {}
     if demo.get("output"):
-        uid = next((line.strip() for line in str(demo["output"]).splitlines() if "uid=" in line), "")
-        lines.append("%sdemonstration%s (%s): %s" % (c["b"], c["x"], demo.get("what") or "", html.unescape(uid)))
+        lines.append("%sdemonstration%s (%s): %s" % (c["b"], c["x"], demo.get("what") or "",
+                                                    id_output(demo["output"])))
     documented = poc.get("documented_usage") or {}
     if documented.get("value"):
         lines.append("%sdocumented use%s: %r (%s) answers HTTP %s; the fix proof compares it before and after" % (
@@ -145,8 +147,16 @@ def render(repo: str, issue: Mapping[str, Any], *, state_dir: Path, colour: bool
         lines.append("")
         lines.append("%s$ %s%s" % (c["b"], poc["command"], c["x"]))
     if poc.get("stdout"):
-        lines.append("%s%s%s" % (c["d"], str(poc["stdout"]).splitlines()[0].strip(), c["x"]))
-        lines.append("%s%s%s" % (c["r"], response_excerpt(str(poc["stdout"])), c["x"]))
+        output = str(poc["stdout"])
+        if output.startswith("== ") and HTTP_SECTION in output:    # an out-of-band effect leads the output
+            effect, _, output = output.partition(HTTP_SECTION)
+            for line in effect.strip().splitlines():
+                lines.append("%s%s%s" % (c["d"] if line.startswith("== ") else c["r"], line, c["x"]))
+            lines.append("%s%s%s" % (c["d"], HTTP_SECTION, c["x"]))
+            output = output.lstrip("\n")
+        if output.strip():
+            lines.append("%s%s%s" % (c["d"], output.splitlines()[0].strip(), c["x"]))
+            lines.append("%s%s%s" % (c["r"], response_excerpt(output), c["x"]))
     for control in exploitation.get("controls") or []:
         if isinstance(control, dict):
             lines.append("%scontrol %-10s passed=%s  %s%s" % (c["d"], control.get("name"), control.get("passed"),

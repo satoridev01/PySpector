@@ -135,3 +135,22 @@ def test_the_code_verifier_plans_a_demonstration_in_the_same_slot(tmp_path):
     assert old == arithmetic.oracle.params["value"] and "popen" in new and spec["expect"] == "uid="
     assert "only code evaluation turns it into %s" % arithmetic.oracle.params["product"] in \
         CodeVerifier().explain(arithmetic)
+
+
+def test_a_callback_proof_records_what_the_isolated_oracle_received(tmp_path):
+    engine, descriptor, route, app, plan, result = _setup(tmp_path)
+    plan.oracle = OracleSpec(kind="http-callback", params={"tokens": ["pysT"]})
+    result.oracle = OracleEvidence(kind="http-callback", observed=True, detail="1 callback")
+
+    class Calling(FakeRunning):
+        def oracle_hits(self, token=None):
+            hits = [{"token": "pysT", "method": "GET", "path": "/cb/pysT", "query": "", "remote": "172.18.0.3",
+                     "headers": {"user-agent": "Python-urllib/3.9"}},
+                    {"token": "other", "method": "GET", "path": "/cb/other", "remote": "172.18.0.9", "headers": {}}]
+            return [h for h in hits if token is None or h["token"] == token]
+
+    engine._present(SimpleNamespace(), descriptor, app, route, plan, result, Calling(lambda v: "49"))
+    assert result.presentation["oracle_log"] == [{"method": "GET", "path": "/cb/pysT", "from": "172.18.0.3",
+                                                  "user_agent": "Python-urllib/3.9"}]
+    assert "public_callback" not in result.presentation                   # the collaborator is opt-in
+    assert not [n for n in result.presentation.get("notes", []) if n.startswith("oracle log")]

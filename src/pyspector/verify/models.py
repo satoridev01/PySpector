@@ -581,14 +581,25 @@ class VerificationResult:
         out: Dict[str, Any] = {"exploitation": to_plain(exploitation)}
         canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:
+            from pyspector.verify.presentation import (
+                HTTP_SECTION, TRANSCRIPT_LIMIT, effect_block, id_output, markers_for, oracle_log_line,
+                transcript_excerpt)
+
             curls = self.reproduction.curl or [r.curl(base_url) for r in self.reproduction.requests]
             evidence = str(exploitation.get("how") or "")
             oracle_kind = self.oracle.kind if self.oracle is not None else ""
+            shown = self.presentation or {}
+            # an out-of-band effect (a canary file, an oracle request) leads the output, then the HTTP exchange
+            effect = effect_block(shown, oracle_kind)
             if oracle_kind == "http-callback":
-                evidence += "; the effect is out of band, so it may not appear in the HTTP output below"
+                evidence += ("; the effect is out of band: the output below starts with the request the isolated "
+                             "oracle received" if effect else
+                             "; the effect is out of band, so it may not appear in the HTTP output below")
             elif oracle_kind == "canary-file":
-                evidence += ("; the filesystem effect is out of band and may not appear in the HTTP output below; "
-                             "the fresh canary file and clean negative control are the proof")
+                evidence += ("; the filesystem effect is out of band: the output below starts with the canary file "
+                             "the exploited process wrote; with the clean negative control it is the proof" if effect
+                             else "; the filesystem effect is out of band and may not appear in the HTTP output "
+                             "below; the fresh canary file and clean negative control are the proof")
             elif oracle_kind == "browser-xss":
                 evidence += ("; script execution is observed in the isolated browser and may not be visible in "
                              "the raw HTTP output below")
@@ -598,23 +609,24 @@ class VerificationResult:
             elif oracle_kind == "distinctive-system":
                 target = str((self.oracle.data or {}).get("target") or "the requested system file")
                 evidence += "; the HTTP output below contains data read from %s" % target
-            from pyspector.verify.presentation import markers_for, transcript_excerpt
-
-            shown = self.presentation or {}
             full = self.reproduction.stdout or ""
-            compact = transcript_excerpt(full, markers_for(self)) if full else ""
+            limit = max(600, TRANSCRIPT_LIMIT - len(effect) - len(HTTP_SECTION) - 1)
+            compact = transcript_excerpt(full, markers_for(self), limit=limit) if full else ""
+            if effect:
+                compact = effect + HTTP_SECTION + "\n" + compact
             summary: List[str] = []
             if shown.get("payload"):
                 summary.append("Payload: %s." % str(shown["payload"]).rstrip("."))
             if shown.get("observed"):
                 summary.append("Observed: %s" % shown["observed"])
+            for entry in (shown.get("oracle_log") or [])[:1]:
+                summary.append("Oracle log: %s" % oracle_log_line(entry))
             negative = shown.get("negative_control") or {}
             if negative.get("observed"):
                 summary.append("Negative control (the same request with a benign value): %s" % negative["observed"])
             demo = shown.get("demonstration") or {}
             if demo.get("output"):
-                uid = next((line.strip() for line in str(demo["output"]).splitlines() if "uid=" in line),
-                           str(demo["output"]).strip()[:200])
+                uid = id_output(demo["output"]) or str(demo["output"]).strip()[:200]
                 summary.append("Demonstration (%s): %s" % (demo.get("what") or "a follow-up request", uid))
             documented = shown.get("documented_usage") or {}
             if documented.get("value"):
@@ -637,7 +649,7 @@ class VerificationResult:
             if compact and compact != full:
                 poc["stdout_full"] = full
             for key in ("payload", "observed", "negative_control", "demonstration", "documented_usage", "canary",
-                        "public_callback"):
+                        "oracle_log", "public_callback"):
                 if shown.get(key):
                     poc[key] = shown[key]
             out["poc"] = to_plain(poc)

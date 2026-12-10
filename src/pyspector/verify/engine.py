@@ -1145,14 +1145,16 @@ class VerificationEngine:
         except Exception as exc:  # noqa: BLE001
             shown.setdefault("notes", []).append("demonstration: %s: %s" % (type(exc).__name__, exc))
         try:
-            if result.oracle is not None and result.oracle.kind == "http-callback" and P.callback_host():
+            if result.oracle is not None and result.oracle.kind == "http-callback":
                 token = str((plan.oracle.params.get("tokens") or [""])[0])
                 hits = running.oracle_hits(token) if token else []
-                relayed = P.relay_public_callback(hits[-1], token) if hits else None
+                if hits:
+                    shown["oracle_log"] = P.oracle_log(hits)        # what the isolated oracle recorded
+                relayed = P.relay_public_callback(hits[-1], token) if hits and P.callback_host() else None
                 if relayed:
                     shown["public_callback"] = relayed
         except Exception as exc:  # noqa: BLE001
-            shown.setdefault("notes", []).append("public callback: %s: %s" % (type(exc).__name__, exc))
+            shown.setdefault("notes", []).append("oracle log: %s: %s" % (type(exc).__name__, exc))
         try:
             documented = self._documented_control(descriptor, app, route, plan, result, running)
             if documented:

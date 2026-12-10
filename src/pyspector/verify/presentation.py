@@ -13,7 +13,9 @@ report shows so a reader can check the proof without trusting the tool:
   value, a default, a schema example, a test) replayed as a legitimate control whose response must survive a fix.
 
 Transcripts are excerpts around the evidence: a consumer that keeps only the first part of an output (Satori keeps
-the first 2000 characters) still shows the lines that prove the effect.
+the first 2000 characters) still shows the lines that prove the effect.  When the effect happens out of band - a
+canary file written in the sandbox, a request received by the isolated oracle - the output starts with that record
+(``effect_block``), then the HTTP exchange that caused it.
 
 Python 3.9 compatible.
 """
@@ -26,7 +28,7 @@ import json
 import pickletools
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from pyspector.verify.models import RequestSpec
 
@@ -234,6 +236,54 @@ def observed_effect(result: Any, canary_text: Optional[str] = None) -> str:
         return "the isolated oracle service received a request carrying %s from the application" % (
             tokens[0] if tokens else "this run's token")
     return str(getattr(oracle, "detail", "") or "")
+
+
+#: Heading of the HTTP part of a PoC output that starts with an out-of-band effect record.
+HTTP_SECTION = "== HTTP response to the exploit request =="
+_ID_OUTPUT = re.compile(r"uid=\d+\([^)\s<]*\)(?:\s+gid=\d+\([^)\s<]*\))?(?:\s+groups=[\w(),.\-]*)?")
+
+
+def id_output(text: Any) -> str:
+    """The ``id`` output (``uid=... gid=... groups=...``) found in ``text`` (HTML unescaped, tags left out), or ``""``."""
+    match = _ID_OUTPUT.search(html.unescape(str(text or "")))
+    return match.group(0) if match else ""
+
+
+def oracle_log(hits: Sequence[Dict[str, Any]], limit: int = 3) -> List[Dict[str, Any]]:
+    """What the isolated oracle recorded, reduced to what a reader checks: method, path, client and user agent."""
+    out: List[Dict[str, Any]] = []
+    for hit in list(hits)[:limit]:
+        headers = hit.get("headers") if isinstance(hit.get("headers"), dict) else {}
+        path = str(hit.get("path") or "")
+        if hit.get("query"):
+            path += "?" + str(hit["query"])
+        entry = {"method": str(hit.get("method") or "GET"), "path": path, "from": str(hit.get("remote") or "")}
+        if headers.get("user-agent"):
+            entry["user_agent"] = str(headers["user-agent"])[:120]
+        out.append(entry)
+    return out
+
+
+def oracle_log_line(entry: Mapping[str, Any]) -> str:
+    line = "%s %s" % (entry.get("method") or "GET", entry.get("path") or "/")
+    if entry.get("from"):
+        line += " from %s" % entry["from"]
+    if entry.get("user_agent"):
+        line += " (User-Agent: %s)" % entry["user_agent"]
+    return line
+
+
+def effect_block(shown: Mapping[str, Any], oracle_kind: str) -> str:
+    """The out-of-band effect as the first lines of a PoC output (``""`` when the effect is in the response)."""
+    if oracle_kind == "canary-file" and (shown.get("canary") or {}).get("content"):
+        canary = shown["canary"]
+        return "== effect in the sandbox: %s (written by the exploited process) ==\n%s\n" % (
+            canary.get("path"), str(canary["content"]).strip())
+    if oracle_kind == "http-callback" and shown.get("oracle_log"):
+        lines = [oracle_log_line(entry) for entry in shown["oracle_log"]]
+        return ("== request received by the isolated oracle (sandbox network, no internet access) ==\n%s\n"
+                % "\n".join(lines))
+    return ""
 
 
 def negative_summary(result: Any, base_url: str) -> Optional[Dict[str, str]]:

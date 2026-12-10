@@ -81,7 +81,7 @@ def test_card_carries_exploit_output_fix_proof_peer_review_and_satori(tmp_path):
     for needle in ("payload: the form field `domain` is set to `localhost ; id`",
                    "observed: the sandbox file <canary-dir>/pysT_cmd.txt was created by this request",
                    "negative control: HTTP 200; no effect (marker absent)",
-                   "demonstration (id in the same slot): <pre>uid=10001(pyspector)</pre>",
+                   "demonstration (id in the same slot): uid=10001(pyspector)",
                    "documented use: 'example.com' (services/api/templates/lookup.html:3) answers HTTP 200"):
         assert needle in text, needle
     assert "+    cmd = f'dig {shlex.quote(d)}'" in text and "✔ 2. exploit-blocked" in text
@@ -140,3 +140,18 @@ def test_show_all_lists_the_satori_issues_once(tmp_path, monkeypatch):
     code, text = show(state, "all")
     assert code == 0 and calls == ["lKb4Kpnk0NZQL3zeOpfyU"]
     assert text.count("inyLEE0f") == 1 and "(issues listed above)" in text
+
+
+def test_an_out_of_band_effect_is_shown_before_the_http_response(tmp_path):
+    import copy
+
+    from pyspector.verify.presentation import HTTP_SECTION
+
+    issue = copy.deepcopy(ISSUE)
+    issue["poc"]["stdout"] = ("== effect in the sandbox: <canary-dir>/pysT_deser.txt (written by the exploited "
+                              "process) ==\npysT uid=10001(app) gid=10001(app)\n" + HTTP_SECTION +
+                              "\nHTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>Invalid user data</p>")
+    lines = render("acme/shop", issue, state_dir=_state(tmp_path)).splitlines()
+    at = lines.index("pysT uid=10001(app) gid=10001(app)")
+    assert lines[at - 1].startswith("== effect in the sandbox: <canary-dir>/pysT_deser.txt")
+    assert lines[at + 1:at + 4] == [HTTP_SECTION, "HTTP/1.1 200 OK", "Invalid user data"]

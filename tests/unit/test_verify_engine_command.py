@@ -176,7 +176,10 @@ def test_vulnerable_app_is_verified_with_passing_controls(tmp_path):
     assert r.reproduction is not None and r.reproduction.requests
     assert "id; echo" in r.reproduction.requests[0].query["host"][0]
     poc = r.to_report_fields()["poc"]
-    assert poc["stdout"].startswith("HTTP/1.1 200 OK") and poc["stdout"].endswith("done")
+    # the out-of-band effect leads the output: the canary file the command wrote, then the HTTP exchange
+    effect, section, transcript = poc["stdout"].partition("== HTTP response to the exploit request ==\n")
+    assert effect.startswith("== effect in the sandbox: <canary-dir>/") and "uid=" in effect and section
+    assert transcript.startswith("HTTP/1.1 200 OK") and transcript.endswith("done")
     assert poc["stderr"] is None and poc["exit_code"] == 0
     assert r.plan is not None and r.plan.verifier == "command"
 
