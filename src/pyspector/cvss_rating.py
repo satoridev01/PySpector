@@ -7,8 +7,7 @@ A verified finding gets a CVSS 4.0 Base vector from what its verification proved
 * ``UI:A`` for the classes whose payload acts in a victim's browser (the victim has to follow the attacker's link),
   else ``UI:N``;
 * the class's impact on the application (``VC/VI/VA``) and on the systems it reaches through it (``SC/SI/SA``),
-  narrowed by what the proof showed: a file written rather than read, a statement that changes data, a module
-  imported without attacker code.
+  narrowed by what the proof showed (a file written rather than read).
 
 The severity is the one CVSS derives from that vector (``Critical``, ``High``, ``Medium`` or ``Low``).  A finding
 carries the vector and that severity to Satori, whose security advisories require both and require them to agree.
@@ -17,7 +16,6 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -46,8 +44,6 @@ _IMPACT: Dict[str, Tuple[str, str, str, str, str, str, str, str]] = {
 _OTHER = ("L", "L", "N", "N", "N", "N", "N", "the attacker controls a security-sensitive operation")
 #: the classes PySpector rates with an impact of their own (any other class gets ``_OTHER``)
 CLASSES = tuple(_IMPACT)
-#: a statement that changes data: an injection into it changes the database, not only reads it
-_WRITE_SQL = re.compile(r"\b(?:INSERT|UPDATE|DELETE|REPLACE|MERGE|UPSERT|DROP|ALTER|CREATE|TRUNCATE)\b", re.I)
 BASE_METRICS = ("AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA")
 
 
@@ -74,13 +70,8 @@ def base_vector(issue: Mapping[str, Any]) -> Tuple[str, str]:
     family = str(issue.get("family") or "")
     vc, vi, va, sc, si, sa, ui, impact = _IMPACT.get(family, _OTHER)
     oracle = str(_mapping(exploitation.get("plan")).get("oracle") or "")
-    code = " ".join(str(v) for v in (issue.get("code"), _mapping(issue.get("sink")).get("code")) if v)
-    if family in ("sql-injection", "orm-injection") and _WRITE_SQL.search(code):
-        vi, impact = "H", "attacker-controlled SQL reads and changes the application's database"
-    elif family == "path-traversal" and oracle == "canary-file":
-        vc, vi, impact = "N", "H", "the server writes attacker-chosen files"
-    elif family == "dynamic-import" and exploitation.get("qualifier") == "attempt-proof":
-        vc, vi, va, impact = "L", "L", "L", "the server imports an attacker-chosen module"
+    if family == "path-traversal" and oracle == "canary-file":
+        vc, vi, impact = "N", "H", "the server writes attacker-chosen files"    # the proof wrote a file
     authenticated = bool(exploitation.get("authenticated"))
     pr = "L" if authenticated else "N"
     vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:%s/UI:%s/VC:%s/VI:%s/VA:%s/SC:%s/SI:%s/SA:%s" % (

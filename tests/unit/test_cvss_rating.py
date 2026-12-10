@@ -39,14 +39,9 @@ def test_a_payload_acting_in_the_victims_browser_needs_the_victim_and_impacts_th
 
 
 def test_what_the_proof_showed_narrows_the_impact_of_the_class():
-    select = dict(verified("sql-injection"), code="db.execute('SELECT * FROM t WHERE a = ' + a)")
-    update = dict(verified("sql-injection"), code="db.execute('UPDATE t SET a = ' + a)")
-    assert metrics(rate(select).vector)["VI"] == "L" and metrics(rate(update).vector)["VI"] == "H"
-    read = metrics(rate(verified("path-traversal", oracle="distinctive-system")).vector)
-    write = metrics(rate(verified("path-traversal", oracle="canary-file")).vector)
+    read = metrics(rate(verified("path-traversal", oracle="distinctive-system")).vector)      # a system file read
+    write = metrics(rate(verified("path-traversal", oracle="canary-file")).vector)            # a file written
     assert (read["VC"], read["VI"]) == ("H", "N") and (write["VC"], write["VI"]) == ("N", "H")
-    module_only = metrics(rate(verified("dynamic-import", qualifier="attempt-proof")).vector)
-    assert (module_only["VC"], module_only["VI"], module_only["VA"]) == ("L", "L", "L")
 
 
 def test_only_a_verified_finding_is_rated():
