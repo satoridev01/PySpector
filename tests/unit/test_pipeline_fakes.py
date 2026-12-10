@@ -270,6 +270,25 @@ def test_verify_budget_cancels_an_in_flight_engine(scan_dir):
     assert any(event["event"] == "pipeline.verify.budget_exhausted" for event in log.events)
 
 
+def test_batched_verification_has_every_batch_instrument_all_the_findings(scan_dir):
+    ds = [make_descriptor("pys1-%016x" % i) for i in range(1, 4)]
+
+    class PoolEngine(FakeEngine):
+        pools: List[List[str]] = []
+
+        def instrument_pool(self, descriptors):
+            self.pools.append([d.finding_id for d in descriptors])
+
+    engine = PoolEngine({d.finding_id: verified_result(d.finding_id) for d in ds})
+    run_pipeline(scan_dir, [], options(engine, verify_budget_s=60, verify_batch_size=1), descriptors=ds)
+    assert engine.pools == [[d.finding_id for d in ds]] and len(engine.verify_calls) == 3
+    # one batch holds them all: nothing to share
+    single = PoolEngine({d.finding_id: verified_result(d.finding_id) for d in ds})
+    single.pools = []
+    run_pipeline(scan_dir, [], options(single, verify_budget_s=60, verify_batch_size=10), descriptors=ds)
+    assert single.pools == []
+
+
 def test_batches_without_budget_make_one_engine_call(scan_dir):
     ds = [make_descriptor("pys1-%016x" % i) for i in range(1, 4)]
     engine = FakeEngine({d.finding_id: verified_result(d.finding_id) for d in ds})

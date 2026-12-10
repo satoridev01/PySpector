@@ -224,6 +224,18 @@ class VerificationEngine:
         self._app_cache: Dict[Tuple[str, str], Tuple["FrameworkAdapter", "Detection", "AppModel"]] = {}
         self._detections: Optional[List[Any]] = None
         self._start_failures: Dict[Tuple[str, str], StartError] = {}
+        #: per app, the findings whose sinks every verification of the app instruments (``instrument_pool``)
+        self._instrument_pool: Dict[Tuple[str, str], List[FindingDescriptor]] = {}
+
+    def instrument_pool(self, descriptors: Sequence[FindingDescriptor]) -> None:
+        """Have each app instrument the sinks of all of ``descriptors`` (the findings a pipeline verifies in batches),
+        not only those of the batch at hand.  The instrumented copy, and with it the app's image, is then the same
+        for every batch: it is built once and reused, instead of rebuilt for each batch."""
+        groups: Dict[Tuple[str, str], _AppGroup] = {}
+        for descriptor in descriptors:
+            self._check_cancelled()
+            self._classify_and_group(descriptor, groups)      # a finding it refuses simply adds no sink
+        self._instrument_pool = {key: list(group.descriptors) for key, group in groups.items()}
 
     def _check_cancelled(self) -> None:
         if self.options.cancelled is not None and self.options.cancelled():
@@ -627,6 +639,16 @@ class VerificationEngine:
                     targets = verifier.sink_targets(descriptor)
                     sink_by_finding[descriptor.finding_id] = targets
                     sinks.extend(targets)
+                for descriptor in self._instrument_pool.get(group.key, []):
+                    if descriptor.finding_id in sink_by_finding:
+                        continue
+                    try:                                  # the sinks of the app's other batches
+                        sinks.extend(getattr(descriptor, "_pyspector_verifier").sink_targets(descriptor))
+                    except Exception:  # noqa: BLE001 - an extra sink never fails this batch
+                        continue
+                # one stable order, so the same findings always give the same instrumented copy
+                sinks = sorted({s.sink_id: s for s in sinks}.values(),
+                               key=lambda s: (s.file, s.line, s.col or 0, s.sink_id))
                 instrumented = prepare_probe(copy_dir, sinks, canaries=[], probe_dir=probe_dir,
                                             out_path=str(probe_dir / "probe-events.jsonl"), run_id=run_id,
                                             py_version=_py_version(group.app))

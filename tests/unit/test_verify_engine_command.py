@@ -246,6 +246,34 @@ def test_multiple_findings_share_one_app_start(tmp_path):
     assert results[d2.finding_id].outcome == "not-reproduced"
 
 
+def test_batches_of_one_app_instrument_the_same_copy_so_its_image_is_built_once(tmp_path, monkeypatch):
+    from pyspector.verify.sandbox.image import tree_hash
+
+    root = write_project(tmp_path)
+    routes = {"/run": make_route("/run"), "/run_safe": make_route("/run_safe")}
+    d1 = make_descriptor("/run", line_of(SERVER_SOURCE, "VULNERABLE"), "pys1-" + "a" * 16)
+    d2 = make_descriptor("/run_safe", line_of(SERVER_SOURCE, "SANITIZED"), "pys1-" + "b" * 16)
+    copies: List[tuple] = []
+    real = engine_module.prepare_probe
+
+    def recording(copy_dir, sinks, **kw):
+        out = real(copy_dir, sinks, **kw)
+        copies.append((tuple(sorted(s.sink_id for s in sinks)), tree_hash(Path(copy_dir))))
+        return out
+
+    monkeypatch.setattr(engine_module, "prepare_probe", recording)
+    eng = make_engine(root, routes)
+    eng.instrument_pool([d1, d2])
+    first, second = eng.verify([d1]), eng.verify([d2])
+    assert first[d1.finding_id].outcome == "verified" and second[d2.finding_id].outcome == "not-reproduced"
+    assert len(copies) == 2 and copies[0] == copies[1] and len(copies[0][0]) == 2
+    # without the pool each batch instruments only its own sink: two different copies, two images
+    copies.clear()
+    alone = make_engine(root, routes)
+    alone.verify([d1]), alone.verify([d2])
+    assert copies[0][1] != copies[1][1]
+
+
 # --------------------------------------------------------------------------------------------
 # fresh canaries: a stale marker created before the run must not verify
 # --------------------------------------------------------------------------------------------

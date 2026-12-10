@@ -612,6 +612,21 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
         return
 
     batch_size = options.verify_batch_size if deadline is not None else max(len(causal), 1)
+    pool = getattr(engine, "instrument_pool", None)
+    if pool is not None and len(causal) > batch_size:
+        # every batch instruments the sinks of all the findings: each app's image is built once, not once per batch
+        try:
+            pool(causal)
+        except VerificationCancelled:
+            if (base_cancelled is not None and base_cancelled()) or deadline is None \
+                    or time.monotonic() < deadline:
+                raise
+            for descriptor in causal:
+                result.verification.setdefault(descriptor.finding_id, VerificationResult(
+                    finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
+                    reason="the verification phase budget (%gs) was exhausted before this finding was completed"
+                           % options.verify_budget_s))
+            return
 
     def exhaust(from_index: int) -> None:
         for descriptor in causal[from_index:]:
