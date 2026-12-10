@@ -199,8 +199,38 @@ def login_steps(app: Any) -> List[RequestSpec]:
     steps = []
     if register is not None:
         steps.append(_credentials_request(register, registering=True))
-    steps.append(_credentials_request(login, registering=False))
+    signin = _credentials_request(login, registering=False)
+    steps.append(signin)
+    by_email = email_identity(signin)
+    if by_email is not None:
+        steps.append(by_email)        # an OAuth2-style form whose ``username`` is the account's email
     return steps
+
+
+def email_identity(step: RequestSpec) -> Optional[RequestSpec]:
+    """``step`` (a login request) with the sandbox email in its username field, when it has no email field of its
+    own; ``None`` otherwise.  Accounts registered or seeded by email sign in this way on ``username``/``password``
+    forms (FastAPI's ``OAuth2PasswordRequestForm``)."""
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_USERNAME
+
+    if isinstance(step.json, dict):
+        fields = dict(step.json)
+    elif step.form:
+        fields = {k: (v[0] if isinstance(v, list) and v else v) for k, v in step.form.items()}
+    else:
+        return None
+    if any("email" in str(k).lower() for k in fields):
+        return None
+    keys = [k for k, v in fields.items() if v == SANDBOX_USERNAME]
+    if not keys:
+        return None
+    out = copy.deepcopy(step)
+    for key in keys:
+        if isinstance(out.json, dict):
+            out.json[key] = SANDBOX_EMAIL
+        elif out.form is not None:
+            out.form[key] = [SANDBOX_EMAIL]
+    return out
 
 
 __all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "host_refused", "is_auth_challenge", "missing_header", "login_steps"]

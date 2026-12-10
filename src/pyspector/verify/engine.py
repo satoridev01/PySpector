@@ -99,6 +99,7 @@ from pyspector.verify.adapters.environment import (
     describe_alternative,
     runtime_choice,
 )
+from pyspector.verify.seed_accounts import apply_seeded_accounts
 from pyspector.verify.adapters.depinfer import (
     UNINFERRED_LAUNCH_ATTR,
     augment_app_dependencies,
@@ -279,6 +280,7 @@ class VerificationEngine:
         app = adapter.discover(self.project_root, detection)
         augment_app_dependencies(app, self.project_root)
         apply_declared_environment(app, self.project_root)
+        apply_seeded_accounts(app, self.project_root)       # the account the app seeds signs in with our credentials
         self._attach_services(app, self.project_root)
         self._app_cache[key] = (adapter, detection, app)
         return app
@@ -442,6 +444,7 @@ class VerificationEngine:
             app = adapter.discover(root, detection)
             augment_app_dependencies(app, root)
             apply_declared_environment(app, root)   # the replay builds on the same declared runtime
+            apply_seeded_accounts(app, root)        # and seeds the same sandbox account
             self._attach_services(app, root)        # the replay starts the same backing services
         except Exception as exc:
             empty.reason = "discover() failed on the replay tree: %s" % exc
