@@ -531,10 +531,15 @@ def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpe
         # "Field required" on contrasena, correo, loginName, userId, nombre in the runs)
         if spec.required and spec.name not in fields and "/" not in spec.name:
             fields[spec.name] = _account_value(spec)
-    if not any("pass" in n.lower() for n in fields):
+    # a declared body model (FastAPI's Pydantic body) lists every field the route reads: the guesses below are for
+    # routes whose fields do not show, and a model that forbids extra inputs refuses them (422 "extra_forbidden" on
+    # username for a user_id/password login in the runs)
+    declared_model = isinstance((getattr(route, "extras", None) or {}).get("body_template"), dict)
+    if not declared_model and not any("pass" in n.lower() for n in fields):
         fields["password"] = SANDBOX_PASSWORD
-    if not any(n.lower() in ("username", "user", "login", "name", "uname", "handle", "email") or "email" in n.lower()
-               for n in fields):
+    if not declared_model and not any(
+            n.lower() in ("username", "user", "login", "name", "uname", "handle", "email") or "email" in n.lower()
+            for n in fields):
         fields["username"] = SANDBOX_USERNAME
     if registering and not any("email" in n.lower() for n in fields) and any(
             "email" in p.name.lower() for p in route.params):

@@ -319,6 +319,20 @@ def test_sign_in_bodies_carry_every_field_the_route_requires_under_the_apps_own_
     assert "nota" not in _credentials_request(optional, registering=False).form
 
 
+def test_a_declared_body_model_gets_only_its_own_fields():
+    # LoginRequest(extra="forbid") with user_id and password answered 422 "extra_forbidden" for the username guess
+    from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD, _credentials_request
+
+    route = FakeRoute(path="/api/v1/auth/login", params=[InputSpec(name=n, location="json", required=True,
+                                                                    type_hint="str") for n in ("user_id", "password")])
+    route.body_kind = "json"
+    route.extras = {"body_template": {"user_id": "sample", "password": "sample"}}
+    assert _credentials_request(route, registering=False).json == {"user_id": SANDBOX_PASSWORD,
+                                                                   "password": SANDBOX_PASSWORD}
+    route.extras = {}                                     # fields read by the handler only: the guesses still help
+    assert "username" in _credentials_request(route, registering=False).json
+
+
 def test_discover_auth_endpoints_refuses_when_none_found():
     app = FakeApp([FakeRoute(path="/users/<id>", methods=["POST"])])
     login, register = discover_auth_endpoints(app)
