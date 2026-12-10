@@ -47,6 +47,8 @@ class FakeSatori:
             stage = Path(args[1])
             yml = (stage / ".satori.yml").read_text()
             assert "video: https://youtu.be/FOX1lDDR_ro" in yml
+            # the tool's own name, and which PySpector build produced the evidence
+            assert "  name: PySpector\n" in yml and "peer-reviewed by PySpector (" in yml
             commands = [json.loads(line.split("- ", 1)[1]) for line in yml.splitlines() if line.startswith("    - ")]
             self.commands = commands
             command = commands[-1]

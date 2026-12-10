@@ -313,16 +313,37 @@ def playbook_commands(replay: Path, ref: Optional[str] = None) -> List[str]:
     return commands
 
 
+def build_label() -> str:
+    """Which PySpector produced the evidence: the commit of the snapshot the online pass runs (``pyspector/BUILD``,
+    written when the snapshot is made), else the installed package version."""
+    try:
+        text = (Path(__file__).resolve().parent.parent / "BUILD").read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    if re.fullmatch(r"[0-9a-f]{7,40}", text):
+        return "build %s" % text
+    try:
+        from importlib.metadata import version
+
+        return "version %s" % version("pyspector")
+    except Exception:  # noqa: BLE001 - a label only
+        return ""
+
+
 def _stage(report: Mapping[str, Any], stage: Path, ref: Optional[str] = None) -> None:
     replay = stage / REPLAY_NAME
     replay.write_text("#!/bin/sh\nexec cat -- %s\n" % shlex.quote(str(stage / "report.json")), encoding="utf-8")
     replay.chmod(0o700)
     lines = "".join("    - %s\n" % json.dumps(c) for c in playbook_commands(replay, ref))
+    label = build_label()
+    description = "Exploit verified in a sandbox, fix proven and peer-reviewed by PySpector%s" % (
+        " (%s)" % label if label else "")
     (stage / ".satori.yml").write_text(
         "settings:\n"
-        "  name: PySpector verified exploit\n"
+        "  name: PySpector\n"
+        "  description: %s\n"
         "  video: https://youtu.be/FOX1lDDR_ro\n"
-        "test:\n  run:\n" + lines,
+        "test:\n  run:\n%s" % (json.dumps(description), lines),
         encoding="utf-8",
     )
     (stage / "report.json").write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
