@@ -439,3 +439,16 @@ def test_online_ai_fix_defaults_follow_fix_and_local_only(monkeypatch):
     assert OnlineOptions(local_only=True, fix_advisor=seam).fix_ai() is seam
     assert OnlineOptions(fix=False, fix_advisor=seam).fix_ai() is None
     assert "fix_advisor" not in OnlineOptions(fix_advisor=seam).to_config()
+
+
+def test_a_fix_fitted_to_the_sandbox_is_refused():
+    from pyspector.fix.ai_fix import sandbox_artifact
+
+    original = "import httpx\n\n\ndef get(url):\n    return httpx.get(url)\n"
+    fitted = original.replace("import httpx\n", 'import httpx\nALLOWED = {"http://oracle:9000/healthz"}\n')
+    assert sandbox_artifact(original, fitted) == "//oracle"
+    assert sandbox_artifact(original, original.replace("url)", "url, timeout=5)")) is None
+    assert sandbox_artifact(original, original + "# pys0123456789abcdef\n") == "pys0123456789abcdef"
+    # what the application already had is not an artifact of the sandbox
+    with_oracle = 'ORACLE = "http://oracle:8080"\n' + original
+    assert sandbox_artifact(with_oracle, with_oracle + "x = 1\n") is None

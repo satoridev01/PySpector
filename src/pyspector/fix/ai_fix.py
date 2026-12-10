@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import difflib
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -68,7 +69,9 @@ SYSTEM_PROMPT = (
     "dangerous operation and the legitimate input contract does not require it, remove the interpreter and treat "
     "the value as data while preserving its ordinary visible/result behavior. Keep every other line exactly as it "
     "is: same formatting, quotes, indentation and comments. Use only the standard library and modules the file "
-    "already imports; do not add dependencies. Reply with the complete updated supplied source (only the excerpt "
+    "already imports; do not add dependencies. The hosts, tokens and paths of the verification sandbox (the oracle "
+    "service, pys... tokens, canary directories) exist only there: never name them in the fix, not even as defaults "
+    "or allowlist entries. Reply with the complete updated supplied source (only the excerpt "
     "when an excerpt was supplied) between a line containing only " + FILE_OPEN + " and a line containing only "
     + FILE_CLOSE + ", and nothing else."
 )
@@ -393,6 +396,20 @@ def candidate_text(request: FixAIRequest, reply_text: str) -> str:
     return proposed
 
 
+#: What exists only inside the verification sandbox: the oracle service, the per-run tokens, the canary and probe
+#: directories.  A fix that names them was fitted to the sandbox, not to the application.
+_SANDBOX_ARTIFACT = re.compile(r"\boracle:\d+|//oracle\b|\bpys[0-9a-f]{16}\b|pyspector[-_](?:canary|probe|oracle|state)|"
+                               r"<canary-dir>|/canary/")
+
+
+def sandbox_artifact(original: str, new_text: str) -> Optional[str]:
+    """The first sandbox artifact ``new_text`` names that ``original`` did not, else ``None``."""
+    for match in _SANDBOX_ARTIFACT.finditer(new_text):
+        if match.group(0) not in original:
+            return match.group(0)
+    return None
+
+
 def make_proposal(root: Path, request: FixAIRequest, new_text: str, strategy: str,
                   original_bytes: bytes) -> FixProposal:
     """Validate a model's whole-file candidate exactly like a codemod edit and wrap it as a proposal."""
@@ -410,6 +427,9 @@ def make_proposal(root: Path, request: FixAIRequest, new_text: str, strategy: st
         ast.parse(new_bytes, filename=rel)
     except (SyntaxError, ValueError) as exc:
         raise NoSafeFix("the changed file does not parse: %s" % exc, strategy)
+    leaked = sandbox_artifact(request.original, new_text)
+    if leaked:
+        raise NoSafeFix("the change names the verification sandbox (%s), which exists only there" % leaked, strategy)
     limit = MAX_SSRF_CHANGED_LINES if request.descriptor.family == "ssrf" else MAX_CHANGED_LINES
     changed = changed_lines(request.original, new_text)
     if changed > limit:
