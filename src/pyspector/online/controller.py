@@ -775,24 +775,6 @@ class OnlineController:
         hb.start()
         st = threading.Thread(target=status, name="online-status", daemon=True)
         st.start()
-        if opts.satori_sync and not opts.local_only:
-            def advisories() -> None:
-                """Advisory drafts, with PySpector's CVSS vectors, for the findings synced before the sync drafted
-                them (a sync drafts its own); never holds up the pass."""
-                from pyspector.online.satori import SyncState, draft_synced_advisories
-
-                try:
-                    client = opts.satori()
-                    drafted = draft_synced_advisories(client, SyncState(run_dir.root / "satori-sync.json"),
-                                                      run_dir.root / "runs", cancelled=self._stop.is_set
-                                                      ) if client is not None else []
-                except Exception as exc:  # noqa: BLE001 - advisory drafts never fail a pass
-                    events.emit("satori.advisories", error="%s: %s" % (type(exc).__name__, exc))
-                    return
-                if drafted:
-                    events.emit("satori.advisories", drafted=len(drafted), advisories=drafted)
-
-            threading.Thread(target=advisories, name="online-advisories", daemon=True).start()
         governor: Optional[Governor] = None
         if governing:
             def report(payload: Dict[str, Any]) -> None:

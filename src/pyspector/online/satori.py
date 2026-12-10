@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
-from pyspector.satori_format import PROOF_HEADING, advisory_markdown, jsspector_findings
+from pyspector.satori_format import jsspector_findings
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
 _EMPTY_LISTING = re.compile(r"^No [A-Za-z ]+ found\.?$")
@@ -175,110 +175,11 @@ class SatoriClient:
             raise SatoriError("satori local --sync failed: %s" % (message or "exit %d" % done.returncode), status)
         return (done.stdout or "") + (done.stderr or "")
 
-    def advisory_draft(self, issue_id: str) -> Dict[str, Any]:
-        """The security advisory of a Satori issue: its draft, created when the issue has none."""
-        return self.query(["issue", issue_id, "advisory"])
-
-    def edit_advisory(self, advisory_id: str, *, vector: Optional[str] = None, severity: Optional[str] = None,
-                      body: Optional[str] = None) -> None:
-        """Set a draft advisory's CVSS vector and severity and/or its description."""
-        args = ["advisory", advisory_id, "edit"]
-        if vector is not None and severity is not None:
-            args += ["--cvss-vector", vector, "--severity", severity.lower()]
-        with tempfile.TemporaryDirectory(prefix="pyspector-advisory-") as tmp:
-            if body is not None:
-                path = Path(tmp) / "body.md"
-                path.write_text(body, encoding="utf-8")
-                args += ["--body-file", str(path)]
-            if len(args) == 3:
-                return
-            done = self.run(args, timeout_s=60.0)
-        if done.returncode:
-            code, message = satori_error(done.stdout or "", done.stderr or "")
-            raise SatoriError("update of advisory %s failed: %s" % (advisory_id, message or "exit %d"
-                                                                    % done.returncode), code)
-
     def delete_report(self, report_id: str) -> None:
         done = self.run(["report", report_id, "delete"], timeout_s=60.0)
         if done.returncode:
             status, message = satori_error(done.stdout or "", done.stderr or "")
             raise SatoriError("report delete failed: %s" % (message or "exit %d" % done.returncode), status)
-
-
-# --------------------------------------------------------------------------------------------
-# CVSS of the advisories
-# --------------------------------------------------------------------------------------------
-
-def _issue_location(issue: Mapping[str, Any]) -> Tuple[str, int]:
-    snapshot = issue.get("snapshot") if isinstance(issue.get("snapshot"), Mapping) else {}
-    identity = issue.get("identity") if isinstance(issue.get("identity"), Mapping) else {}
-    path = str(snapshot.get("filePath") or identity.get("path") or "")
-    line = snapshot.get("lineNumber") or identity.get("start_line") or 0
-    try:
-        return re.sub(r"^(?:\./)+", "", path), int(line)
-    except (TypeError, ValueError):
-        return re.sub(r"^(?:\./)+", "", path), 0
-
-
-#: the advisory layout PySpector writes; a synced execution records the one its drafts have
-ADVISORY_FORMAT = 2
-_SATORI_LINK = re.compile(r"^Satori finding: https?://\S+$", re.M)
-
-
-def _satori_default(description: str) -> bool:
-    """Whether an advisory's description is the one Satori generated for the finding (never a person's text)."""
-    text = description.lstrip()
-    return text.startswith("### Affected:") and "### Analysis:" in text and PROOF_HEADING not in text
-
-
-def draft_advisories(client: "SatoriClient", issues: Sequence[Mapping[str, Any]],
-                     findings: Sequence[Mapping[str, Any]]) -> Tuple[List[Dict[str, str]], List[str]]:
-    """Create the security advisory draft of each synced Satori issue, as its issue reads: the description becomes
-    the finding's exploit, fix and code (``advisory_markdown``) in place of Satori's generic text, and the draft gets
-    the CVSS 4.0 vector PySpector rated the finding with and the severity CVSS derives from it (Satori publishes an
-    advisory only with both, agreeing).  ``findings`` are the synced findings (``jsspector_findings``), matched to
-    an issue by file and line.  A published advisory is never changed, nor a vector or a description someone else
-    set.  Returns ``(drafts updated, errors)``."""
-    from pyspector.cvss_rating import score
-
-    located: Dict[Tuple[str, int], Mapping[str, Any]] = {}
-    for finding in findings:
-        file, line = finding.get("file"), finding.get("line")
-        if file and line:
-            located[(re.sub(r"^(?:\./)+", "", str(file)), int(line))] = finding
-    done: List[Dict[str, str]] = []
-    errors: List[str] = []
-    for issue in issues:
-        issue_id = issue.get("id")
-        finding = located.get(_issue_location(issue))
-        if not isinstance(issue_id, str):
-            continue
-        if finding is None:
-            errors.append("%s: no synced finding at its location" % issue_id)
-            continue
-        vector = finding.get("cvss_vector")
-        scored = score(vector) if isinstance(vector, str) else None
-        if scored is None:
-            errors.append("%s: its finding has no CVSS rating" % issue_id)
-        try:
-            advisory = client.advisory_draft(issue_id)
-            advisory_id = advisory.get("id")
-            if not isinstance(advisory_id, str) or advisory.get("external_id"):
-                continue
-            description = str(advisory.get("description") or "")
-            rate = scored is not None and not advisory.get("cvss_vector")
-            rewrite = _satori_default(description)
-            if not (rate or rewrite):
-                continue
-            link = _SATORI_LINK.findall(description)
-            client.edit_advisory(advisory_id, vector=vector if rate else None, severity=scored[1] if rate else None,
-                                 body=advisory_markdown(finding, link[-1] if link else None) if rewrite else None)
-        except SatoriError as exc:
-            errors.append("%s: %s" % (issue_id, exc))
-            continue
-        done.append({"advisory": advisory_id, "issue": issue_id, "vector": str(vector or ""),
-                     "severity": scored[1] if scored else "", "body": "rewritten" if rewrite else "kept"})
-    return done, errors
 
 
 # --------------------------------------------------------------------------------------------
@@ -389,9 +290,6 @@ class SyncResult:
     error: Optional[str] = None
     account_refused: bool = False
     exploitability: Dict[str, int] = field(default_factory=dict)
-    #: the advisory drafts given their CVSS vector (``draft_advisories``) and why any could not be
-    advisories: List[Dict[str, str]] = field(default_factory=list)
-    advisory_errors: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v not in (None, {}, [], False, "") or k == "success"}
@@ -543,8 +441,6 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         else:
             result.error = "cancelled"
             return result
-        # every issue reaches Satori ready to publish: its advisory draft, with PySpector's CVSS vector
-        result.advisories, result.advisory_errors = draft_advisories(client, issues, report["findings"])
     except SatoriError as exc:
         result.error = str(exc)
         result.account_refused = exc.account_refused
@@ -556,47 +452,10 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
                                "fingerprints": sorted(str(f.get("fingerprint")) for f in approved),
                                "confirmed_status": "TP",
                                "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        if not result.advisory_errors:
-            data["synced"][key]["advisories_format"] = ADVISORY_FORMAT
     state.update(mark_synced)
     result.success = True
     return result
 
 
-def draft_synced_advisories(client: SatoriClient, state: SyncState, runs_dir: Path,
-                            cancelled: Callable[[], bool] = lambda: False) -> List[Dict[str, str]]:
-    """The advisory drafts of the findings synced before PySpector drafted them as they are now (``ADVISORY_FORMAT``):
-    each synced execution of ``state`` whose drafts are older, rated and written from its repository's report under
-    ``runs_dir``.  An execution is marked once every one of its issues has its draft."""
-    done: List[Dict[str, str]] = []
-    for key, entry in list((state.load().get("synced") or {}).items()):
-        if cancelled():
-            break
-        if not isinstance(entry, dict) or entry.get("advisories_format") == ADVISORY_FORMAT \
-                or not entry.get("execution_id"):
-            continue
-        repo_dir = Path(runs_dir) / str(entry.get("repository") or "").replace("/", "__")
-        try:
-            document = json.loads((repo_dir / "report.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        fingerprints = set(entry.get("fingerprints") or [])
-        synced = [i for i in document.get("issues") or [] if isinstance(i, dict)
-                  and str(i.get("fingerprint")) in fingerprints]
-        findings = sync_report(document, synced, repo_dir / "checkout")["findings"]
-        try:
-            drafted, errors = draft_advisories(client, client.issues(str(entry["execution_id"])), findings)
-        except SatoriError:
-            continue
-        done.extend(drafted)
-        if not errors:
-            def mark(data: Dict[str, Any], key: str = key) -> None:
-                if isinstance(data["synced"].get(key), dict):
-                    data["synced"][key]["advisories_format"] = ADVISORY_FORMAT
-            state.update(mark)
-    return done
-
-
-__all__ = ["ADVISORY_FORMAT", "SatoriClient", "SatoriError", "SyncResult", "SyncState", "approved_findings",
-           "draft_advisories",
-           "draft_synced_advisories", "satori_error", "sync_key", "sync_report", "synchronize"]
+__all__ = ["SatoriClient", "SatoriError", "SyncResult", "SyncState", "approved_findings", "satori_error", "sync_key",
+           "sync_report", "synchronize"]

@@ -17,7 +17,6 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
-import re
 from collections import OrderedDict
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -247,74 +246,4 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-#: a labelled line of a proof's evidence ("Payload: ...", "Negative control (the same request ...): ...")
-_EVIDENCE_LABEL = re.compile(r"^([A-Z][A-Za-z ]{1,40}(?: \([^)]{1,100}\))?):\s+(.+)$")
-#: the heading of the proof in an advisory PySpector writes (how its own bodies are told from Satori's default)
-PROOF_HEADING = "### Proof of concept"
-_MAX_OUTPUT = 3000
-_MAX_DIFF = 12000
-_MAX_AFFECTED = 6000
-
-
-def _fence(text: str, language: str = "") -> str:
-    """``text`` in a code fence longer than any run of backticks it holds."""
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return "%s%s\n%s\n%s" % (fence, language, text.rstrip("\n"), fence)
-
-
-def _clip(text: str, limit: int) -> str:
-    text = str(text or "")
-    return text if len(text) <= limit else text[:limit].rstrip() + "\n[... %d characters omitted ...]" % (
-        len(text) - limit)
-
-
-def advisory_markdown(finding: Mapping[str, Any], link: Optional[str] = None) -> str:
-    """A security advisory for a verified finding (a ``jsspector_findings`` entry), laid out as its Satori issue:
-    what it is and how severe, the exploit that proved it (the request, what it did, the response), the fix proven
-    against that exploit, and the code the request goes through."""
-    parts = ["### Summary\n\n**%s**\n\n%s" % (finding.get("title") or "Vulnerability",
-                                                str(finding.get("description") or "").strip())]
-    poc = _mapping(finding.get("poc"))
-    if poc.get("command"):
-        proof = [PROOF_HEADING, "The request below was sent to the application, started from this repository in an "
-                 "isolated sandbox:", _fence(str(poc["command"]), "bash")]
-        bullets: List[str] = []
-        loose: List[str] = []
-        summary = ""
-        for number, line in enumerate(str(poc.get("evidence") or "").splitlines()):
-            line = line.strip()
-            labelled = _EVIDENCE_LABEL.match(line)
-            if labelled:
-                bullets.append("- **%s:** %s" % (labelled.group(1), labelled.group(2)))
-            elif number == 0:
-                summary = line                # the verifier's own wording: only when nothing plainer says it
-            elif line:
-                loose.append(line)            # an excerpt of the output: the response below shows it in full
-        if summary and not bullets:
-            bullets.append("- **Verification:** %s" % summary)
-        if bullets:
-            proof.append("\n".join(bullets[:12]))
-        if poc.get("stdout"):
-            proof += ["Response:", _fence(_clip(poc["stdout"], _MAX_OUTPUT), "http")]
-        elif loose:
-            proof.append(_fence(_clip("\n".join(loose), _MAX_OUTPUT)))
-        parts.append("\n\n".join(proof))
-    fix = _mapping(finding.get("fix"))
-    if fix.get("diff"):
-        proven = fix.get("outcome") == "proven"
-        lead = ("This change blocks %s while the application's legitimate use keeps working%s; both were checked "
-                "in the same sandbox:" % ("the request above" if poc.get("command") else "the exploit",
-                                          " (HTTP %s)" % fix["benign_status"] if fix.get("benign_status") else "")
-                if proven else "A suggested change:")
-        parts.append("### Fix\n\n%s\n\n%s" % (lead, _fence(_clip(fix["diff"], _MAX_DIFF), "diff")))
-    elif finding.get("remediation"):
-        parts.append("### Remediation\n\n%s" % str(finding["remediation"]).strip())
-    if finding.get("affected"):
-        parts.append("### Affected code\n\n%s" % _clip(finding["affected"], _MAX_AFFECTED))
-    if link:
-        parts.append(link.strip())
-    return "\n\n".join(parts) + "\n"
-
-
-__all__ = ["PROOF_HEADING", "advisory_markdown", "jsspector_findings"]
+__all__ = ["jsspector_findings"]
