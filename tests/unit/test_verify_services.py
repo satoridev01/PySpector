@@ -100,6 +100,37 @@ def test_the_postgres_data_dir_follows_the_image_major():
     assert ServiceSpec("postgres", "postgres:16-alpine").data_dir() == "/var/lib/postgresql/data"
     assert ServiceSpec("postgres", "postgres:18").data_dir() == "/var/lib/postgresql"
     assert ServiceSpec("postgres", "postgres:latest").data_dir() == "/var/lib/postgresql"
+    # pgvector tags the PostgreSQL major after its own version (tags declared by projects of an online run)
+    for tag in ("0.8.7-pg18", "0.8.7-pg18-bookworm", "0.8.7-pg18-trixie", "0.8.7-pg19"):
+        assert ServiceSpec("postgres", "pgvector/pgvector:" + tag).data_dir() == "/var/lib/postgresql", tag
+    digest = "pgvector/pgvector:0.8.7-pg18-bookworm@sha256:" + "c2" * 32
+    assert ServiceSpec("postgres", digest).data_dir() == "/var/lib/postgresql"
+    assert ServiceSpec("postgres", "pgvector/pgvector:pg17").data_dir() == "/var/lib/postgresql/data"
+    assert ServiceSpec("postgres", "postgis/postgis:16-3.4-alpine").data_dir() == "/var/lib/postgresql/data"
+
+
+def test_a_password_the_compose_file_reads_from_a_secret_file_is_set_instead(tmp_path: Path):
+    # as an online run's projects declare it: the secret file is mounted from outside the repository
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  api:\n"
+        "    build: .\n"
+        "    environment:\n"
+        "      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password\n"
+        "    depends_on: [db]\n"
+        "  db:\n"
+        "    image: postgres:16-alpine\n"
+        "    environment:\n"
+        "      POSTGRES_USER: civic\n"
+        "      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password\n"
+        "    volumes:\n"
+        "      - ./secrets/postgres_password:/run/secrets/postgres_password:ro\n")
+    (tmp_path / "app.py").write_text("import os\nP = os.environ.get('POSTGRES_PASSWORD')\n")
+    plan = plan_services(tmp_path, ".", [], [], ["POSTGRES_PASSWORD"])
+    pg = plan.services[0]
+    assert "POSTGRES_PASSWORD_FILE" not in pg.env and pg.env["POSTGRES_PASSWORD"] == pg.password
+    assert pg.env["POSTGRES_USER"] == pg.user == "civic" and pg.env["POSTGRES_HOST_AUTH_METHOD"] == "trust"
+    assert plan.app_env["POSTGRES_PASSWORD"] == pg.password      # what the app falls back to without the file
 
 
 def test_startup_logs_name_the_services_the_app_still_needs():

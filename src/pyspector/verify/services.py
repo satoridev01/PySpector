@@ -115,7 +115,10 @@ def _postgres_major(image: str) -> Optional[int]:
     if ":" not in name:
         return None
     tag = name.split(":", 1)[1]
-    tag = tag[2:] if tag.startswith("pg") else tag
+    # pgvector names the PostgreSQL major "pg<major>", alone or after its own version ("pg17", "0.8.7-pg18-trixie")
+    labelled = re.search(r"(?:^|-)pg(\d+)", tag)
+    if labelled:
+        return int(labelled.group(1))
     digits = re.match(r"^(\d+)", tag)
     return int(digits.group(1)) if digits else None
 
@@ -299,6 +302,9 @@ def _sidecar(kind: str, image: str, aliases: Sequence[str], env: Dict[str, str],
         env.setdefault("MYSQL_DATABASE", SANDBOX_DATABASE)
     elif kind == "mongo":
         env = {k: v for k, v in env.items() if not k.startswith("MONGO_INITDB_ROOT_")}   # no auth: any client connects
+    # The official images also read a variable from the file its "<VAR>_FILE" names (a secret mounted from outside the
+    # repository, which the sandbox does not have) and refuse to start when both are set: the value set here wins.
+    env = {k: v for k, v in env.items() if not (k.endswith("_FILE") and k[:-len("_FILE")] in env)}
     spec = ServiceSpec(kind=kind, image=image, aliases=list(dict.fromkeys(a for a in aliases if a)), env=env,
                        files=dict(files or {}))
     spec.user, spec.password, spec.database = _credentials(kind, env)
