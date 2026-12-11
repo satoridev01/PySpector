@@ -1421,10 +1421,14 @@ _NO_VALUE = object()
 
 def _annotated_args(factory, required):
     """Arguments built from the parameters' annotations (``create_app(settings: Settings)`` -> ``Settings()``,
-    which reads its values from the environment), or ``None`` when one cannot be built."""
+    which reads its values from the environment), or ``None`` when a parameter is not annotated with a class.  When a
+    declared class cannot be built, what its constructor raised is raised: the app's own error, which a start remedy
+    can act on (a missing setting), where a conventional config name would only fail on the wrong type."""
     args = []
     for param in required:
         kind = param.annotation
+        if kind is param.empty:
+            return None                   # not annotated: a conventional config name may be what it takes
         if isinstance(kind, str):
             try:
                 kind = eval(kind, dict(getattr(factory, "__globals__", {})))  # noqa: S307 - the app's own annotation
@@ -1438,7 +1442,7 @@ def _annotated_args(factory, required):
                 kind = found[0]
         if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple):
             return None
-        built = _NO_VALUE
+        built, error = _NO_VALUE, None
         for maker in [kind] + [getattr(kind, n, None) for n in ("resolve", "from_env", "from_environ", "load",
                                                                   "default", "defaults", "create", "get")]:
             if not callable(maker):
@@ -1446,10 +1450,11 @@ def _annotated_args(factory, required):
             try:
                 built = maker()
                 break
-            except Exception:  # noqa: BLE001 - this constructor needs arguments: try the next one
+            except Exception as exc:  # noqa: BLE001 - this constructor needs arguments: try the next one
+                error = error or exc
                 continue
         if built is _NO_VALUE:
-            return None
+            raise error if error is not None else TypeError("%s cannot be built" % kind.__name__)
         args.append(built)
     return args
 
@@ -1462,13 +1467,10 @@ def _call_factory(factory):
                     if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
         if not required:
             raise
-        last = first
         built = _annotated_args(factory, required)
         if built is not None:
-            try:
-                return factory(*built)
-            except Exception as inner:  # noqa: BLE001 - try the conventional config names
-                last = inner
+            return factory(*built)       # the objects its annotations declare: its own error, if any, stands
+        last = first
         for value in ("development", "default", "production", "testing"):
             try:
                 return factory(*([value] + [None] * (len(required) - 1)))

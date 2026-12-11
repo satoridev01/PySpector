@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import HttpResult
 from pyspector.verify.session import Session, apply, capture, is_auth_challenge
@@ -164,6 +166,43 @@ def test_the_launchers_build_a_factory_argument_from_its_annotation():
         ns = {"__name__": "pyspector_launch_test", "__file__": "/tmp/pyspector_launch.py"}
         exec(compile(text, "launcher", "exec"), ns)   # noqa: S102 - our own generated launcher
         assert ns["_call_factory"](create_app) == {"config": "config.toml"}, module.__name__
+
+
+def test_the_launchers_raise_the_apps_own_error_for_an_argument_its_annotation_declares():
+    """msyzzm/asset_store and almondshawarma/mnemosyne-public: ``create_app(settings: Settings)`` was retried with the
+    string "development" and reported ``'str' object has no attribute 'db_path'`` / ``'ledger'``, hiding the error a
+    start remedy could act on: the settings that cannot be built, the database the app cannot open."""
+    import dataclasses
+    import sqlite3
+
+    from pyspector.verify.adapters import _fastapi_launch, flask
+
+    @dataclasses.dataclass
+    class Settings:                       # assetindex/config.py: fields without defaults
+        roots: dict
+        data_dir: str
+
+    def create_app(settings: Settings):
+        return settings.db_path
+
+    class LedgerSettings:                 # mnemosyne/config.py: every field has a default
+        ledger = "/ledger/helios.db"
+
+    def create_ledger_app(settings: LedgerSettings):
+        return sqlite3.connect(settings.ledger)
+
+    create_app.__annotations__ = {"settings": Settings}
+    create_ledger_app.__annotations__ = {"settings": LedgerSettings}
+    for module in (flask, _fastapi_launch):
+        text = module.render_launcher("app", "app.py", "create_app", True, ["."])
+        ns = {"__name__": "pyspector_launch_test", "__file__": "/tmp/pyspector_launch.py"}
+        exec(compile(text, "launcher", "exec"), ns)   # noqa: S102 - our own generated launcher
+        with pytest.raises(TypeError, match="'roots' and 'data_dir'"):
+            ns["_call_factory"](create_app)
+        with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+            ns["_call_factory"](create_ledger_app)
+        # a parameter without an annotation still gets the conventional config names
+        assert ns["_call_factory"](lambda config_name: {"development": "dev"}[config_name]) == "dev"
 
 
 def test_a_legitimate_control_refused_as_invalid_input_does_not_block_the_proof():
