@@ -780,6 +780,33 @@ class _Route:
         self.body_kind, self.extras = body_kind, extras or {}
 
 
+# app modules of the online run's projects that import relatively (FacILPI and CRS-01: backend/src/main.py,
+# akamaxe/kapacitet-plus: src/kapacitet/api/main.py, BENXAUTOMATION: autoclip-app/autoclip_app/app.py)
+@pytest.mark.parametrize("files,app_dir,module,name,path", [
+    ({"backend/requirements.txt": "fastapi\n", "backend/src/__init__.py": "",
+      "backend/src/main.py": "from .config import settings\n"}, "backend", "backend/src/main.py", "src.main", "."),
+    ({"src/kapacitet/__init__.py": "__version__ = '1'\n", "src/kapacitet/api/__init__.py": "",
+      "src/kapacitet/api/main.py": "from .. import __version__, actor, features, geo, telemetry\n"},
+     "src/kapacitet/api", "src/kapacitet/api/main.py", "kapacitet.api.main", "../.."),
+    ({"autoclip-app/autoclip_app/app.py": "from .pipeline import process\n"}, ".",
+     "autoclip-app/autoclip_app/app.py", "autoclip_app.app", "autoclip-app"),
+])
+def test_a_module_that_imports_relatively_is_launched_as_part_of_its_package(tmp_path, files, app_dir, module, name,
+                                                                            path):
+    for rel, text in files.items():
+        write(tmp_path, rel, text)
+    index = C.ModuleIndex(tmp_path, app_dir)
+    got, paths = C.launcher_import(index, tmp_path / module, tmp_path / app_dir)
+    assert got == name and path in paths
+
+
+def test_a_module_without_relative_imports_keeps_its_name_and_path(tmp_path):
+    write(tmp_path, "backend/src/main.py", "from fastapi import FastAPI\napp = FastAPI()\n")
+    index = C.ModuleIndex(tmp_path, "backend")
+    assert C.launcher_import(index, tmp_path / "backend/src/main.py", tmp_path / "backend") == (
+        index.module_name(tmp_path / "backend/src/main.py"), [".", "..", "src"])
+
+
 def test_assemble_request_encodings():
     params = [InputSpec("q", "query", True), InputSpec("opt", "query", False, default="x"),
               InputSpec("sid", "cookie", True), InputSpec("X-Token", "header", False),

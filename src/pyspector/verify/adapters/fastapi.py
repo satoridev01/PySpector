@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import os
 import posixpath
 import re
 from pathlib import Path
@@ -369,17 +368,10 @@ class FastAPIAdapter(FrameworkAdapter):
                       seeded_dirs=seeded)
         generated: Optional[LaunchSpec] = None
         if entry is not None:
-            modname = proj.index.module_name(entry.module.path)
             attr, factory = entry.attr, (False if entry.origin == "factory-call" else entry.factory)
-            valid = bool(modname and all(re.match(r"^[A-Za-z_]\w*$", p) for p in modname.split(".")))
-            rel_paths: List[str] = []
-            for r in proj.index.roots:
-                try:
-                    rel_paths.append(posixpath.normpath(Path(os.path.relpath(str(r), str(base))).as_posix()))
-                except ValueError:
-                    continue
+            modname, rel_paths = C.launcher_import(proj.index, entry.module.path, base)
             file_rel = posixpath.relpath(entry.module.rel, app_dir) if app_dir not in ("", ".") else entry.module.rel
-            text = render_launcher(modname if valid else None, file_rel, attr, factory, rel_paths)
+            text = render_launcher(modname, file_rel, attr, factory, rel_paths)
             extra = dict(extra_files)
             extra[prefix + LAUNCHER_NAME] = text
             generated = LaunchSpec(command=["python", LAUNCHER_NAME, C.PORT_TOKEN], install_commands=list(install),

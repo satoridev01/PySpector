@@ -1062,6 +1062,28 @@ def test_native_uvicorn_command_serves_package_app(tmp_path: Path):
     assert got["/admin/run"][0] == 405                              # POST-only: the route exists at the discovered path
 
 
+def test_generated_launcher_serves_an_app_module_that_imports_relatively(tmp_path: Path):
+    # the layout of FacILPI and CRS-01 in the online run: backend/src/main.py imports its package relatively
+    write(tmp_path, "backend/requirements.txt", "fastapi\nuvicorn\n")
+    write(tmp_path, "backend/src/__init__.py", "")
+    write(tmp_path, "backend/src/config.py", "settings = {'name': 'x'}\n")
+    write(tmp_path, "backend/src/main.py", """
+        from fastapi import FastAPI
+
+        from .config import settings
+
+        app = FastAPI()
+
+
+        @app.get("/health")
+        def health():
+            return settings
+        """)
+    app = discover(tmp_path)
+    got = _serve(tmp_path, app.launch, ["/health"])
+    assert got["/health"] == (200, '{"name":"x"}')
+
+
 def test_generated_launcher_serves_starlette_tables(tmp_path: Path):
     root = fixture(tmp_path, "cmd_starlette")
     app = discover(root)

@@ -2437,6 +2437,45 @@ class ModuleIndex:
         return (file, ".".join(rest)) if rest else (file, None)
 
 
+_IDENTIFIER = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def launcher_import(index: ModuleIndex, module_path: Path, base: Path) -> Tuple[Optional[str], List[str]]:
+    """The dotted name a generated launcher in ``base`` imports ``module_path`` by (``None``: by its file) and the
+    ``sys.path`` entries it needs, relative to ``base``: the index's roots.  A module that imports relatively is
+    imported as part of its package - from the directory as many levels up as its deepest relative import reaches,
+    further up while that directory is itself a package - so ``from .. import x`` in ``src/kapacitet/api/main.py``
+    resolves (``kapacitet.api.main`` from ``src``, not ``main`` from ``src/kapacitet/api``)."""
+    paths: List[str] = []
+    for r in index.roots:
+        try:
+            paths.append(posixpath.normpath(Path(os.path.relpath(str(r), str(base))).as_posix()))
+        except ValueError:
+            continue
+    name = index.module_name(module_path)
+    tree = parse_python(Path(module_path))
+    depth = max([node.level for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level]
+                or [0]) if tree is not None else 0
+    if depth:
+        module = Path(module_path).resolve()
+        package_root = module.parent
+        for _ in range(depth):
+            package_root = package_root.parent
+        while (package_root / "__init__.py").is_file() and package_root != index.root:
+            package_root = package_root.parent
+        if package_root == index.root or index.root in package_root.parents:
+            parts = list(module.relative_to(package_root).with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts.pop()
+            if parts and all(_IDENTIFIER.match(p) for p in parts):
+                name = ".".join(parts)
+                rel = posixpath.normpath(Path(os.path.relpath(str(package_root), str(base))).as_posix())
+                if rel not in paths:
+                    paths.insert(0, rel)
+    valid = bool(name and all(_IDENTIFIER.match(p) for p in name.split(".")))
+    return (name if valid else None), paths
+
+
 def _defines_name(path: Path, name: str) -> bool:
     tree = parse_python(Path(path))
     if tree is None:
