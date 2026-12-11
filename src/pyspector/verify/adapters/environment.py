@@ -671,6 +671,12 @@ def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[
             # the range's alternative is what an unpinned project gets: the default when the range admits it
             add(runtime_for_series(DEFAULT_PYTHON if C.series_satisfies(DEFAULT_PYTHON, spec)
                                    else series_from_range(spec), environment.ranges[0]))
+        if not any(r.python for r in runtimes):
+            # images that name no Python (one the project builds locally, a private registry's): when none of them can
+            # be used, the runtime of a project that declares none is next
+            series = (series_from_range(spec) if spec and not C.series_satisfies(DEFAULT_PYTHON, spec) else None) \
+                or DEFAULT_PYTHON
+            add(runtime_for_series(series, Declaration(DEFAULT, series, "")))
         return environment
     if spec and not C.series_satisfies(DEFAULT_PYTHON, spec):
         if add(runtime_for_series(series_from_range(spec), environment.ranges[0])) is not None:

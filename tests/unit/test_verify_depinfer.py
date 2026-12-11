@@ -273,6 +273,22 @@ def test_a_failed_install_is_retried_only_on_the_runtimes_the_project_declares(t
         "runtime: the dependencies do not install on python:3.10-slim; retried on python:3.9-slim (declared by ci.yml:7)"]
 
 
+def test_an_image_that_cannot_be_pulled_is_replaced_by_the_next_declared_runtime(tmp_path):
+    # cfstyle/ai-capability-hub declares FROM mcp-runner:latest, an image its compose builds locally
+    engine, app, inst = _engine_and_app(tmp_path)
+    app.launch = LaunchSpec(command=["python", "app.py"], base_image="mcp-runner:latest", runtime_source="Dockerfile:1",
+                            runtime_alternatives=[{"image": "python:3.12-slim", "python": "3.12", "kind": "default",
+                                                   "source": ""}])
+    sandbox = _FakeSandbox([StartError("build-failed", "ERROR: failed to build: failed to solve: mcp-runner:latest: "
+                                       "failed to resolve source metadata for docker.io/library/mcp-runner:latest: "
+                                       "pull access denied, repository does not exist or may require authorization: "
+                                       "server message: insufficient_scope: authorization failed"), "ok"])
+    sandbox.kind = "docker"
+    _start(engine, sandbox, app, inst, tmp_path)
+    assert [l.base_image for l in sandbox.launches] == ["mcp-runner:latest", "python:3.12-slim"]
+    assert any(n.startswith("runtime: the image mcp-runner:latest cannot be pulled") for n in app.notes)
+
+
 def test_without_another_declared_runtime_the_install_failure_is_reported(tmp_path):
     engine, app, inst = _engine_and_app(tmp_path)
     sandbox = _FakeSandbox([StartError("dependency-install-failed", "pip: numpy==1.19.5 has no wheel for 3.12"),

@@ -101,6 +101,13 @@ def test_a_stage_built_on_another_has_what_that_stage_installed(tmp_path):
     assert (rt.image, rt.packages, rt.package_tool) == ("python:3.9-alpine", ("bind-tools",), "apk")
 
 
+def test_an_image_that_names_no_python_is_followed_by_the_default_runtime(tmp_path):
+    write(tmp_path, "Dockerfile", "FROM mcp-runner:latest\n")         # cfstyle/ai-capability-hub, built by compose
+    env = E.declared_environment(tmp_path)
+    assert env.runtime.image == "mcp-runner:latest"
+    assert [a.image for a in env.alternatives] == ["python:%s-slim" % DEFAULT_PYTHON]
+
+
 def test_an_image_of_any_distribution_is_used_and_only_unusable_declarations_are_skipped(tmp_path):
     write(tmp_path, "Dockerfile", "FROM ubuntu:24.04\n")
     write(tmp_path, ".python-version", "3.6.15\n")

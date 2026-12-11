@@ -383,9 +383,12 @@ class VerificationEngine:
                 first_error = last
             if last.reason == "build-failed" and "timed out" in (last.detail or ""):
                 timed_out.add(_deps_key(launch))
-            if last.reason == "dependency-install-failed" and dist_for_missing_module(last.detail) is None:
-                # the dependencies themselves do not install: every fallback shares them
-                if candidate is not uninferred and uninferred is not None:
+            unavailable = _base_unavailable(last)
+            if unavailable or (last.reason == "dependency-install-failed"
+                               and dist_for_missing_module(last.detail) is None):
+                # the dependencies themselves do not install (every fallback shares them), or the declared image
+                # cannot be pulled (every fallback builds on it)
+                if not unavailable and candidate is not uninferred and uninferred is not None:
                     index = len(candidates)
                     continue
                 if runtime_alternatives:
@@ -393,9 +396,11 @@ class VerificationEngine:
                     events.emit("verify.start.runtime_alternative", image=alternative.get("image"),
                                 source=alternative.get("source"))
                     failed_on = getattr(launch, "base_image", None) or getattr(launch, "python_version", None)
-                    note = "runtime: the dependencies do not install on %s; retried on %s" % (
+                    note = ("runtime: the image %s cannot be pulled; retried on %s" if unavailable else
+                            "runtime: the dependencies do not install on %s; retried on %s") % (
                         failed_on or "the declared runtime", describe_alternative(alternative))
-                    app.notes = [n for n in app.notes if not n.startswith("runtime: the dependencies")] + [note]
+                    app.notes = [n for n in app.notes
+                                 if not n.startswith(("runtime: the dependencies", "runtime: the image"))] + [note]
                     candidates = [_dc_replace(app.launch, runtime_alternatives=list(runtime_alternatives),
                                               **runtime_choice(alternative))]
                     uninferred = None
@@ -1510,6 +1515,13 @@ def _gate_of(result: Any) -> Optional[str]:
 
 def _build_timeout(error: Any) -> bool:
     return getattr(error, "reason", "") == "build-failed" and "timed out" in (getattr(error, "detail", "") or "")
+
+
+def _base_unavailable(error: Any) -> bool:
+    """The build failed on its ``FROM``: the declared image cannot be pulled (built locally by the project, kept in
+    a private registry), as BuildKit reports it."""
+    return getattr(error, "reason", "") == "build-failed" and \
+        "failed to resolve source metadata for" in (getattr(error, "detail", "") or "")
 
 
 def _deps_key(launch: Any) -> Tuple[Any, ...]:
