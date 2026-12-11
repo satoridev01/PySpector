@@ -166,10 +166,11 @@ _SET_IMPERATIVE = re.compile(r"(?:^|[:\"'(]\s*|\.\s+)Set ([A-Z][A-Z0-9_]{2,80})\
 _NOT_SET = re.compile(
     r"(?:setting|set|provide|define|export) (?:the )?[`'\"]?([A-Z][A-Z0-9_]{2,80})[`'\"]? (?:environment|env) "
     r"var(?:iable)?|"
-    r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
+    r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\b\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
     r"\b([A-Z][A-Z0-9_]{2,80})['\"`]?\s+(?:(?:environment |env )?var(?:iable)?\s+)?(?:is not set|must be set|is "
     r"required|is missing|not set|not found in (?:the )?environment|is undefined|ist nicht gesetzt|nicht gesetzt|"
-    r"fehlt|no est[aá] definid[ao]|no definid[ao]|n'est pas d[ée]finie|non d[ée]finie|n[aã]o (?:est[aá] )?definid[ao]|"
+    r"fehlt|no est[aá] definid[ao]|no definid[ao]|n'est pas d[ée]finie|non d[ée]finie|manquante|"
+    r"ortam de[gğ]i[sş]keni zorunlu|n[aã]o (?:est[aá] )?definid[ao]|"
     r"未设置|未配置|が設定されていません)|(?:Umgebungsvariable|variable de entorno|variable d'environnement|"
     r"vari[aá]vel de ambiente|环境变量)\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})", re.I)
 _APP_FRAME = re.compile(r'File "/app/([^"]+)", line (\d+)')
@@ -423,7 +424,10 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             found[name] = (False, "=" + default)          # an explicit value (see test_value)
     for name, value in overrides.items():
         found[name] = (False, "=!" + value)               # replaces a value already set
-    return [(name, literal, kind) for name, (literal, kind) in found.items()]
+    from pyspector.verify.services import SANDBOX_OWNED
+
+    # the sandbox sets these itself (the interpreter's PATH, the port to listen on): never a setting the app lacks
+    return [(name, literal, kind) for name, (literal, kind) in found.items() if name not in SANDBOX_OWNED]
 
 
 def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
@@ -441,7 +445,9 @@ def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
         for name in _SUBSCRIPT_ENV.findall(text):
             if name not in names:
                 names.append(name)
-    return names
+    from pyspector.verify.services import SANDBOX_OWNED
+
+    return [name for name in names if name not in SANDBOX_OWNED]       # set by the sandbox itself
 
 
 def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:

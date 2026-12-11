@@ -313,6 +313,21 @@ def test_settings_named_in_other_languages_and_env_files_from_the_template(tmp_p
     assert kind == "env-file" and new.extra_files[".env"] == "SERVERS=a\n"
 
 
+def test_a_django_traceback_names_no_setting_and_the_sandboxs_own_variables_are_never_set(tmp_path):
+    # the build-time migrate of Django projects of an online run (Turkish and French messages, Django's own frame)
+    frame = "#16 0.447     mod = importlib.import_module(self.SETTINGS_MODULE)\n"
+    turkish = frame + ("#16 0.447 django.core.exceptions.ImproperlyConfigured: DEBUG=False iken SECRET_KEY ortam "
+                       "değişkeni zorunludur.\n")
+    assert missing_settings(frame, None) == []
+    assert [n for n, _, _ in missing_settings(turkish, None)] == ["SECRET_KEY"]
+    french = "RuntimeError: DJANGO_SECRET_KEY manquante : la définir dans .env (voir .env.example)."
+    assert [n for n, _, _ in missing_settings(french, None)] == ["DJANGO_SECRET_KEY"]
+    (tmp_path / "tools.py").write_text('import os\nBIN = os.environ["PATH"].split(":")\nK = os.environ["APP_TOKEN"]\n')
+    new, kind, _ = remedy(launch(), turkish, root=tmp_path)
+    assert kind == "missing-env" and "PATH" not in new.env and new.env["APP_TOKEN"]
+    assert set(new.setup_env) == {"SECRET_KEY", "APP_TOKEN"}
+
+
 def test_template_values_with_unresolved_references_are_not_used(tmp_path):
     (tmp_path / ".env.example").write_text("DB_PORT=${POSTGRES_PORT:-5432}\nAPP_NAME=shop\n")
     from pyspector.verify.start_remedies import _template_values
