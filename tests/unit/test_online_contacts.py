@@ -175,6 +175,33 @@ def test_the_pipeline_keeps_the_contacts_of_a_repository(tmp_path):
     assert local.paths == [] and local.queries == []
 
 
+def test_a_channel_the_contact_check_found_stays_when_github_does_not_answer_the_later_lookup(tmp_path):
+    from types import SimpleNamespace
+
+    from pyspector.online.pipeline import _record_contacts
+    from pyspector.online.report import RepoResult
+
+    # amirowaisy72/post-to-prospect-pipeline in the online run: the contact check found the owner's public email,
+    # and when its finding was verified GitHub's hourly budget was spent
+    gate = repository_contacts("acme/app", None, FakeGitHub({}, owner_answer(email="owner@acme.io")),
+                               first_channel=True)
+    assert gate.reachable
+    spent = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": 0},
+                       GitHubError("GitHub GraphQL answered no data (API rate limit already exceeded for user ID "
+                                   "89515805.)"))
+    result = RepoResult(repo="acme/app")
+    _record_contacts(SimpleNamespace(github=spent), tmp_path, tmp_path, "acme/app", result, known=gate)
+    assert result.contacts["reachable"] and result.contacts["security_advisories"] == "unknown"
+    assert [c["email"] for c in result.contacts["contact_emails"]] == ["owner@acme.io"]
+    # a lookup that answers keeps what it finds, and a definite answer on private reporting wins
+    answered = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": False}},
+                          owner_answer(email="owner@acme.io"))
+    result = RepoResult(repo="acme/app")
+    _record_contacts(SimpleNamespace(github=answered), tmp_path, tmp_path, "acme/app", result, known=gate)
+    assert result.contacts["security_advisories"] == "disabled"
+    assert [c["email"] for c in result.contacts["contact_emails"]] == ["owner@acme.io"]
+
+
 def test_the_satori_sync_carries_the_contacts_as_tags_and_report_fields(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import threading

@@ -1280,10 +1280,11 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.reason = "exact source tree already processed as %s" % duplicate
             return result
         # ---- contacts -----------------------------------------------------------------------
+        gate_contacts = None
         if not opts.analyze_uncontactable and ctx.github is not None and _GITHUB_NAME.match(name):
             ctx.phase = "contacts"
             with rlog.phase("contact_check") as extra:
-                uncontactable = _contact_skip(ctx, checkout, name)
+                gate_contacts, uncontactable = _contact_skip(ctx, checkout, name)
                 extra["skip"] = uncontactable[0] if uncontactable else None
             if uncontactable is not None:
                 result.outcome, result.retryable, result.reason = uncontactable
@@ -1365,7 +1366,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             check()
             ctx.phase = "contacts"
             with rlog.phase("contacts") as extra:
-                _record_contacts(ctx, repo_dir, checkout, name, result)
+                _record_contacts(ctx, repo_dir, checkout, name, result, known=gate_contacts)
                 extra["reachable"] = bool(result.contacts.get("reachable"))
         review_feedback: Optional[Dict[str, Mapping[str, Any]]] = None
         if result.verified and opts.peer_review_wanted():
@@ -1642,28 +1643,32 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
 _GITHUB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
 
 
-def _contact_skip(ctx: RepoContext, checkout: Path, name: str) -> Optional[Tuple[str, bool, str]]:
-    """``(outcome, retryable, reason)`` when an online run does not analyze ``name``: nobody could be told about
-    what it finds, since its maintainers publish no channel (``skipped``), or GitHub did not answer whether they do
-    (``failed`` and retried, as the channels exist independently of the commit); ``None`` when one is found."""
+def _contact_skip(ctx: RepoContext, checkout: Path, name: str) -> Tuple[Any, Optional[Tuple[str, bool, str]]]:
+    """The channels found until the first one, and ``(outcome, retryable, reason)`` when an online run does not
+    analyze ``name``: nobody could be told about what it finds, since its maintainers publish no channel
+    (``skipped``), or GitHub did not answer whether they do (``failed`` and retried, as the channels exist
+    independently of the commit); ``None`` when one is found."""
     from pyspector.online.contacts import contact_skip_reason, repository_contacts
 
     try:
         found = repository_contacts(name, checkout, ctx.github, first_channel=True)
     except Exception as exc:  # noqa: BLE001 - contact metadata never fails a repository for good
-        return "failed", True, "contactability unknown: %s: %s" % (type(exc).__name__, _short(exc, 200))
+        return None, ("failed", True, "contactability unknown: %s: %s" % (type(exc).__name__, _short(exc, 200)))
     reason = contact_skip_reason(found)
     if reason == "no-contact-channel":
-        return "skipped", False, "no contact channel: no email, LinkedIn profile or private vulnerability reporting"
+        return found, ("skipped", False,
+                       "no contact channel: no email, LinkedIn profile or private vulnerability reporting")
     if reason == "contactability-unknown":
-        return "failed", True, "contactability unknown: %s" % _short("; ".join(found.errors), 200)
-    return None
+        return found, ("failed", True, "contactability unknown: %s" % _short("; ".join(found.errors), 200))
+    return found, None
 
 
-def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult) -> None:
+def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
+                     known: Any = None) -> None:
     """How to reach the maintainers of a repository with a verified finding (``online.contacts``): kept in the
     result and in ``contacts.json`` (Satori shows them with each synchronized issue) so a person can decide how to
-    tell them."""
+    tell them.  ``known`` holds the channels the contact check already found: they stay when GitHub does not answer
+    this later lookup."""
     from pyspector.online.contacts import repository_contacts
 
     # GitHub is asked only for a remote GitHub repository (the controller passes its client); otherwise the
@@ -1671,9 +1676,13 @@ def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str
     client = ctx.github if _GITHUB_NAME.match(name) else None
     try:
         found = repository_contacts(name, checkout, client)
+        if known is not None:
+            found = found.merged_with(known)
     except Exception as exc:  # noqa: BLE001 - never fail a repository over contact metadata
-        result.contacts = {"error": "%s: %s" % (type(exc).__name__, _short(exc, 200))}
-        return
+        if known is None:
+            result.contacts = {"error": "%s: %s" % (type(exc).__name__, _short(exc, 200))}
+            return
+        found = known
     result.contacts = found.to_dict()
     atomic_write_json(repo_dir / "contacts.json", result.contacts)
 

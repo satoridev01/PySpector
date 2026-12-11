@@ -370,6 +370,18 @@ class RepositoryContacts:
             out["security_policy_url"] = self.security_policy_url
         return out
 
+    def merged_with(self, earlier: "RepositoryContacts") -> "RepositoryContacts":
+        """These channels together with those an earlier lookup of the same repository found: a channel stays known
+        when GitHub did not answer this lookup (its hourly budget spent), and a definite answer on private
+        vulnerability reporting wins over ``unknown``."""
+        return RepositoryContacts(
+            security_advisories=(self.security_advisories if self.security_advisories != "unknown"
+                                 else earlier.security_advisories),
+            security_policy_url=self.security_policy_url or earlier.security_policy_url,
+            emails=merge(list(self.emails) + list(earlier.emails)),
+            socials=merge_socials(list(self.socials) + list(earlier.socials)),
+            errors=list(self.errors))
+
 
 def repository_contacts(repository: str, checkout: Optional[Path], client: Any = None, *,
                         first_channel: bool = False) -> RepositoryContacts:
