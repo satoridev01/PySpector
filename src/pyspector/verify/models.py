@@ -595,8 +595,8 @@ class VerificationResult:
         canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:
             from pyspector.verify.presentation import (
-                HTTP_SECTION, TRANSCRIPT_LIMIT, effect_block, id_output, markers_for, oracle_log_line,
-                transcript_excerpt)
+                HTTP_SECTION, TRANSCRIPT_LIMIT, demonstration_block, effect_block, id_output, markers_for,
+                oracle_log_line, transcript_excerpt)
 
             curls = self.reproduction.curl or [r.curl(base_url) for r in self.reproduction.requests]
             evidence = str(exploitation.get("how") or "")
@@ -623,10 +623,12 @@ class VerificationResult:
                 target = str((self.oracle.data or {}).get("target") or "the requested system file")
                 evidence += "; the HTTP output below contains data read from %s" % target
             full = self.reproduction.stdout or ""
-            limit = max(600, TRANSCRIPT_LIMIT - len(effect) - len(HTTP_SECTION) - 1)
+            # what a reader sees first: the out-of-band effect, else the harmless demonstration (``id``)
+            lead = effect or demonstration_block(shown)
+            limit = max(600, TRANSCRIPT_LIMIT - len(lead) - len(HTTP_SECTION) - 1)
             compact = transcript_excerpt(full, markers_for(self), limit=limit) if full else ""
-            if effect:
-                compact = effect + HTTP_SECTION + "\n" + compact
+            if lead:
+                compact = lead + HTTP_SECTION + "\n" + compact
             summary: List[str] = []
             if shown.get("payload"):
                 summary.append("Payload: %s." % str(shown["payload"]).rstrip("."))

@@ -286,6 +286,17 @@ def effect_block(shown: Mapping[str, Any], oracle_kind: str) -> str:
     return ""
 
 
+def demonstration_block(shown: Mapping[str, Any]) -> str:
+    """The harmless demonstration of a verified sink as the first lines of a PoC output, when the proof itself is in
+    the response (a computed value): what ``id`` answered reads at a glance, where Satori keeps only the start of the
+    evidence text (``""`` without a demonstration that printed one)."""
+    demo = shown.get("demonstration") or {}
+    uid = id_output(demo.get("output"))
+    if not uid:
+        return ""
+    return "== demonstration: %s ==\n%s\n" % (demo.get("what") or "a follow-up request", uid)
+
+
 def negative_summary(result: Any, base_url: str) -> Optional[Dict[str, str]]:
     plan = getattr(result, "plan", None)
     if plan is None:

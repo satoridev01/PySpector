@@ -320,6 +320,9 @@ def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
                            "documented_usage": {"value": "7*7", "source": "templates/calc.html:1", "status": 200}}
     poc = result.to_report_fields()["poc"]
     assert "1193359" in poc["stdout"] and len(poc["stdout"]) < len(poc["stdout_full"])
+    # the demonstration leads the output: Satori keeps only the start of the evidence text
+    assert poc["stdout"].startswith("== demonstration: the same slot evaluates id ==\nuid=10001(app) gid=10001(app)\n"
+                                    "== HTTP response to the exploit request ==\nHTTP/1.1 200 OK")
     for needle in ("Payload: the form field", "Observed: the response contains 1193359",
                    "Negative control (the same request with a benign value): HTTP 200; no effect",
                    "Demonstration (the same slot evaluates id): uid=10001(app) gid=10001(app)",
