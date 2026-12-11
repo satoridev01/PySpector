@@ -1332,7 +1332,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             # findings in a project's own vulnerable fixtures, benchmarks or vulnerable-by-name routes: not verified
             marked = 0
             for descriptor in descriptors:
-                why = deliberate_code(descriptor) if getattr(descriptor, "classification", "") == "causal" else None
+                why = deliberate_code(descriptor, checkout) if getattr(descriptor, "classification", "") == "causal" \
+                    else None
                 if why:
                     descriptor.classification, descriptor.classification_reason = "static-only", (
                         "deliberately vulnerable code: %s" % why)
@@ -1705,7 +1706,7 @@ _DELIBERATE = re.compile(
     # as observed in the projects' own READMEs
     r"intentionally (?:\w+ ){0,3}insecure|classroom demonstration|testbed endpoints?|"
     r"(?:vulnerables?|explotables?) a prop[oó]sito|bewust (?:\w+ ){0,3}(?:kwetsba\w*|[\w-]*risico)|oefenomgeving|"
-    r"banco de pruebas de seguridad",
+    r"banco de pruebas de seguridad|intentionally vuln\b",
     re.I)
 #: A repository named after the vulnerability it demonstrates ("sql-injection-web-demo", "FitZone-SQL-Injection").
 _DELIBERATE_NAME = re.compile(r"(?:^|[-_.])sql[-_]?injection(?:$|[-_.])", re.I)
@@ -1714,11 +1715,14 @@ _DELIBERATE_NAME = re.compile(r"(?:^|[-_.])sql[-_]?injection(?:$|[-_.])", re.I)
 _DELIBERATE_PART = re.compile(r"^vuln[-_.]|[-_]vuln(?:$|[-_.])|^benchmarks$", re.I)
 #: A route of the app that is vulnerable by name ("/vuln/ping").
 _DELIBERATE_ROUTE = re.compile(r"(?:^|/)vuln(?:/|$)", re.I)
+#: A comment that labels the code it annotates as a vulnerability, the way a vulnerable-by-design app marks what it
+#: plants ("# VULNERABILITY: Hardcoded application secret", "# Vulnerable: Reflects unescaped user input").
+_VULNERABILITY_LABEL = re.compile(r"#[ \t]*vulnerab(?:ility|le):", re.I)
 
 
-def deliberate_code(descriptor: Any) -> Optional[str]:
+def deliberate_code(descriptor: Any, checkout: Optional[Path] = None) -> Optional[str]:
     """Why a finding sits in code vulnerable on purpose (a fixture, benchmark or vulnerable-by-name module or route of
-    an otherwise ordinary project), or ``None``."""
+    an otherwise ordinary project, or a file of ``checkout`` that labels its own vulnerabilities), or ``None``."""
     path = str(getattr(descriptor, "file_path", "") or "").replace("\\", "/")
     for part in [p for p in path.split("/") if p not in ("", ".")]:
         if _DELIBERATE_PART.search(part):
@@ -1727,7 +1731,27 @@ def deliberate_code(descriptor: Any) -> Optional[str]:
     route = getattr(getattr(entry, "route", None), "path", None) if entry is not None else None
     if route and _DELIBERATE_ROUTE.search(str(route)):
         return "its route %s is vulnerable by name" % route
+    label = _vulnerability_label(checkout, path) if checkout is not None and path else None
+    if label:
+        return "its file %s labels its vulnerabilities (%r)" % (path, label)
     return None
+
+
+def _vulnerability_label(checkout: Path, path: str) -> Optional[str]:
+    """The first comment of the file ``path`` (relative to ``checkout``) that labels its code as a vulnerability."""
+    root = Path(checkout).resolve()
+    try:
+        target = (root / path).resolve()
+        if root not in target.parents or not target.is_file() or target.stat().st_size > 512 * 1024:
+            return None
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    found = _VULNERABILITY_LABEL.search(text)
+    if not found:
+        return None
+    end = text.find("\n", found.end())
+    return text[found.start():end if end >= 0 else len(text)].strip()[:120]
 
 
 def intentionally_vulnerable(checkout: Path, name: Optional[str] = None) -> Optional[str]:

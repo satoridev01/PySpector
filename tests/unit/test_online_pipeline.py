@@ -828,6 +828,7 @@ def test_a_project_named_after_the_vulnerability_it_shows_is_deliberately_vulner
     "De Python-code bevat bewust een SQL-injection-risico; `requirements.txt` bevat bewust een kwetsbare dependency.",
     "| CWE ID | Vulnerability Class | CVSS Severity | Testbed Endpoint | Empirical Corpus Hit Rate |",
     "# Banco de Pruebas de Seguridad: Proyecto Vulnerable Escalonado (v2.0)",
+    "intentionally vuln web Application Security in django.",
 ])
 def test_a_readme_saying_it_is_vulnerable_on_purpose_is_recognized(tmp_path, readme):
     from pyspector.online.pipeline import intentionally_vulnerable
@@ -858,3 +859,45 @@ def test_a_finding_in_a_projects_own_vulnerable_code_is_deliberate(path, route, 
 
     descriptor = SimpleNamespace(file_path=path, entry=SimpleNamespace(route=SimpleNamespace(path=route)))
     assert bool(deliberate_code(descriptor)) is deliberate
+
+
+@pytest.mark.parametrize("path,source,deliberate", [
+    ("app.py", '# VULNERABILITY: Hardcoded application secret\napp.secret_key = "super-secret-demo-key-12345"\n', True),
+    ("dockerized_labs/xss_lab/app.py", "        # Vulnerable: Reflects unescaped user input\n", True),
+    ("dockerized_labs/insecure_design_lab/app.py", "                ):  # Vulnerability: Fixed number makes it "
+     "predictable\n", True),
+    ("api/main.py", "        if request.output_path:\n            # Custom destination — caller controls path\n"
+     "            output_path = request.output_path\n", False),
+])
+def test_a_finding_in_a_file_that_labels_its_vulnerabilities_is_deliberate(tmp_path, path, source, deliberate):
+    from pyspector.online.pipeline import deliberate_code
+
+    target = tmp_path / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source, encoding="utf-8")
+    assert bool(deliberate_code(SimpleNamespace(file_path=path, entry=None), tmp_path)) is deliberate
+
+
+def test_a_repository_whose_causal_findings_sit_in_a_file_labelling_them_is_recorded_not_verified(plain):
+    source = plain / "labelled"
+    shutil.copytree(FIXTURE, source, ignore=shutil.ignore_patterns("__pycache__"))
+    app = source / "app.py"
+    app.write_text("# VULNERABILITY: Hardcoded application secret\n" + app.read_text(encoding="utf-8"),
+                   encoding="utf-8")
+    verified = []
+
+    def pipeline(*args, **kwargs):
+        verified.append(args)
+        return verified_pipeline()(*args, **kwargs)
+
+    result = process_repo(row(), make_ctx(plain, pipeline=pipeline, clone=make_clone(source)))
+    assert result.outcome == "done" and not verified
+    assert result.reason == "every causal finding is in deliberately vulnerable code (1): not verified"
+
+
+def test_a_finding_path_outside_the_checkout_is_never_read(tmp_path):
+    from pyspector.online.pipeline import deliberate_code
+
+    (tmp_path / "outside.py").write_text("# VULNERABILITY: Hardcoded application secret\n", encoding="utf-8")
+    (tmp_path / "checkout").mkdir()
+    assert deliberate_code(SimpleNamespace(file_path="../outside.py", entry=None), tmp_path / "checkout") is None
