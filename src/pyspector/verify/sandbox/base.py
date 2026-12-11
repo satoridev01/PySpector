@@ -171,8 +171,8 @@ class LaunchSpec:
       runtimes, tried in order when the dependencies do not install on this one.
     * ``base_packages`` / ``base_package_tool``: the system packages the declared image's own definition
       installs, and the tool it installs them with (``apk`` or ``apt-get``); installed first.
-    * ``setup_env``: settings the ``setup_commands`` need as well (they run while the image builds, without
-      ``env``): what a start remedy set because the app's settings refused to load without them.
+    * ``setup_env``: settings the ``setup_commands`` need besides the app's own ``env`` (see
+      :func:`pyspector.verify.services.setup_environment`): what a start remedy set for them.
     """
 
     command: List[str] = field(default_factory=list)

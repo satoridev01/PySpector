@@ -369,7 +369,9 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     if build_probe and launch.setup_commands:
         lines.append("COPY %s/ %s/" % (BUILD_PROBE_CONTEXT, BUILD_PROBE_DIR_IN_IMAGE))
         lines.append("RUN chmod -R a+rX %s" % BUILD_PROBE_DIR_IN_IMAGE)
-    setup_env = ["%s=%s" % item for item in sorted(launch.setup_env.items())]
+    from pyspector.verify.services import setup_environment
+
+    setup_env = ["%s=%s" % item for item in sorted(setup_environment(launch).items())] if launch.setup_commands else []
     for argv in launch.setup_commands:
         assignments = (["PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] if build_probe else []) + setup_env
         if assignments:

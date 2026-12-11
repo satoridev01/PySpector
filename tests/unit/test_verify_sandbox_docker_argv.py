@@ -276,8 +276,9 @@ def test_dockerfile_is_exec_form_nonroot_and_build_only(project: Path, tmp_path:
         req_copy = 'COPY ["app/requirements.txt", "/app/requirements.txt"]'
         assert df.index(req_copy) < df.index('pip", "install", "-r"') < df.index("COPY app/ /app/")
         assert df.index('pip", "install", "gunicorn') < df.index("COPY app/ /app/")
-        assert 'RUN ["python", "setup_db.py", "$(evil)"]' in df                       # exec form: no shell interpolation
-        assert df.index("COPY app/ /app/") < df.index('RUN ["python", "setup_db.py"')
+        assert 'RUN ["env", "APP_MODE=test", "python", "setup_db.py", "$(evil)"]' in df   # exec form: no shell
+        # interpolation; the app's settings but not LISTEN, whose port exists only once the app starts
+        assert df.index("COPY app/ /app/") < df.index('RUN ["env", "APP_MODE=test", "python", "setup_db.py"')
         assert "WORKDIR /app/src" in df and df.strip().endswith("USER 10001:10001")
         assert "COPY app/ /app/" in df
         tree = seen["tree"]
@@ -850,14 +851,14 @@ def test_setup_commands_see_the_inert_probe_runtime_when_instrumented(project: P
     try:
         assert seen["probe"] == ["pyspector_probe.py"]                     # runtime only: no sitecustomize, no plan
         assert "COPY build-probe/ /pyspector-build-probe/" in seen["df"]
-        assert ('RUN ["env", "PYTHONPATH=/pyspector-build-probe", "python", "manage.py", "migrate", "--noinput"]'
-                in seen["df"])
+        assert ('RUN ["env", "PYTHONPATH=/pyspector-build-probe", "APP_MODE=test", "python", "manage.py", "migrate", '
+                '"--noinput"]' in seen["df"])
     finally:
         prepared.cleanup()
     seen.clear()
     prepared = sandbox.prepare(project, launch)                              # not instrumented: unchanged Dockerfile
     try:
         assert seen["probe"] is None and "build-probe" not in seen["df"]
-        assert 'RUN ["python", "manage.py", "migrate", "--noinput"]' in seen["df"]
+        assert 'RUN ["env", "APP_MODE=test", "python", "manage.py", "migrate", "--noinput"]' in seen["df"]
     finally:
         prepared.cleanup()

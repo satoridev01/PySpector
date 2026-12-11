@@ -352,8 +352,10 @@ class LocalPreparedApp(PreparedApp):
                                          "dependency-install-failed", "pip install -r %s" % req)
                 for argv in self.launch.install_commands:
                     self._run_build_step(argv, "dependency-install-failed", " ".join(argv))
+        from pyspector.verify.services import setup_environment
+
         for argv in self.launch.setup_commands:
-            self._run_build_step(argv, "build-failed", " ".join(argv), settings=self.launch.setup_env)
+            self._run_build_step(argv, "build-failed", " ".join(argv), settings=setup_environment(self.launch))
         self.timing["build_s"] = round(time.monotonic() - started, 4)
 
     def environment(self) -> Dict[str, str]:

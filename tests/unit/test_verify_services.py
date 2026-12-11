@@ -133,6 +133,25 @@ def test_a_password_the_compose_file_reads_from_a_secret_file_is_set_instead(tmp
     assert plan.app_env["POSTGRES_PASSWORD"] == pg.password      # what the app falls back to without the file
 
 
+def test_the_build_time_setup_gets_the_apps_settings_but_never_the_running_sandboxs_services():
+    from pyspector.verify.sandbox import image as image_mod
+    from pyspector.verify.services import setup_environment
+
+    # declared as an online run's Django project does: .env.example + compose, DEBUG off requires SECRET_KEY
+    env = {"SECRET_KEY": "change-me-to-a-long-random-string", "DEBUG": "False",
+           "DATABASE_URL": "postgresql://app:pw@db:5432/app", "REDIS_URL": "redis://cache:6379/0", "PGHOST": "db",
+           "PYSPECTOR_SQL_KIND": "postgres", "PYSPECTOR_SQL_HOST": "db", "PORT": "{port}", "PATH": "/usr/bin"}
+    launch = LaunchSpec(command=["python", "manage.py", "runserver"], env=env,
+                        setup_commands=[["python", "manage.py", "migrate", "--noinput"]],
+                        services=[ServiceSpec("postgres", "postgres:16-alpine", aliases=["db"]),
+                                  ServiceSpec("redis", "redis:7", aliases=["cache"])])
+    assert setup_environment(launch) == {"SECRET_KEY": "change-me-to-a-long-random-string", "DEBUG": "False"}
+    run = [line for line in image_mod.render_dockerfile(launch, "python:3.12-slim").splitlines() if "migrate" in line]
+    assert run == ['RUN ["env", "DEBUG=False", "SECRET_KEY=change-me-to-a-long-random-string", "python", "manage.py", '
+                   '"migrate", "--noinput"]']
+    assert "env" not in image_mod.render_dockerfile(LaunchSpec(command=["x"], env=env), "python:3.12-slim")
+
+
 def test_startup_logs_name_the_services_the_app_still_needs():
     log = "redis.exceptions.ConnectionError: Error 111 connecting to redis:6379. Connection refused."
     assert services_for_failure(log, set()) == ["redis"]

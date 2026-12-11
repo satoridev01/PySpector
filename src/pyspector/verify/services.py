@@ -123,6 +123,30 @@ def _postgres_major(image: str) -> Optional[int]:
     return int(digits.group(1)) if digits else None
 
 
+def _reaches_service(value: str, aliases: Set[str]) -> bool:
+    """Does ``value`` point at one of the services the sandbox starts (``db``, ``postgresql://u:p@db:5432/x``,
+    ``redis://cache:6379/0``)?"""
+    return any(value == alias or re.search(r"(?:^|[/@,])%s(?::\d+|/|$)" % re.escape(alias), value)
+               for alias in aliases if alias)
+
+
+def setup_environment(launch: Any) -> Dict[str, str]:
+    """The settings a launch's setup commands get while its image builds (Django's build-time migrate imports the
+    project's settings): the app's own environment, as a project's Dockerfile hands its build steps the settings they
+    need, except what only the running sandbox has - the services it starts (they do not exist while the image builds,
+    nor do the ``PYSPECTOR_SQL_*`` pointers at them) and the variables the sandbox sets itself - plus what a start
+    remedy set for the setup."""
+    aliases = {str(a) for s in (getattr(launch, "services", None) or []) for a in (getattr(s, "aliases", None) or [])}
+    out: Dict[str, str] = {}
+    for key, value in (getattr(launch, "env", None) or {}).items():
+        if key in SANDBOX_OWNED or key.startswith("PYSPECTOR_SQL_") or _reaches_service(str(value), aliases) \
+                or "{port}" in str(value):        # the port the app listens on exists only once it starts
+            continue
+        out[key] = str(value)
+    out.update(getattr(launch, "setup_env", None) or {})
+    return out
+
+
 def image_engine(image: str) -> Optional[str]:
     """The engine an OFFICIAL image runs (``postgres:14-alpine``, ``library/mysql:8``, ``mariadb``, ``mongo:7``,
     ``redis``), or ``None``: anything else is never started."""
