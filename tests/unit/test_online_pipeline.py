@@ -829,6 +829,7 @@ def test_a_project_named_after_the_vulnerability_it_shows_is_deliberately_vulner
     "| CWE ID | Vulnerability Class | CVSS Severity | Testbed Endpoint | Empirical Corpus Hit Rate |",
     "# Banco de Pruebas de Seguridad: Proyecto Vulnerable Escalonado (v2.0)",
     "intentionally vuln web Application Security in django.",
+    "The intended flag is `OXCODE{RECEIPTS_PLEASE_INTERNAL_ARCHIVE}`. Change `CTF_FLAG` in `.env` before the event.",
 ])
 def test_a_readme_saying_it_is_vulnerable_on_purpose_is_recognized(tmp_path, readme):
     from pyspector.online.pipeline import intentionally_vulnerable

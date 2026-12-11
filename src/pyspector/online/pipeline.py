@@ -1706,7 +1706,7 @@ _DELIBERATE = re.compile(
     # as observed in the projects' own READMEs
     r"intentionally (?:\w+ ){0,3}insecure|classroom demonstration|testbed endpoints?|"
     r"(?:vulnerables?|explotables?) a prop[oó]sito|bewust (?:\w+ ){0,3}(?:kwetsba\w*|[\w-]*risico)|oefenomgeving|"
-    r"banco de pruebas de seguridad|intentionally vuln\b",
+    r"banco de pruebas de seguridad|intentionally vuln\b|\bCTF_FLAG\b",
     re.I)
 #: A repository named after the vulnerability it demonstrates ("sql-injection-web-demo", "FitZone-SQL-Injection").
 _DELIBERATE_NAME = re.compile(r"(?:^|[-_.])sql[-_]?injection(?:$|[-_.])", re.I)
