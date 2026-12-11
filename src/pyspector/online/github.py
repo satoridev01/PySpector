@@ -163,8 +163,13 @@ class RateLimitExceeded(GitHubError):
         self.wait = wait
 
 
+#: The error types GitHub's GraphQL answers a spent budget with (HTTP 200): "RATE_LIMITED", and "RATE_LIMIT" with
+#: code "graphql_rate_limit" ("API rate limit already exceeded for user ID ...").
+_GRAPHQL_RATE_LIMITS = ("RATE_LIMITED", "RATE_LIMIT")
+
+
 def _graphql_rate_limited(answer: Any) -> bool:
-    return isinstance(answer, dict) and any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED"
+    return isinstance(answer, dict) and any(isinstance(e, dict) and e.get("type") in _GRAPHQL_RATE_LIMITS
                                             for e in answer.get("errors") or [])
 
 

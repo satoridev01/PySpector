@@ -352,6 +352,23 @@ def test_a_spent_graphql_budget_waits_for_its_reset_and_retries():
     assert sleeps == [301.0] and len(http.sent) == 2
 
 
+def test_the_graphql_rate_limit_answer_github_gives_waits_for_its_reset():
+    # how GitHub answered a spent GraphQL budget on 2026-12-11: HTTP 200, type RATE_LIMIT, code graphql_rate_limit
+    limited = {"errors": [{"type": "RATE_LIMIT", "code": "graphql_rate_limit",
+                           "message": "API rate limit already exceeded for user ID 1."}]}
+    http = Posts(answer(limited, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1300"}),
+                 answer({"data": {"repository": None}}))
+    client, sleeps = graphql_client(http)
+    assert client.graphql("{ x }", {}) == ({"repository": None}, [])
+    assert sleeps == [301.0] and len(http.sent) == 2
+    # a reset further away than the client waits: the caller learns how long the budget stays spent
+    late = Posts(answer(limited, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "3000"}))
+    client, _ = graphql_client(late)
+    with pytest.raises(gh.RateLimitExceeded) as raised:
+        client.graphql("{ x }", {})
+    assert raised.value.wait == 2001.0
+
+
 def test_a_graphql_answer_without_data_is_an_error():
     refused = {"errors": [{"type": "INTROSPECTION_LIMIT_EXCEEDED",
                            "message": "Introspection fields may only be used 2 times"}]}

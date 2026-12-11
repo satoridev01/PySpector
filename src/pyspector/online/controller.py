@@ -930,6 +930,9 @@ class OnlineController:
         elif result.outcome == "skipped":
             ok = queue.skip(row.id, owner, result.reason or "skipped", resolved_revision=result.revision or None)
             after = SKIPPED if ok else "lease-lost"
+        elif result.outcome == "failed" and result.retryable and result.retry_after_s > 0:
+            ok = queue.defer(row.id, owner, result.reason, until=queue.clock() + result.retry_after_s)
+            after = "deferred" if ok else "lease-lost"
         elif result.outcome in ("failed", "timeout"):
             status = queue.fail(row.id, owner, result.reason or result.outcome, retryable=result.retryable)
             after = status or "lease-lost"

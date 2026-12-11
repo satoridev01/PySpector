@@ -91,6 +91,8 @@ class FakeGitHub:
     def get_json(self, path, params=None, *, bucket="core"):
         self.paths.append(path)
         value = self.answers.get(path, 404)
+        if isinstance(value, Exception):
+            raise value
         if isinstance(value, int):
             raise GitHubError("GitHub API %d" % value, value)
         return value
@@ -154,6 +156,18 @@ def test_a_lookup_github_did_not_answer_leaves_the_contactability_unknown():
                                    "message": "Could not resolve to a Repository with the name 'acme/app'."}]))
     found = repository_contacts("acme/app", None, gone, first_channel=True)
     assert contact_skip_reason(found) == "contactability-unknown" and "acme/app" in found.errors[0]
+
+
+def test_a_spent_github_budget_is_kept_with_its_reset_not_as_an_unanswered_repository():
+    from pyspector.online.github import RateLimitExceeded
+
+    spent = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": RateLimitExceeded(1500.0)})
+    found = repository_contacts("acme/app", None, spent, first_channel=True)
+    assert contact_skip_reason(found) == "contactability-unknown" and found.retry_after == 1500.0
+    graphql_spent = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": False}},
+                               RateLimitExceeded(1200.0))
+    found = repository_contacts("acme/app", None, graphql_spent, first_channel=True)
+    assert contact_skip_reason(found) == "contactability-unknown" and found.retry_after == 1200.0
 
 
 def test_the_pipeline_keeps_the_contacts_of_a_repository(tmp_path):
@@ -364,6 +378,11 @@ def test_an_online_run_skips_a_repository_nobody_can_be_told_about_before_scanni
     assert (r.outcome, r.retryable) == ("skipped", False) and "no contact channel" in r.reason and not scanned
     r = run("unknown", FakeGitHub({}, GitHubError("GitHub API failed after 5 attempts (server error 502)")))
     assert (r.outcome, r.retryable) == ("failed", True) and "server error 502" in r.reason and not scanned
+    assert r.retry_after_s == 0
+    from pyspector.online.github import RateLimitExceeded
+    r = run("spent", FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": RateLimitExceeded(1500.0)}))
+    assert (r.outcome, r.retryable, r.retry_after_s) == ("failed", True, 1500.0) and not scanned
+    assert "GitHub's API budget is spent" in r.reason
     r = run("reporting", FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": True}}))
     assert "scan failed: RuntimeError: scanned" in r.reason and len(scanned) == 1
     unchecked = FakeGitHub({})

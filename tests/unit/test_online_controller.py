@@ -280,6 +280,26 @@ def test_non_retryable_failures_and_skips_are_final(plain):
     assert (summary.metrics.repos_failed, summary.metrics.repos_skipped, summary.metrics.repos_processed) == (1, 1, 1)
 
 
+def test_a_repository_github_could_not_answer_for_is_deferred_without_spending_an_attempt(plain):
+    repos = make_repos(plain, 2)
+    seen = []
+
+    def fn(row, ctx):
+        if row.full_name.startswith("local/r0-") and not seen:
+            seen.append(row.attempts)
+            return RepoResult(repo=row.full_name, outcome="failed", retryable=True, retry_after_s=0.2,
+                              reason="contactability unknown (GitHub's API budget is spent: retried after its reset)")
+        if row.full_name.startswith("local/r0-"):
+            seen.append(row.attempts)
+        return done(row)
+    controller(options(plain, repos, repo_attempts=1), Job(fn)).run()
+    deferred = [r for name, r in queue_rows(plain).items() if name.startswith("local/r0-")][0]
+    # one attempt allowed, two leases: the deferral gave its attempt back
+    assert seen == [1, 1] and (deferred.status, deferred.attempts) == ("done", 1)
+    ends = [e["queue_status"] for e in events_of(plain) if e["event"] == "repo.end" and e["repo"].startswith("local/r0-")]
+    assert ends == ["deferred", "done"]
+
+
 def test_a_job_returning_garbage_is_a_failure_not_a_crash(plain):
     repos = make_repos(plain, 2)
     summary = controller(options(plain, repos, repo_attempts=1), Job(lambda row, ctx: None)).run()

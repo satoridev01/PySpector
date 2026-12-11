@@ -132,6 +132,7 @@ class RepoResult:
     outcome: str = "done"                 # one of OUTCOMES
     reason: str = ""                      # why failed/skipped/timeout/stopped (never a secret)
     retryable: bool = False               # failed/timeout only: may be attempted again
+    retry_after_s: float = 0.0            # failed only: retried after this wait without spending an attempt
     attempt: int = 1
     lane: str = ""                        # "ai" (Sonnet exploit lanes) or "deterministic"
     revision: str = ""                    # the commit actually analysed

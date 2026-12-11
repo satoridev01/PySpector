@@ -314,6 +314,19 @@ class RepoQueue:
                          " updated_at=? WHERE id=?", (error, now, repo_id))
             return FAILED
 
+    def defer(self, repo_id: int, owner: Optional[str], error: str, *, until: float) -> bool:
+        """Put a leased row back to ``pending`` until ``until`` without spending its attempt: what stopped it says
+        nothing about the repository (GitHub's API budget is spent until its reset).  ``False`` when the lease was
+        lost."""
+        now = self.clock()
+        with self._tx() as conn:
+            if self._owned(conn, repo_id, owner, (LEASED, RUNNING)) is None:
+                return False
+            conn.execute("UPDATE repos SET status='pending', attempts=MAX(attempts - 1, 0), lease_owner=NULL,"
+                         " lease_until=NULL, last_error=?, next_attempt_at=?, updated_at=? WHERE id=?",
+                         (error, max(float(until), now), now, repo_id))
+            return True
+
     def reopen_failed(self) -> int:
         """Make failed rows pending again with a fresh attempt budget (operator-requested retry)."""
         now = self.clock()

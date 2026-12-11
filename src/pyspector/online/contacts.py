@@ -242,10 +242,12 @@ def socials_for_satori(value: Any) -> List[Dict[str, str]]:
 
 def _get(client: Any, path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
     """``(status, payload)``; status 0 when GitHub did not answer."""
-    from pyspector.online.github import GitHubError
+    from pyspector.online.github import GitHubError, RateLimitExceeded
 
     try:
         return 200, (client.get_json(path, params) if params else client.get_json(path))
+    except RateLimitExceeded:
+        raise                            # the budget is spent: not an answer about the repository
     except GitHubError as err:
         return int(err.status or 0), None
     except OSError:
@@ -307,11 +309,13 @@ def owner_contacts(client: Any, repository: str, found: "RepositoryContacts") ->
     """The owner and policy contacts of ``repository`` (:data:`OWNER_QUERY`): its emails are returned, its LinkedIn
     profiles and security policy URL go to ``found``; a lookup GitHub did not answer is added to ``found.errors``."""
     owner, _, name = repository.partition("/")
-    from pyspector.online.github import GitHubError
+    from pyspector.online.github import GitHubError, RateLimitExceeded
 
     try:
         data, errors = client.graphql(OWNER_QUERY, {"owner": owner, "name": name})
     except (GitHubError, OSError) as exc:
+        if isinstance(exc, RateLimitExceeded):
+            found.retry_after = max(found.retry_after, exc.wait)
         found.errors.append("owner and policy lookup: %s" % str(exc)[:200])
         return []
     for error in errors:
@@ -352,6 +356,7 @@ class RepositoryContacts:
     emails: Tuple[Contact, ...] = ()
     socials: Tuple[Social, ...] = ()
     errors: List[str] = field(default_factory=list)  # the lookups GitHub did not answer
+    retry_after: float = 0.0                         # seconds until GitHub answers again, when its budget is spent
 
     @property
     def reachable(self) -> bool:
@@ -388,12 +393,17 @@ def repository_contacts(repository: str, checkout: Optional[Path], client: Any =
     """Every channel to reach ``repository``'s maintainers (GitHub lookups only when ``client`` is given), or with
     ``first_channel`` only until one is found: enough to know whether they can be reached, without spending GitHub
     requests on the rest (the checkout first, then :data:`OWNER_QUERY`, then private vulnerability reporting)."""
+    from pyspector.online.github import RateLimitExceeded
+
     found = RepositoryContacts()
     contacts: List[Contact] = list(contacts_from_checkout(checkout)) if checkout is not None else []
     if client is not None and not (first_channel and contacts):
         contacts.extend(owner_contacts(client, repository, found))
         if not (first_channel and (contacts or found.socials)):
-            pvr = has_pvr(client, repository)
+            try:
+                pvr = has_pvr(client, repository)
+            except RateLimitExceeded as exc:
+                pvr, found.retry_after = None, max(found.retry_after, exc.wait)
             found.security_advisories = "enabled" if pvr is True else "disabled" if pvr is False else "unknown"
             if pvr is None:
                 found.errors.append("private vulnerability reporting: GitHub did not answer")

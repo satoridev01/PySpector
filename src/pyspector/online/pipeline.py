@@ -1288,6 +1288,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 extra["skip"] = uncontactable[0] if uncontactable else None
             if uncontactable is not None:
                 result.outcome, result.retryable, result.reason = uncontactable
+                if result.outcome == "failed" and gate_contacts is not None:
+                    result.retry_after_s = gate_contacts.retry_after
                 return result
             check()
         # ---- scan ---------------------------------------------------------------------------
@@ -1659,7 +1661,9 @@ def _contact_skip(ctx: RepoContext, checkout: Path, name: str) -> Tuple[Any, Opt
         return found, ("skipped", False,
                        "no contact channel: no email, LinkedIn profile or private vulnerability reporting")
     if reason == "contactability-unknown":
-        return found, ("failed", True, "contactability unknown: %s" % _short("; ".join(found.errors), 200))
+        spent = (" (GitHub's API budget is spent: retried after its reset, in %ds)" % found.retry_after
+                 if found.retry_after else "")
+        return found, ("failed", True, "contactability unknown%s: %s" % (spent, _short("; ".join(found.errors), 200)))
     return found, None
 
 
