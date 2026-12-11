@@ -143,6 +143,19 @@ def test_gates_are_strict():
     assert len(run) == 1 and "--strict" in run[0]
 
 
+def test_every_gate_runs_in_its_own_parallel_job():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gates_order", REPO / "scripts" / "release" / "gates.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    job = load(RELEASE)["jobs"]["gates"]
+    assert job["strategy"]["fail-fast"] is False
+    assert sorted(job["strategy"]["matrix"]["gate"]) == sorted(module.GATE_ORDER)
+    run = [s for s in job["steps"] if "gates.py" in s.get("run", "")][0]
+    assert '--only "$GATE"' in run["run"] and run["env"]["GATE"] == "${{ matrix.gate }}"
+
+
 def test_the_guard_takes_the_version_from_pyspector():
     """The tag must be PySpector's release tag for the version its code defines, -satori appended: checked by
     scripts/release/version.py against the fork's parent, whose address comes from GitHub, not from the workflow."""
