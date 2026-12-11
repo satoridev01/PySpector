@@ -313,6 +313,10 @@ class ControlResult:
     #: legitimate controls: ``status|content-type|digest of the normalised body`` - what the fix proof compares
     #: before/after a patch so a fix that hard-codes or breaks the response cannot pass as "controls preserved"
     fingerprint: Optional[str] = None
+    #: legitimate controls of a command sink: the program and arguments the request asked the system to run, and
+    #: the program the answer says is not installed (the fix proof's evidence when the environment lacks it)
+    exec_call: Optional[List[str]] = None
+    missing_program: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -327,6 +331,8 @@ class ControlResult:
             status=data.get("status"),
             detail=str(data.get("detail", "")),
             fingerprint=(str(data["fingerprint"]) if data.get("fingerprint") else None),
+            exec_call=([str(a) for a in data["exec_call"]] if isinstance(data.get("exec_call"), list) else None),
+            missing_program=(str(data["missing_program"]) if data.get("missing_program") else None),
         )
 
 

@@ -20,6 +20,7 @@ Invariants
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -231,6 +232,50 @@ def corroboration(events: Iterable[Event], sink: SinkTarget, names: Optional[Seq
 
 
 EXEC_EVENTS = ("os.system", "subprocess.Popen", "os.posix_spawn", "os.exec")
+
+#: Characters that give a command line a meaning of its own in a POSIX shell (expansion, quoting, chaining,
+#: redirection, assignment): a command without any of them runs exactly its whitespace-separated words.
+_SHELL_SYNTAX = re.compile(r"""[$`*?\[\]~;&|<>(){}\\'"!#=\n]""")
+_SHELLS = ("sh", "bash", "dash")
+#: The probe's preview of a ``subprocess.Popen`` audit event: ``"%s %r cwd=%s" % (executable, args, cwd)``.
+_POPEN_PREVIEW = re.compile(r"^\S+ (\[.*\]) cwd=")
+
+
+def _shell_words(command: str) -> Optional[List[str]]:
+    return command.split() if command.strip() and not _SHELL_SYNTAX.search(command) else None
+
+
+def exec_call(events: Iterable[Event], sink: SinkTarget, *, after_ts: Optional[float] = None) -> Optional[List[str]]:
+    """The program and arguments the code in the planned ``sink``'s file asked the system to run, the same whether
+    through a shell (``/bin/sh -c "dig example.com"``) or without one (``["dig", "example.com"]``): from the first
+    command-execution audit event raised from that file (any line: a fix moves the call when it adds a helper above
+    it) after ``after_ts``.  ``None`` when none was seen, its preview was cut, or the shell gives the command line a
+    meaning of its own (then no shell-free call is the same)."""
+    pool = audit_events(events, ("subprocess.Popen", "os.system"))
+    if after_ts is not None:
+        pool = events_after(pool, after_ts)
+    pool.sort(key=lambda e: (e.get("ts") if isinstance(e.get("ts"), (int, float)) else 0.0,
+                             e.get("seq") if isinstance(e.get("seq"), int) else 0))
+    for event in pool:
+        frames = [str(event.get("file", ""))] + [str(item).rpartition(":")[0] for item in event.get("stack") or ()]
+        if not any(paths_match(f, sink.file) for f in frames if f):
+            continue
+        preview = str(event.get("arg") or "")
+        if event.get("event") == "os.system":
+            return _shell_words(preview)
+        found = _POPEN_PREVIEW.match(preview)
+        if not found:
+            return None
+        try:
+            argv = [a if isinstance(a, str) else None for a in ast.literal_eval(found.group(1))]
+        except (ValueError, SyntaxError, TypeError):
+            return None
+        if not argv or None in argv:
+            return None
+        if len(argv) == 3 and os.path.basename(argv[0]) in _SHELLS and argv[1] == "-c":
+            return _shell_words(argv[2])
+        return argv
+    return None
 
 
 def exec_attribution(events: Iterable[Event], sink: SinkTarget, token: str, *,

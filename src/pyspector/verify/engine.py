@@ -61,7 +61,7 @@ from pyspector.findings.model import FindingDescriptor
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.families.base import (
     EvalContext, EvalOutcome, FamilyVerifier, PlanContext, isolated_container, verifier_for)
-from pyspector.verify.instrument.events import observation_for
+from pyspector.verify.instrument.events import exec_call, observation_for
 from pyspector.verify.instrument.prepare import InstrumentResult, add_canaries, prepare_probe
 from pyspector.verify.models import (
     AttemptRecord,
@@ -1201,9 +1201,18 @@ class VerificationEngine:
         passed = response.ok and response.status in expect
         compare = verifier.legitimate_response_stable or getattr(control, "compare_response", False)
         canaries = factory.issued if factory is not None else ()
+        call, missing = None, None
+        if getattr(verifier, "id", "") == "command":
+            # what the request asked the system to run, the fix proof's evidence when the program is not installed
+            try:
+                call = exec_call(running.probe_events(), plan.sink, after_ts=self._window_start(ts, None, plan))
+                missing = missing_program(response.text())
+            except Exception:  # noqa: BLE001 - evidence only; the control's verdict stands without it
+                call, missing = None, None
         return ControlResult(name=control.name, kind="legitimate", passed=passed, effect_observed=False,
                              status=response.status, detail="" if passed else "unexpected status %r" % response.status,
-                             fingerprint=response_fingerprint(response, canaries) if compare else None)
+                             fingerprint=response_fingerprint(response, canaries) if compare else None,
+                             exec_call=call, missing_program=missing)
 
     # ------------------------------------------------------------------------------------
     # presentation (the evidence standard; never part of the verdict)
@@ -1392,6 +1401,24 @@ def _plan_canaries(plan: ExploitPlan) -> List[str]:
     for control in (plan.oracle.params.get("controls") or {}).values():
         tokens.extend(control.get("tokens") or [])
     return [token for token in dict.fromkeys(tokens) if token]
+
+
+#: How an answer reports that the program it runs is not installed, as apps print it: the shell's
+#: ``/bin/sh: 1: dig: not found`` and Python's ``[Errno 2] No such file or directory: 'dig'``.
+_PROGRAM_MISSING = (re.compile(r"\bsh: \d+: ([\w.+-]+): not found"),
+                    re.compile(r"No such file or directory: '([\w.+/-]+)'"))
+
+
+def missing_program(text: str) -> Optional[str]:
+    """The program an answer says is not installed, or ``None``."""
+    import html as _html
+
+    plain = _html.unescape(text or "")
+    for pattern in _PROGRAM_MISSING:
+        found = pattern.search(plain)
+        if found:
+            return found.group(1).rsplit("/", 1)[-1]
+    return None
 
 
 def response_fingerprint(response: Any, canaries: Sequence[str] = ()) -> Optional[str]:

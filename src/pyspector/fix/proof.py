@@ -27,6 +27,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -67,6 +68,15 @@ class ExploitRunner(Protocol):
 _ASSERTS_ATTACK = re.compile(r"payload|traversal", re.I)
 _ASSERTS_PROTECTION = re.compile(r"prevent|protect|block|safe|reject|deny|denied|sanitiz|escape|valid|forbid|refus|"
                                  r"secure|guard|mitigat|fixed|patch|not_vulnerable|is_not", re.I)
+
+
+def _same_call_to_a_missing_program(before: Any, after: Any) -> bool:
+    """Both answers say the program is not installed, and the request asked the system for the same program and
+    arguments both times."""
+    call = getattr(after, "exec_call", None)
+    program = getattr(after, "missing_program", None)
+    return bool(call and program and getattr(before, "exec_call", None) == call
+                and getattr(before, "missing_program", None) == program and os.path.basename(call[0]) == program)
 
 
 def controls_error(outcome: ReplayOutcome, plan: ExploitPlan) -> Optional[str]:
@@ -178,6 +188,7 @@ def prove_fix(
                                          if c.kind == "legitimate" and getattr(c, "fingerprint", None)}
                 state["statuses"] = {c.name: c.status for c in out.controls
                                      if c.kind == "legitimate" and isinstance(c.status, int)}
+                state["controls"] = {c.name: c for c in out.controls if c.kind == "legitimate"}
                 return "effect reproduced; controls behave", {"sink_observed": out.sink_observed,
                                                               "controls": len(out.controls)}
 
@@ -250,12 +261,21 @@ def prove_fix(
                                   {"controls": [c.to_dict() for c in out.controls]})
                 before = state.get("fingerprints") or {}
                 statuses = state.get("statuses") or {}
+                originals = state.get("controls") or {}
                 informational = {s.name for s in plan.controls if not getattr(s, "preserve", True)}
+                notes: List[str] = []
                 for c in out.controls:
                     if c.name in informational:
                         continue
                     was = before.get(c.name) if c.kind == "legitimate" else None
                     now = getattr(c, "fingerprint", None)
+                    if was and now and was != now and _same_call_to_a_missing_program(originals.get(c.name), c):
+                        # the program is not installed here, so each version reports that in its own words; the
+                        # request asks the system for the same program and arguments, which is the app's behaviour
+                        notes.append("the legitimate control %r asks the system to run the same %s before and after "
+                                     "the fix (%r is not installed in this environment)"
+                                     % (c.name, " ".join(c.exec_call or []), c.missing_program))
+                        continue
                     if was and now and was != now:
                         raise _Failed("regressed", "the legitimate control %r answers differently after the fix "
                                       "(status/content type/body changed)" % c.name,
@@ -268,7 +288,7 @@ def prove_fix(
                 legit = [c for c in out.controls if c.kind == "legitimate" and c.status is not None]
                 if legit:
                     result.benign_status = legit[0].status
-                return "negative and legitimate controls behave", {"controls": len(out.controls)}
+                return "; ".join(["negative and legitimate controls behave"] + notes), {"controls": len(out.controls)}
 
             def step6() -> Tuple[str, Dict[str, object]]:
                 try:

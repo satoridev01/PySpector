@@ -501,3 +501,43 @@ def test_the_ssrf_verifier_marks_its_legitimate_control_informational():
     spec = ControlSpec("legitimate", "legitimate", RequestSpec(path="/fetch"), preserve=False)
     assert ControlSpec.from_dict(spec.to_dict()).preserve is False
     assert ControlSpec.from_dict({"name": "x", "kind": "legitimate"}).preserve is True
+
+
+def test_answers_saying_the_program_is_missing_name_it():
+    from pyspector.verify.engine import missing_program
+
+    # the command-injection lab's answer before (shell) and after (no shell) the fix, as Flask renders it
+    assert missing_program("<pre>/bin/sh: 1: dig: not found\n</pre>") == "dig"
+    assert missing_program("<pre>[Errno 2] No such file or directory: &#39;dig&#39;</pre>") == "dig"
+    assert missing_program("<pre>;; connection timed out; no servers could be reached</pre>") is None
+
+
+class MissingProgramRunner(FakeRunner):
+    """The legitimate control's answer changes only because the program the endpoint runs is not installed: each
+    version reports that in its own words (the shell's and Python's), and asks the system for ``call``."""
+
+    def __init__(self, patched_call, **kw):
+        super().__init__(**kw)
+        self.patched_call = patched_call
+
+    def run(self, tree, plan, descriptor):
+        out = super().run(tree, plan, descriptor)
+        vuln = self.vulnerable(tree)
+        for c in out.controls:
+            if c.kind == "legitimate":
+                c.fingerprint = "200|text/html|%s" % ("shell-not-found" if vuln else "errno-2")
+                c.exec_call = ["dig", "example.com"] if vuln else list(self.patched_call)
+                c.missing_program = "dig"
+        return out
+
+
+def test_the_same_call_to_a_program_the_environment_lacks_preserves_the_legitimate_behaviour(project, tmp_path):
+    result, _ = prove(project, tmp_path, MissingProgramRunner(["dig", "example.com"]))
+    assert result.outcome == "proven"
+    controls = [s for s in result.steps if s.name == "controls-preserved"][0]
+    assert "same dig example.com" in controls.detail and "'dig' is not installed" in controls.detail
+
+
+def test_another_call_to_the_missing_program_is_still_a_regression(project, tmp_path):
+    result, _ = prove(project, tmp_path, MissingProgramRunner(["dig", "+short", "example.com"]))
+    assert result.outcome == "regressed" and "answers differently" in result.reason
