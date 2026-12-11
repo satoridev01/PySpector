@@ -54,7 +54,8 @@ def _entry(issue: Mapping[str, Any]) -> str:
     if exploitation.get("outcome") == "verified":
         plan = _mapping(exploitation.get("plan"))
         method = plan.get("method")
-        path = plan.get("path")
+        # the route the exploit targeted: its concrete path carries the payload when that travels in the path
+        path = plan.get("route") or plan.get("path")
         if isinstance(method, str) and method and isinstance(path, str) and path:
             return "%s %s" % (method, path)
     entry = _mapping(issue.get("entry"))

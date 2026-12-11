@@ -70,6 +70,7 @@ class RequestSpec:
     encoding: str = "query"                           # query|form|json|multipart|path|header|cookie|body
     follow_redirects: bool = False
     timeout_s: float = 10.0
+    route: str = ""                                   # the route it targets, parameters written {name}: how it is named
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -91,6 +92,7 @@ class RequestSpec:
             encoding=str(data.get("encoding", "query")),
             follow_redirects=bool(data.get("follow_redirects", False)),
             timeout_s=float(data.get("timeout_s", 10.0)),
+            route=str(data.get("route") or ""),
         )
 
     def curl(self, base_url: str = "http://127.0.0.1:8000") -> str:
@@ -570,6 +572,8 @@ class VerificationResult:
                 "operators": list(self.plan.operators),
                 "oracle": self.plan.oracle.kind,
             }
+            if self.plan.request.route:
+                exploitation["plan"]["route"] = self.plan.request.route
         if self.controls:
             exploitation["controls"] = [c.to_dict() for c in self.controls]
         if self.sink_observation is not None or self.oracle is not None:

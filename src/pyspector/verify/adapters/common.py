@@ -2748,6 +2748,14 @@ def substitute_path_params(template: str, values: Dict[str, str], syntax: str = 
     return out
 
 
+def route_pattern(template: str, syntax: str = "flask") -> str:
+    """``template`` with every path parameter written ``{name}``: the route as a report names it."""
+    out = template
+    for param in parse_path_params(template, syntax):
+        out = out.replace(param.token, "{%s}" % param.name, 1)
+    return out
+
+
 def choose_method(methods: Sequence[str], variant: str) -> str:
     """The HTTP method to use for ``variant`` among a route's ``methods``: body variants prefer
     POST > PUT > PATCH > DELETE; others prefer GET > POST > ...; falls back to the first method."""
@@ -2871,7 +2879,8 @@ def assemble_request(route: Any, *, tainted_name: str, variant: str, value: str,
 
     spec = RequestSpec(method=method, path=path, query=query, headers=headers, cookies=cookies,
                        encoding=variant if variant in ("query", "form", "json", "multipart", "path", "header",
-                                                       "cookie", "body") else "query")
+                                                       "cookie", "body") else "query",
+                       route=route_pattern(route.path, path_syntax))
     if variant == "body":
         spec.body = value
         headers.setdefault("Content-Type", "text/plain")

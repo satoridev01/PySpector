@@ -76,6 +76,18 @@ def test_a_verified_finding_uses_the_runtime_route_when_the_static_router_path_i
     assert "entry: GET /api/v1/tools/website-meta/" in finding["affected"]
 
 
+def test_a_verified_finding_whose_payload_travels_in_the_path_is_named_by_its_route():
+    issue = dict(VERIFIED, family="path-traversal")
+    issue["exploitation"] = dict(VERIFIED["exploitation"], plan={
+        "method": "GET", "path": "/api/story/<canary-dir>/pys7e3005ddc4eabb21_secret", "encoding": "path",
+        "route": "/api/story/{story_id}"})
+
+    (finding,) = jsspector_findings({"issues": [issue]})
+
+    assert finding["title"] == "Path traversal in GET /api/story/{story_id}"
+    assert finding["entry"] == "GET /api/story/{story_id}"
+
+
 def test_affected_renders_file_line_numbers_and_the_annotated_source_to_sink_trace():
     issue = dict(VERIFIED)
     issue.update({

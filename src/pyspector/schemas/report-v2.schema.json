@@ -540,6 +540,10 @@
             "path": {
               "type": "string"
             },
+            "route": {
+              "type": "string",
+              "description": "the route the request targets, its path parameters written {name}"
+            },
             "encoding": {
               "type": "string"
             },

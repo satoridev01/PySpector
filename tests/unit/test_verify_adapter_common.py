@@ -797,6 +797,15 @@ def test_assemble_request_encodings():
     assert j.query == {"q": ["sample"]}
     p = C.assemble_request(route, tainted_name="n", variant="path", value="9", path_syntax="flask")
     assert p.path == "/r/9" and p.encoding == "path"
+    assert q.route == p.route == "/r/{n}"
+
+
+def test_a_request_names_the_route_it_targets_even_when_its_path_carries_the_value():
+    route = _Route("/api/story/{story_id:path}", ["GET"], [InputSpec("story_id", "path", True)])
+    r = C.assemble_request(route, tainted_name="story_id", variant="path", value="/tmp/c/pys7e3005ddc4eabb21_secret",
+                           path_syntax="starlette")
+    assert r.path == "/api/story//tmp/c/pys7e3005ddc4eabb21_secret"
+    assert r.route == "/api/story/{story_id}"
 
 
 def test_assemble_request_form_multipart_header_cookie_body():

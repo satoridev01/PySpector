@@ -112,6 +112,19 @@ def _result(kind: str, params: dict, data=None, stdout="", controls=()):
         reproduction=Reproduction(requests=[request], stdout=stdout), controls=list(controls))
 
 
+def test_the_report_names_the_route_a_path_payload_was_sent_to():
+    request = RequestSpec(path="/api/story//tmp/c/pys7e3005ddc4eabb21_secret", encoding="path",
+                          route="/api/story/{story_id}")
+    result = VerificationResult(
+        finding_id="f", outcome="verified", plan=plan("canary-file", {"tokens": ["pys7e3005ddc4eabb21"],
+                                                                     "canary_dir": "/tmp/c"}, request),
+        oracle=OracleEvidence(kind="canary-file", observed=True, detail="seen", data={}),
+        reproduction=Reproduction(requests=[request], stdout=""))
+    shown = result.to_report_fields()["exploitation"]["plan"]
+    assert shown["path"] == "/api/story/<canary-dir>/pys7e3005ddc4eabb21_secret"
+    assert shown["route"] == "/api/story/{story_id}"
+
+
 def test_observed_effects_are_spelled_out_per_oracle():
     canary = _result("canary-file", {"tokens": ["pysT"], "marker_path": "/canary/pysT_cmd.txt"})
     assert P.observed_effect(canary, "pysT uid=10001(app)\n") == (
