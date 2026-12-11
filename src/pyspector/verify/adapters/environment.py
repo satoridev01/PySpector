@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.verify.adapters import common as C
+from pyspector.verify.adapters.depinfer import UNINFERRED_LAUNCH_ATTR
 from pyspector.verify.sandbox.base import SYSTEM_PACKAGE_NAME
 from pyspector.verify.sandbox.image import DEFAULT_PYTHON
 
@@ -695,7 +696,10 @@ def apply_declared_environment(app: Any, project_root: Path) -> Optional[Declare
         return None
     runtime = environment.runtime
     alternatives = [r.to_dict() for r in environment.alternatives]
-    launches = [app.launch] + list(getattr(app, "alt_launches", []) or [])
+    # the launch kept without the inferred dependencies is the last one tried: it builds on the same runtime
+    uninferred = getattr(app, UNINFERRED_LAUNCH_ATTR, None)
+    launches = [app.launch] + list(getattr(app, "alt_launches", []) or []) + (
+        [uninferred] if uninferred is not None else [])
     storage_notes: List[str] = []
     for launch in launches:
         launch.python_version = runtime.python or None

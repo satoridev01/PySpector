@@ -263,6 +263,28 @@ def test_the_launch_installs_the_declared_packages_and_an_alternative_runs_witho
     assert (choice["base_image"], choice["base_packages"], choice["base_package_tool"]) == ("python:3.9-slim", [], "")
 
 
+def test_the_launch_kept_without_inferred_dependencies_builds_on_the_same_runtime(tmp_path):
+    from pyspector.verify.adapters.depinfer import UNINFERRED_LAUNCH_ATTR, with_install
+
+    # the Dockerfile of CSOgroup/HiCVerse's hgapi app, as the online run read it
+    write(tmp_path, "hgapi/Dockerfile", """
+        FROM python:3.9-slim
+
+        RUN apt-get update && apt-get install -y --no-install-recommends \\
+            gcc g++ make \\
+            libhdf5-dev \\
+            pkg-config \\
+            && rm -rf /var/lib/apt/lists/*
+        """)
+    app = _app(tmp_path, "hgapi")
+    setattr(app, UNINFERRED_LAUNCH_ATTR, app.launch)
+    app.launch = with_install(app.launch, ["numpy"])
+    E.apply_declared_environment(app, tmp_path)
+    for launch in (app.launch, getattr(app, UNINFERRED_LAUNCH_ATTR)):
+        assert (launch.base_image, launch.base_package_tool, launch.base_packages) == (
+            "python:3.9-slim", "apt-get", ["gcc", "g++", "make", "libhdf5-dev", "pkg-config"])
+
+
 def test_declared_packages_must_be_package_names_installed_with_a_known_tool():
     with pytest.raises(ValueError):
         LaunchSpec(command=["x"], base_packages=["/tmp/native-backports/*.deb"], base_package_tool="apt-get").validate()
