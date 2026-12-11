@@ -64,7 +64,7 @@ def test_the_dockerfile_installs_the_declared_packages_with_their_own_tool_then_
     launch = LaunchSpec(command=["python", "app.py"], requirements_files=["requirements.txt"],
                         base_packages=["bind-tools"], base_package_tool="apk")
     lines = image_mod.render_dockerfile(launch, "python:3.9-alpine").splitlines()
-    apk = lines.index('RUN ["apk", "add", "--no-cache", "bind-tools"]')
+    apk = next(i for i, l in enumerate(lines) if "apk add --no-cache bind-tools ||" in l)
     check = lines.index('RUN ["python", "-c", "import sys"]')
     pip = next(i for i, l in enumerate(lines) if '"pip", "install", "-r"' in l)
     assert apk < check < pip
@@ -73,13 +73,18 @@ def test_the_dockerfile_installs_the_declared_packages_with_their_own_tool_then_
     assert not any("apt-get" in l or "useradd" in l for l in lines)
 
 
-def test_declared_apt_packages_and_remedy_packages_install_in_one_step():
+def test_declared_packages_install_as_far_as_the_distribution_has_them_and_remedies_must_install():
+    # firas122/TicketOCR declares libgl1-mesa-glx, which bookworm dropped; on python:3.9.0-slim-buster none installs
     launch = LaunchSpec(command=["python", "app.py"], base_package_tool="apt-get",
-                        base_packages=["build-essential", "pkg-config", "default-libmysqlclient-dev"],
-                        system_packages=["libpq-dev", "build-essential"])
-    (command,) = image_mod.system_install_commands(launch)
-    assert command[:2] == ["sh", "-c"] and command[2].count("build-essential") == 1
-    assert "default-libmysqlclient-dev" in command[2] and "libpq-dev" in command[2]
+                        base_packages=["libsm6", "libxext6", "libgl1-mesa-glx"],
+                        system_packages=["libpq-dev", "libsm6"])
+    declared, remedy = image_mod.system_install_commands(launch)
+    assert declared[:2] == ["sh", "-c"] and "apt-get install -y -qq --no-install-recommends libsm6 libxext6 " \
+        "libgl1-mesa-glx || for p in libsm6 libxext6 libgl1-mesa-glx; do" in declared[2]
+    assert 'echo "pyspector: the declared package $p did not install"' in declared[2]
+    # a remedy's packages must install, also one the declared step could not install
+    assert remedy[2] == ("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                         "--no-install-recommends libpq-dev libsm6 && rm -rf /var/lib/apt/lists/*")
 
 
 def test_a_base_image_that_cannot_host_the_app_fails_as_a_dependency_install():

@@ -295,19 +295,31 @@ _USER_STEP = ["sh", "-c", "echo 'pyspector:x:%d:' >> /etc/group && echo 'pyspect
 _PYTHON_CHECK = ["python", "-c", "import sys"]
 
 
+_APK_ADD = "apk add --no-cache"
+_APT_INSTALL = "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends"
+
+
 def system_install_commands(launch: LaunchSpec) -> List[List[str]]:
     """The build commands that install ``launch``'s system packages: those its declared image's definition installs,
-    with that definition's own tool, then the allowlisted ones a start remedy added (apt)."""
+    with that definition's own tool, then the allowlisted ones a start remedy added (apt).
+
+    The declared ones are installed as far as the distribution still has them: a definition written for an older
+    release names packages its successor dropped (``libgl1-mesa-glx`` on bookworm) or a release whose archive is gone
+    (``python:3.9.0-slim-buster``) - its own build fails there too.  The whole list is tried first, then each package
+    alone; one that does not install is left out with a line in the build log.  A remedy's packages must install."""
     declared = [p for p in dict.fromkeys(launch.base_packages) if SYSTEM_PACKAGE_NAME.match(str(p))]
     tool = launch.base_package_tool if declared else ""
     commands: List[List[str]] = []
-    if tool == "apk":
-        commands.append(["apk", "add", "--no-cache"] + declared)
-    apt = (declared if tool == "apt-get" else []) + sorted(
-        p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES and p not in declared)
-    if apt:
-        commands.append(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-                         "--no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(apt)])
+    if tool in ("apk", "apt-get"):
+        names = " ".join(declared)
+        install, prepare, clean = ((_APK_ADD, "", "") if tool == "apk" else
+                                   (_APT_INSTALL, "apt-get update -qq; ", "; rm -rf /var/lib/apt/lists/*"))
+        commands.append(["sh", "-c", "%s%s %s || for p in %s; do %s \"$p\" || echo \"pyspector: the declared "
+                         "package $p did not install\"; done%s" % (prepare, install, names, names, install, clean)])
+    remedies = sorted(p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES)
+    if remedies:
+        commands.append(["sh", "-c", "apt-get update -qq && %s %s && rm -rf /var/lib/apt/lists/*"
+                         % (_APT_INSTALL, " ".join(remedies))])
     return commands
 
 
