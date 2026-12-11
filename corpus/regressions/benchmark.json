@@ -1315,7 +1315,7 @@
     {
       "entry_shape": "query-field",
       "expected": {
-        "fix_proven": 0,
+        "fix_proven": 1,
         "static_candidates": 1,
         "verified": 1
       },
@@ -1325,7 +1325,7 @@
       "framework": "flask",
       "id": "flask-fix-eval-calc",
       "label": "positive",
-      "notes": "control: calculator (no data parser fits)",
+      "notes": "control: calculator (its documented fallback 1+1 is arithmetic: the arithmetic-only evaluator keeps it)",
       "partition": "holdout",
       "repository_token": "repo-1f1d73183425",
       "shape": "eval-calculator",
