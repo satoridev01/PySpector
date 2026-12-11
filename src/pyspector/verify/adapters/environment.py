@@ -22,21 +22,24 @@ A *range* (``requires-python`` / ``python_requires`` / poetry's ``python``) neve
 series is the one the range allows nearest the default, read from the range's own bounds.  A pin outside the range is still used as written (noted), with the
 range's series as a further alternative.
 
-A declared image is used verbatim when the sandbox builder can extend it (an official ``python`` image on
-Debian, digest included); otherwise the same Python version is used on the official Debian image, with a
-note.  A declared interpreter older than the sandbox probe runs on (:data:`PROBE_MIN_PYTHON`) is skipped with
-the reason.  Every value carries its provenance (``path:line``) for the evidence.
+A declared image is used verbatim, whatever it is (digest included), with the system packages its own definition
+installs (``apk add`` / ``apt-get install``, installed with that same tool); when it is not an official Debian
+``python`` image, the official image of the Python it names follows it as an alternative.  A declared interpreter
+older than the sandbox probe runs on (:data:`PROBE_MIN_PYTHON`) is skipped with the reason.  Every value carries
+its provenance (``path:line``) for the evidence.
 
 Python 3.9 compatible.
 """
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.verify.adapters import common as C
+from pyspector.verify.sandbox.base import SYSTEM_PACKAGE_NAME
 from pyspector.verify.sandbox.image import DEFAULT_PYTHON
 
 #: Oldest interpreter the injected probe runtime supports (``verify/instrument/_probe_runtime.py``).
@@ -58,15 +61,20 @@ class Runtime:
     """One buildable runtime: the base image the sandbox builds on and the interpreter series it provides."""
 
     image: str
-    python: str         # "3.8"; "" when the image does not say (``python:slim``)
+    python: str         # "3.8"; "" when the image does not say (``python:slim``, ``debian:bookworm-slim``)
     declared: Declaration
     note: str = ""
+    packages: Tuple[str, ...] = ()      # the system packages the image's own definition installs
+    package_tool: str = ""              # with which tool ("apk" / "apt-get")
 
-    def to_dict(self) -> Dict[str, str]:
-        out = {"image": self.image, "python": self.python, "kind": self.declared.kind,
-               "declared": self.declared.value, "source": self.declared.source}
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"image": self.image, "python": self.python, "kind": self.declared.kind,
+                               "declared": self.declared.value, "source": self.declared.source}
         if self.note:
             out["note"] = self.note
+        if self.packages:
+            out["packages"] = list(self.packages)
+            out["package_tool"] = self.package_tool
         return out
 
 
@@ -132,38 +140,49 @@ def _too_old(what: str, series: str, source: str) -> str:
 
 _OFFICIAL_PYTHON = re.compile(r"^(?:docker\.io/)?(?:library/)?python(?::(?P<tag>[A-Za-z0-9_.-]+))?"
                               r"(?:@sha256:[0-9a-f]{64})?$", re.I)
-_NOT_DEBIAN = re.compile(r"alpine|windowsservercore|nanoserver", re.I)
 
 
 def official_image(series: str) -> str:
     return "python:%s-slim" % series
 
 
-def runtime_for_image(image: str, declared: Declaration) -> Tuple[Optional[Runtime], Optional[str]]:
-    """The runtime a declared base image gives the sandbox, or ``(None, reason)``."""
-    image = image.strip()
+def image_series(image: str) -> str:
+    """The Python series an image reference names (``python:3.12-alpine`` -> ``3.12``, ``ghcr.io/astral-sh/uv:
+    python3.12-bookworm-slim`` -> ``3.12``, ``python:3`` -> ``3``); ``""`` when it names none."""
     m = _OFFICIAL_PYTHON.match(image)
-    tag = (m.group("tag") or "") if m else ""
-    if m and not _NOT_DEBIAN.search(tag):
+    if m:
+        tag = m.group("tag") or ""
         major_only = re.match(r"^(\d+)(?:$|-)", tag)
-        series = _series_of(tag) or (major_only.group(1) if major_only else "")
-        if not _probe_supports(series):
-            return None, _too_old(image, series, declared.source)
-        return Runtime(image=image, python=series, declared=declared), None
+        return _series_of(tag) or (major_only.group(1) if major_only else "")
     series = None
     if re.search(r"python", image, re.I):
         series = _series_of(re.sub(r"^.*?python[-_:]?", "", image, flags=re.I))
     if series is None:
         compact = re.search(r"(?:python|py)(\d)(\d{1,2})(?!\d)", image, re.I)
         series = "%s.%s" % (compact.group(1), compact.group(2)) if compact else None
-    if series is None:
-        return None, "%s (%s): the base image does not name a Python version the sandbox can build on" % (
-            image, declared.source)
+    return series or ""
+
+
+def runtime_for_image(image: str, declared: Declaration, packages: Tuple[str, Sequence[str]] = ("", ())
+                      ) -> Tuple[Optional[Runtime], Optional[str]]:
+    """The runtime a declared base image gives the sandbox - that image, whatever it is, with the system packages
+    its definition installs (``packages``: tool and names) - or ``(None, reason)``."""
+    image = image.strip()
+    if image.lower() == "scratch":
+        return None, "%s (%s): the empty image has no interpreter to build on" % (image, declared.source)
+    series = image_series(image)
     if not _probe_supports(series):
         return None, _too_old(image, series, declared.source)
-    return Runtime(image=official_image(series), python=series, declared=declared,
-                   note="the sandbox builds on the official Debian image of the declared Python %s (declared base "
-                        "image %s)" % (series, image)), None
+    tool, names = packages
+    return Runtime(image=image, python=series, declared=declared, packages=tuple(names),
+                   package_tool=tool if names else ""), None
+
+
+def _official_follows(runtime: Runtime) -> bool:
+    """Whether the official image of the declared series follows a declared image as its alternative: the image is not
+    an official Debian ``python`` one (another distribution, another vendor's image)."""
+    m = _OFFICIAL_PYTHON.match(runtime.image)
+    return bool(runtime.python) and not (m and "alpine" not in (m.group("tag") or "").lower())
 
 
 def runtime_for_series(series: Optional[str], declared: Declaration) -> Tuple[Optional[Runtime], Optional[str]]:
@@ -222,22 +241,72 @@ def _first_line(text: str, needle: str) -> int:
     return 1
 
 
-def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str], List[str]]]:
-    """``(image, line, env, volumes)`` of the stage a Dockerfile runs: the last ``FROM`` with stage aliases and
-    ``ARG`` defaults resolved (``None`` when unreadable or unresolved); ``env`` is that stage chain's ``ENV`` and
-    ``volumes`` the stage's ``VOLUME`` directories."""
+#: The package installs a container definition's ``RUN`` lines make, as they call them, and the tool the sandbox runs
+#: for each (``apt install`` is apt-get's interactive front end).
+_PACKAGE_INSTALLS = {("apk", "add"): "apk", ("apt-get", "install"): "apt-get", ("apt", "install"): "apt-get"}
+#: Their options that take a value (``apk add --no-cache --virtual .git git``).
+_VALUED_OPTIONS = ("--virtual",)
+_SHELL_SEPARATORS = {"&&", "||", ";", "|", "(", ")", "{", "}"}
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def installed_packages(command: str) -> Tuple[str, List[str]]:
+    """``(tool, names)`` of the system packages a shell-form ``RUN`` command installs: every ``apk add`` /
+    ``apt-get install`` / ``apt install`` in it, past ``DEBIAN_FRONTEND=noninteractive``-style prefixes and
+    options.  A version constraint is dropped (``openssl=3.5.10-1~deb13u1``, ``zlib>=1.4-r0``: an archive keeps
+    only its current versions), an ``--only-upgrade`` install adds nothing, and a word that is not a package name
+    (``$PACKAGES``) is skipped.  ``("", [])`` when it installs none."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return "", []
+    segments: List[List[str]] = [[]]
+    for token in tokens:
+        if token in _SHELL_SEPARATORS:
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    tool, names = "", []
+    for words in segments:
+        while words and _ASSIGNMENT.match(words[0]):
+            words = words[1:]
+        found = _PACKAGE_INSTALLS.get(tuple(words[:2])) if len(words) >= 2 else None
+        if found is None or "--only-upgrade" in words or tool not in ("", found):
+            continue
+        index = 2
+        while index < len(words):
+            word = words[index]
+            index += 2 if word in _VALUED_OPTIONS else 1
+            if word.startswith("-"):
+                continue
+            name = re.split(r"[=<>~]", word, 1)[0]
+            if SYSTEM_PACKAGE_NAME.match(name) and name not in names:
+                tool = found
+                names.append(name)
+    return tool, names
+
+
+def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str], List[str], Tuple[str, List[str]]]]:
+    """``(image, line, env, volumes, packages)`` of the stage a Dockerfile runs: the last ``FROM`` with stage aliases
+    and ``ARG`` defaults resolved (``None`` when unreadable or unresolved); ``env`` is that stage chain's ``ENV``,
+    ``volumes`` the stage's ``VOLUME`` directories and ``packages`` the ``(tool, names)`` of the system packages its
+    ``RUN`` lines install, the stages it builds on included."""
     text = C.read_text(path)
     if text is None:
         return None
     args: Dict[str, str] = {}
     stages: Dict[str, Tuple[str, int]] = {}
+    stage_packages: Dict[str, Tuple[List[str], List[str]]] = {}     # alias -> ([tool], names) of that stage
+    current: Tuple[List[str], List[str]] = ([""], [])
     last: Optional[Tuple[str, int]] = None
     logical: List[Tuple[int, str]] = []
     buf, start = "", 0
     for number, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
-        if not buf and (not stripped or stripped.startswith("#")):
-            continue
+        if stripped.startswith("#") or (not buf and not stripped):
+            continue                     # a comment line, also inside a continued instruction (Docker drops it)
         if not buf:
             start = number
         if stripped.endswith("\\"):
@@ -259,23 +328,33 @@ def dockerfile_runtime(path: Path) -> Optional[Tuple[str, int, Dict[str, str], L
             image = re.sub(r"\$\{?(\w+)\}?", lambda mm: args.get(mm.group(1), mm.group(0)), words[0])
             alias = words[2].lower() if len(words) >= 3 and words[1].lower() == "as" else None
             resolved = stages.get(image.lower(), (image, number))
+            parent = stage_packages.get(image.lower())       # FROM <stage>: what that stage installed is there too
+            current = (list(parent[0]), list(parent[1])) if parent else ([""], [])
             if alias:
                 stages[alias] = resolved
+                stage_packages[alias] = current
             last = resolved
+        elif instr == "RUN" and last is not None:
+            command = re.sub(r"^(?:--\S+\s+)*", "", rest.strip())       # RUN --mount=... flags
+            tool, names = installed_packages(command)
+            if names and current[0][0] in ("", tool):
+                current[0][0] = tool
+                current[1].extend(n for n in names if n not in current[1])
     if last is None or "$" in last[0]:
         return None
+    packages = (current[0][0], list(current[1])) if current[1] else ("", [])
     info = C.parse_dockerfile(path)
     if info is None:
-        return last[0], last[1], {}, []
-    return last[0], last[1], dict(info.env), list(info.volumes)
+        return last[0], last[1], {}, [], packages
+    return last[0], last[1], dict(info.env), list(info.volumes), packages
 
 
 def _container_declarations(root: Path, app_dir: str, enclosing: bool
-                            ) -> List[Tuple[Declaration, Dict[str, str], List[str]]]:
+                            ) -> List[Tuple[Declaration, Dict[str, str], List[str], Tuple[str, List[str]]]]:
     """The application's own container definitions (``enclosing=False``) or those of enclosing directories, with
-    their ``ENV`` and ``VOLUME`` directories."""
+    their ``ENV``, ``VOLUME`` directories and the system packages they install."""
     chain = _chain(root, app_dir)
-    out: List[Tuple[Declaration, Dict[str, str], List[str]]] = []
+    out: List[Tuple[Declaration, Dict[str, str], List[str], Tuple[str, List[str]]]] = []
     seen: List[Path] = []
     own = chain[0]
 
@@ -285,8 +364,8 @@ def _container_declarations(root: Path, app_dir: str, enclosing: bool
         seen.append(dockerfile)
         found = dockerfile_runtime(dockerfile)
         if found is not None:
-            image, line, env, volumes = found
-            out.append((Declaration(kind, image, "%s:%d" % (_rel(dockerfile, root), line)), env, volumes))
+            image, line, env, volumes, packages = found
+            out.append((Declaration(kind, image, "%s:%d" % (_rel(dockerfile, root), line)), env, volumes, packages))
 
     if not enclosing:
         add(own / "Dockerfile", CONTAINER)
@@ -557,8 +636,18 @@ def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[
         runtimes.append(runtime)
         return runtime
 
-    for declaration, container_env, volumes in _container_declarations(root, app_dir, enclosing=False):
-        added = add(runtime_for_image(declaration.value, declaration))
+    def add_image(declaration: Declaration, packages: Tuple[str, List[str]]) -> Optional[Runtime]:
+        added = add(runtime_for_image(declaration.value, declaration, packages))
+        if added is not None and _official_follows(added):
+            # used as declared, whatever it is; when the dependencies do not install on it, the official image of the
+            # Python it declares is tried next
+            if add(runtime_for_series(added.python, declaration)) is not None:
+                environment.notes.append("%s (%s) is used as declared; the official image of its Python %s follows it"
+                                         % (added.image, declaration.source, added.python))
+        return added
+
+    for declaration, container_env, volumes, packages in _container_declarations(root, app_dir, enclosing=False):
+        added = add_image(declaration, packages)
         if added is not None and added is runtimes[0]:
             environment.env = dict(container_env)
             environment.volumes = list(volumes)
@@ -567,8 +656,8 @@ def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[
         add(runtime_for_series(_series_of(declaration.value), declaration))
     for declaration in _ci_declarations(root):
         add(runtime_for_series(_series_of(declaration.value), declaration))
-    for declaration, _env, _volumes in _container_declarations(root, app_dir, enclosing=True):
-        add(runtime_for_image(declaration.value, declaration))
+    for declaration, _env, _volumes, packages in _container_declarations(root, app_dir, enclosing=True):
+        add_image(declaration, packages)
 
     spec = deps.python_requires
     if spec:
@@ -613,6 +702,8 @@ def apply_declared_environment(app: Any, project_root: Path) -> Optional[Declare
         launch.base_image = runtime.image
         launch.runtime_source = runtime.declared.source or runtime.declared.kind
         launch.runtime_alternatives = [dict(a) for a in alternatives]
+        launch.base_packages = list(runtime.packages)
+        launch.base_package_tool = runtime.package_tool
         provide_declared_storage(environment, launch, Path(project_root), storage_notes)
     if hasattr(app, "python_version"):
         app.python_version = runtime.python or None
@@ -691,10 +782,12 @@ def provide_declared_storage(environment: DeclaredEnvironment, launch: Any, proj
         notes.append("%s puts SQLite in %s, which the sandbox does not mount: the database file moved to the "
                      "app's working directory (%s)" % (key, directory, moved))
 
-def runtime_choice(alternative: Dict[str, str]) -> Dict[str, Any]:
+def runtime_choice(alternative: Dict[str, Any]) -> Dict[str, Any]:
     """``LaunchSpec`` fields for an alternative recorded by :func:`apply_declared_environment`."""
     return {"python_version": alternative.get("python") or None, "base_image": alternative.get("image"),
-            "runtime_source": alternative.get("source") or alternative.get("kind") or ""}
+            "runtime_source": alternative.get("source") or alternative.get("kind") or "",
+            "base_packages": list(alternative.get("packages") or []),
+            "base_package_tool": str(alternative.get("package_tool") or "")}
 
 
 def describe_alternative(alternative: Dict[str, str]) -> str:

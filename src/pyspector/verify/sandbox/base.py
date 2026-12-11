@@ -133,8 +133,8 @@ class HttpResult:
         )
 
 
-#: System packages a launch may ask the image to install (apt, at build time): a fixed allowlist, so repository data
-#: never names what is installed.
+#: System packages a start remedy may add to the image on its own (apt, at build time): a fixed allowlist.  The packages
+#: the project's own container definition installs are taken as it declares them (``LaunchSpec.base_packages``).
 ALLOWED_SYSTEM_PACKAGES = frozenset({
     "build-essential",
     "libpq-dev",                          # pg_config: psycopg2 built from source
@@ -143,6 +143,10 @@ ALLOWED_SYSTEM_PACKAGES = frozenset({
     "libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1",   # shared libraries cv2 loads
     "libldap-dev", "libsasl2-dev",        # python-ldap built from source
 })
+#: A system package name as apt and apk spell one; nothing else reaches an install command.
+SYSTEM_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]*$")
+#: The package tools a declared container definition installs with, as the sandbox runs them.
+PACKAGE_TOOLS = ("apk", "apt-get")
 
 
 @dataclass
@@ -165,6 +169,8 @@ class LaunchSpec:
     * ``base_image`` / ``python_version``: the runtime the project declares (see
       :mod:`pyspector.verify.adapters.environment`); ``runtime_alternatives`` are its other declared
       runtimes, tried in order when the dependencies do not install on this one.
+    * ``base_packages`` / ``base_package_tool``: the system packages the declared image's own definition
+      installs, and the tool it installs them with (``apk`` or ``apt-get``); installed first.
     """
 
     command: List[str] = field(default_factory=list)
@@ -185,7 +191,9 @@ class LaunchSpec:
     scratch_dirs: List[str] = field(default_factory=list)      # absolute dirs outside /app the app writes (tmpfs)
     base_image: Optional[str] = None                           # the declared runtime image (adapters.environment)
     runtime_source: str = ""                                   # where it was declared ("path:line" or "default")
-    runtime_alternatives: List[Dict[str, str]] = field(default_factory=list)   # other declared runtimes, in order
+    runtime_alternatives: List[Dict[str, Any]] = field(default_factory=list)   # other declared runtimes, in order
+    base_packages: List[str] = field(default_factory=list)     # what the declared image's definition installs
+    base_package_tool: str = ""                                # and with which tool (PACKAGE_TOOLS)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -212,6 +220,11 @@ class LaunchSpec:
         unknown = [p for p in self.system_packages if p not in ALLOWED_SYSTEM_PACKAGES]
         if unknown:
             raise ValueError("system packages outside the allowlist: %s" % ", ".join(map(repr, unknown)))
+        if self.base_packages and self.base_package_tool not in PACKAGE_TOOLS:
+            raise ValueError("unknown package tool %r" % (self.base_package_tool,))
+        malformed = [p for p in self.base_packages if not SYSTEM_PACKAGE_NAME.match(str(p))]
+        if malformed:
+            raise ValueError("malformed system package names: %s" % ", ".join(map(repr, malformed)))
 
 
 #: System locations a scratch directory may never cover (they hold the interpreter, the project or the sandbox).

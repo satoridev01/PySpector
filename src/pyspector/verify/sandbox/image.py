@@ -3,7 +3,8 @@
 Three images, all built through the ``docker build`` CLI from generated Dockerfiles:
 
 * ``pyspector-verify:<hash>`` - the scrubbed project copy (``/app``, root-owned, world-readable) on
-  ``python:<major.minor>-slim`` with the dependencies installed.  Dependency installs and the
+  the base image the project declares (else ``python:<major.minor>-slim``), with the system packages
+  its container definition installs and the dependencies installed.  Dependency installs and the
   project's setup commands run **only at build time** (network allowed); the image is cached by a
   content hash of the Dockerfile plus the project tree.
 * ``pyspector-oracle:<hash>`` - stdlib-only oracle service + HTTP driver (``/oracle``), cached.
@@ -38,8 +39,8 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence
 
 from pyspector.telemetry import EventLog, NullEventLog
-from pyspector.verify.sandbox.base import (ALLOWED_SYSTEM_PACKAGES, LaunchSpec, StartError, VerificationCancelled,
-                                           safe_relative, tail_text)
+from pyspector.verify.sandbox.base import (ALLOWED_SYSTEM_PACKAGES, SYSTEM_PACKAGE_NAME, LaunchSpec, StartError,
+                                           VerificationCancelled, safe_relative, tail_text)
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.network import DockerCLI, DockerError, label_args
 
@@ -285,6 +286,37 @@ def _source_independent_pip_install(argv: Sequence[str]) -> bool:
     return True
 
 
+#: The runtime user, written straight into the account files: any base image with a shell takes it (Debian's
+#: ``useradd`` and Alpine's ``adduser`` differ).
+_USER_STEP = ["sh", "-c", "echo 'pyspector:x:%d:' >> /etc/group && echo 'pyspector:x:%d:%d::/nonexistent:"
+              "/usr/sbin/nologin' >> /etc/passwd" % (APP_UID, APP_UID, APP_UID)]
+#: The interpreter the dependency installs, the app and the sandbox's own steps run: a base image without it cannot
+#: host the app.
+_PYTHON_CHECK = ["python", "-c", "import sys"]
+
+
+def system_install_commands(launch: LaunchSpec) -> List[List[str]]:
+    """The build commands that install ``launch``'s system packages: those its declared image's definition installs,
+    with that definition's own tool, then the allowlisted ones a start remedy added (apt)."""
+    declared = [p for p in dict.fromkeys(launch.base_packages) if SYSTEM_PACKAGE_NAME.match(str(p))]
+    tool = launch.base_package_tool if declared else ""
+    commands: List[List[str]] = []
+    if tool == "apk":
+        commands.append(["apk", "add", "--no-cache"] + declared)
+    apt = (declared if tool == "apt-get" else []) + sorted(
+        p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES and p not in declared)
+    if apt:
+        commands.append(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                         "--no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(apt)])
+    return commands
+
+
+def environment_markers(launch: LaunchSpec) -> List[str]:
+    """The build steps that prepare the base image itself (its system packages, the interpreter check), as a failing
+    build names them: a failure there means the dependencies cannot be installed on that image."""
+    return [" ".join(argv) for argv in system_install_commands(launch) + [_PYTHON_CHECK]]
+
+
 def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False,
                       layer_requirements: bool = False) -> str:
     """The project image Dockerfile (deterministic for a given LaunchSpec build section).
@@ -294,16 +326,15 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     workdir = safe_relative(launch.workdir)
     lines = [
         "FROM %s" % base_image,
+        "USER root",              # the build steps install as root, whatever user the declared image ends with
         "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "
         "PIP_ROOT_USER_ACTION=ignore",
-        "RUN groupadd --gid %d pyspector && useradd --uid %d --gid %d --no-create-home "
-        "--home-dir /nonexistent --shell /usr/sbin/nologin pyspector" % (APP_UID, APP_UID, APP_UID),
+        _exec_form(_USER_STEP),
         "WORKDIR /app",
     ]
-    packages = sorted(p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES)
-    if packages:      # compilers etc. for dependencies built from source (an allowlist, never repository data)
-        lines.append(_exec_form(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
-                                 "-y -qq --no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(packages)]))
+    for argv in system_install_commands(launch):
+        lines.append(_exec_form(argv))
+    lines.append(_exec_form(_PYTHON_CHECK))
     cache = _pip_cache_mount(base_image)
     if layer_requirements:
         for req in launch.requirements_files:
@@ -492,7 +523,7 @@ def ensure_project_image(
         hashed += "\0" + tree_hash(context_dir / BUILD_PROBE_CONTEXT)
     digest = hashlib.sha256(hashed.encode("utf-8")).hexdigest()
     tag = "%s:%s" % (VERIFY_REPO, digest[:20])
-    markers = [" ".join(a) for a in launch.install_commands]
+    markers = [" ".join(a) for a in launch.install_commands] + environment_markers(launch)
     with image_lock(tag, cancelled=cancelled):
         if image_exists(cli, tag, cancelled):
             events.emit("sandbox.image.cached", tag=tag)

@@ -61,21 +61,80 @@ def test_multi_stage_aliases_arg_defaults_and_digests_are_resolved(tmp_path):
     assert runtime(tmp_path, "b").image == "python:3.9-slim@%s" % DIGEST
 
 
-def test_a_variant_the_builder_cannot_extend_keeps_the_declared_python_version(tmp_path):
-    write(tmp_path, "Dockerfile", "FROM python:3.12-alpine3.20\n")
+# the Dockerfile of a pygoat lab, verbatim (satoridev04/pygoat dockerized_labs/command_injection_lab)
+PYGOAT_LAB = """
+    FROM python:3.9-alpine
+
+    WORKDIR /app
+
+    RUN apk add --no-cache bind-tools
+
+    COPY requirements.txt .
+    RUN pip install --no-cache-dir -r requirements.txt
+
+    COPY . .
+
+    EXPOSE 5013
+
+    CMD ["python", "app.py"]
+    """
+
+
+def test_a_declared_image_is_used_as_declared_with_the_packages_its_definition_installs(tmp_path):
+    write(tmp_path, "lab/Dockerfile", PYGOAT_LAB)
+    env = E.declared_environment(tmp_path, "lab")
+    rt = env.runtime
+    assert (rt.image, rt.python, rt.packages, rt.package_tool) == ("python:3.9-alpine", "3.9", ("bind-tools",), "apk")
+    # when the dependencies do not install on it, the official image of the Python it names is next, without them
+    assert [(a.image, a.packages) for a in env.alternatives] == [("python:3.9-slim", ())]
+    assert any("python:3.9-alpine (lab/Dockerfile:1) is used as declared" in n for n in env.notes)
+
+
+def test_a_stage_built_on_another_has_what_that_stage_installed(tmp_path):
+    write(tmp_path, "Dockerfile", """
+        FROM python:3.9-alpine AS base
+        RUN apk add --no-cache bind-tools
+        FROM base
+        CMD ["python", "app.py"]
+        """)
     rt = runtime(tmp_path)
-    assert (rt.image, rt.python) == ("python:3.12-slim", "3.12")
-    assert "declared base image python:3.12-alpine3.20" in rt.note
+    assert (rt.image, rt.packages, rt.package_tool) == ("python:3.9-alpine", ("bind-tools",), "apk")
 
 
-def test_unusable_declarations_are_skipped_with_the_reason(tmp_path):
+def test_an_image_of_any_distribution_is_used_and_only_unusable_declarations_are_skipped(tmp_path):
     write(tmp_path, "Dockerfile", "FROM ubuntu:24.04\n")
     write(tmp_path, ".python-version", "3.6.15\n")
     write(tmp_path, ".tool-versions", "nodejs 22.1.0\npython 3.11.9\n")
     env = E.declared_environment(tmp_path)
-    assert env.runtime.image == "python:3.11-slim" and env.runtime.declared.source == ".tool-versions:2"
-    assert any("ubuntu:24.04" in s and "does not name a Python version" in s for s in env.skipped)
+    assert (env.runtime.image, env.runtime.python) == ("ubuntu:24.04", "")
+    assert [(a.image, a.declared.source) for a in env.alternatives] == [("python:3.11-slim", ".tool-versions:2")]
     assert any("3.6" in s and "older than the sandbox probe supports" in s for s in env.skipped)
+    write(tmp_path, "Dockerfile", "FROM scratch\n")
+    assert any("scratch" in s and "no interpreter" in s for s in E.declared_environment(tmp_path).skipped)
+
+
+# RUN lines of the online run's projects, verbatim (satoridev04/pygoat, thegamecracks/quickticket,
+# W205614/langchain-trip-planner, balogvn/aimart and others)
+@pytest.mark.parametrize("command,expected", [
+    ("apk add --no-cache bind-tools", ("apk", ["bind-tools"])),
+    ("apk add --no-cache --virtual .git git", ("apk", ["git"])),
+    ("apk upgrade --no-cache && apk add --no-cache 'zlib>=1.4-r0'", ("apk", ["zlib"])),
+    ("apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config "
+     "default-libmysqlclient-dev && rm -rf /var/lib/apt/lists/*",
+     ("apt-get", ["build-essential", "pkg-config", "default-libmysqlclient-dev"])),
+    ("apt-get update && apt-get install -y postgresql-client chromium fonts-liberation fonts-dejavu-core "
+     "fonts-freefont-ttf && (apt-get install -y fonts-inter || true) && rm -rf /var/lib/apt/lists/*",
+     ("apt-get", ["postgresql-client", "chromium", "fonts-liberation", "fonts-dejavu-core", "fonts-freefont-ttf",
+                  "fonts-inter"])),
+    ("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "
+     "/tmp/native-backports/*.deb", ("", [])),
+    ("apt-get update     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends        "
+     "--only-upgrade zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libzstd1=1.5.7+dfsg-1+deb13u1        "
+     "libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1        openssl-provider-legacy=3.5.10-1~deb13u1     "
+     "&& rm -rf /var/lib/apt/lists/*", ("", [])),
+])
+def test_the_system_packages_a_run_line_installs(command, expected):
+    assert E.installed_packages(command) == expected
 
 
 def test_a_compose_service_that_builds_the_app_directory_declares_its_dockerfile(tmp_path):
@@ -192,6 +251,25 @@ def _app(root: Path, app_dir: str = ".", env=None):
                            python_version=None, environment=None)
 
 
+def test_the_launch_installs_the_declared_packages_and_an_alternative_runs_without_them(tmp_path):
+    write(tmp_path, "Dockerfile", PYGOAT_LAB)
+    app = _app(tmp_path)
+    E.apply_declared_environment(app, tmp_path)
+    for launch in (app.launch, app.alt_launches[0]):
+        assert (launch.base_image, launch.base_packages, launch.base_package_tool) == (
+            "python:3.9-alpine", ["bind-tools"], "apk")
+        launch.validate()
+    choice = E.runtime_choice(app.launch.runtime_alternatives[0])
+    assert (choice["base_image"], choice["base_packages"], choice["base_package_tool"]) == ("python:3.9-slim", [], "")
+
+
+def test_declared_packages_must_be_package_names_installed_with_a_known_tool():
+    with pytest.raises(ValueError):
+        LaunchSpec(command=["x"], base_packages=["/tmp/native-backports/*.deb"], base_package_tool="apt-get").validate()
+    with pytest.raises(ValueError):
+        LaunchSpec(command=["x"], base_packages=["bind-tools"]).validate()
+
+
 def test_applying_puts_the_runtime_on_every_launch_and_records_it(tmp_path):
     write(tmp_path, "Dockerfile", "FROM python:3.10-slim\nENV APP_MODE=production API_TOKEN=abc LOG_LEVEL=info\n")
     write(tmp_path, ".python-version", "3.11\n")
@@ -270,16 +348,18 @@ def test_the_evidence_names_the_declaration_and_the_base_image_digest(tmp_path):
     assert len(calls) == 1                                           # inspected once per prepared app
 
 
-@pytest.mark.parametrize("image,expected", [
-    ("python:3.11", "python:3.11"),
-    ("docker.io/library/python:3.11-slim", "docker.io/library/python:3.11-slim"),
-    ("python:slim", "python:slim"),
-    ("tiangolo/uvicorn-gunicorn-fastapi:python3.9", "python:3.9-slim"),
-    ("python:3.11-windowsservercore", "python:3.11-slim"),
+@pytest.mark.parametrize("image,series", [
+    ("python:3.11", "3.11"),
+    ("docker.io/library/python:3.11-slim", "3.11"),
+    ("python:slim", ""),
+    ("tiangolo/uvicorn-gunicorn-fastapi:python3.9", "3.9"),
+    ("ghcr.io/astral-sh/uv:python3.12-bookworm-slim", "3.12"),
+    ("ghcr.io/astral-sh/uv:alpine", ""),
+    ("debian:trixie-slim", ""),
 ])
-def test_declared_images(image, expected):
+def test_declared_images_are_used_verbatim(image, series):
     rt, reason = E.runtime_for_image(image, E.Declaration(E.CONTAINER, image, "Dockerfile:1"))
-    assert reason is None and rt.image == expected
+    assert reason is None and (rt.image, rt.python) == (image, series)
 
 
 # --------------------------------------------------------------------------------------------

@@ -60,6 +60,39 @@ def test_the_dockerfile_installs_allowlisted_system_packages_before_the_dependen
     assert "apt-get" not in image_mod.render_dockerfile(LaunchSpec(command=["x"]), "python:3.12-slim")
 
 
+def test_the_dockerfile_installs_the_declared_packages_with_their_own_tool_then_checks_the_interpreter():
+    launch = LaunchSpec(command=["python", "app.py"], requirements_files=["requirements.txt"],
+                        base_packages=["bind-tools"], base_package_tool="apk")
+    lines = image_mod.render_dockerfile(launch, "python:3.9-alpine").splitlines()
+    apk = lines.index('RUN ["apk", "add", "--no-cache", "bind-tools"]')
+    check = lines.index('RUN ["python", "-c", "import sys"]')
+    pip = next(i for i, l in enumerate(lines) if '"pip", "install", "-r"' in l)
+    assert apk < check < pip
+    # the runtime user is written into the account files, which any base image with a shell takes
+    assert any("pyspector:x:10001:10001" in l and "/etc/passwd" in l for l in lines)
+    assert not any("apt-get" in l or "useradd" in l for l in lines)
+
+
+def test_declared_apt_packages_and_remedy_packages_install_in_one_step():
+    launch = LaunchSpec(command=["python", "app.py"], base_package_tool="apt-get",
+                        base_packages=["build-essential", "pkg-config", "default-libmysqlclient-dev"],
+                        system_packages=["libpq-dev", "build-essential"])
+    (command,) = image_mod.system_install_commands(launch)
+    assert command[:2] == ["sh", "-c"] and command[2].count("build-essential") == 1
+    assert "default-libmysqlclient-dev" in command[2] and "libpq-dev" in command[2]
+
+
+def test_a_base_image_that_cannot_host_the_app_fails_as_a_dependency_install():
+    launch = LaunchSpec(command=["python", "app.py"], base_packages=["bind-tools"], base_package_tool="apk")
+    # as BuildKit reported it for an image without python (alpine:3.20, on the PGX)
+    output = ('#7 0.305 runc run failed: unable to start container process: error during container init: exec: '
+              '"python": executable file not found in $PATH\n'
+              '#7 ERROR: process "python -c import sys" did not complete successfully: exit code: 1')
+    assert image_mod.classify_build_failure(output, image_mod.environment_markers(launch)) == \
+        "dependency-install-failed"
+    assert image_mod.classify_build_failure(output) == "build-failed"
+
+
 def test_the_engine_applies_remedies_one_after_another(tmp_path: Path):
     engine, app, inst = _engine_and_app(tmp_path)
     sandbox = _FakeSandbox([StartError("dependency-install-failed", INDEX),
