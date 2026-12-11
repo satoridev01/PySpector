@@ -69,6 +69,8 @@ def test_pydantic_required_fields_use_their_declared_type_and_the_started_databa
     assert kind == "missing-env"
     assert new.env["DATABASE_URL_SYNC"] == "postgresql://u:p@postgres:5432/app"
     assert len(new.env["SECRET_KEY"]) == 64
+    # what the build-time setup gets too: the generated secret, never the database only the running sandbox has
+    assert new.setup_env["SECRET_KEY"] == new.env["SECRET_KEY"] and "DATABASE_URL_SYNC" not in new.setup_env
 
 
 def test_pydantic_env_prefix_and_field_types(tmp_path):

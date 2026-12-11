@@ -256,6 +256,14 @@ def test_extra_files_setup_commands_and_workdir(project: Path, sandbox: LocalSan
         assert not (project / "conf").exists() and not (project / "sub" / "generated.txt").exists()
 
 
+def test_setup_commands_get_the_settings_they_need(project: Path, sandbox: LocalSandbox) -> None:
+    record = "import os; open('setup-saw.txt', 'w').write(os.environ.get('SECRET_KEY', 'unset'))"
+    spec = launch(command=["python", "srv.py", "{port}"], setup_commands=[["python", "-c", record]],
+                  setup_env={"SECRET_KEY": "from-a-remedy"})
+    with sandbox.prepare(project, spec) as prepared, prepared.start() as app:
+        assert app.read_file("setup-saw.txt") == b"from-a-remedy"
+
+
 def test_fixed_port_used_when_no_placeholder_and_free(project: Path, sandbox: LocalSandbox) -> None:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

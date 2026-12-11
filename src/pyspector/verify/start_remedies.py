@@ -47,7 +47,7 @@ import re
 import secrets
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratch_dir
 
@@ -456,6 +456,7 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
     database_url = launch.env.get("DATABASE_URL")
     from pyspector.verify.seed_accounts import account_value
 
+    services: Set[str] = set()                  # reaches a service the sandbox starts: not there while the image builds
     for name, literal, kind in missing[:MAX_ENV_NAMES]:
         account = account_value(name) if not literal and not str(kind or "").startswith("=") else None
         # a seeded account's settings sign in with the sandbox's login, whatever the template suggests
@@ -464,6 +465,7 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             # another spelling of the database the sandbox started (a sync driver for *_SYNC)
             value = re.sub(r"\+(?:asyncpg|aiosqlite|aiomysql|asyncmy|psycopg_async)", "", database_url) \
                 if "SYNC" in name.upper() else database_url
+            services.add(name)
         env[name] = value if value is not None else test_value(name, kind, literal)
         named.append(name)
     for name in _required_reads(root):
@@ -471,7 +473,9 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             break
         if name not in env:
             env[name] = templates.get(name) or test_value(name)
-    return (replace(launch, env=env), "missing-env",
+    # the app's settings load in its build-time setup too (Django's migrate): it needs the same values there
+    added = {k: v for k, v in env.items() if k not in launch.env and k not in services}
+    return (replace(launch, env=env, setup_env={**launch.setup_env, **added}), "missing-env",
             "start: the app requires %s; set test values" % ", ".join(sorted(named)))
 
 
@@ -879,7 +883,8 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             env = dict(launch.env)
             for name in names[:4]:
                 env[name] = secrets.token_hex(32)
-            return (replace(launch, env=env), "strong-secret",
+            return (replace(launch, env=env, setup_env={**launch.setup_env, **{n: env[n] for n in names[:4]}}),
+                    "strong-secret",
                     "start: the app refused %s; set strong random values" % ", ".join(sorted(names[:4])))
     driver = async_driver_remedy(launch, text)
     if driver is not None:

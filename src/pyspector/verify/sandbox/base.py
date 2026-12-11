@@ -171,6 +171,8 @@ class LaunchSpec:
       runtimes, tried in order when the dependencies do not install on this one.
     * ``base_packages`` / ``base_package_tool``: the system packages the declared image's own definition
       installs, and the tool it installs them with (``apk`` or ``apt-get``); installed first.
+    * ``setup_env``: settings the ``setup_commands`` need as well (they run while the image builds, without
+      ``env``): what a start remedy set because the app's settings refused to load without them.
     """
 
     command: List[str] = field(default_factory=list)
@@ -194,6 +196,7 @@ class LaunchSpec:
     runtime_alternatives: List[Dict[str, Any]] = field(default_factory=list)   # other declared runtimes, in order
     base_packages: List[str] = field(default_factory=list)     # what the declared image's definition installs
     base_package_tool: str = ""                                # and with which tool (PACKAGE_TOOLS)
+    setup_env: Dict[str, str] = field(default_factory=dict)    # settings setup_commands need too (see above)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -212,7 +215,7 @@ class LaunchSpec:
         for rel in [self.workdir] + list(self.requirements_files) + list(self.extra_files) + list(self.writable_dirs) \
                 + list(self.seeded_dirs):
             safe_relative(rel)
-        for key, value in self.env.items():
+        for key, value in list(self.env.items()) + list(self.setup_env.items()):
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)) or "\x00" in str(value):
                 raise ValueError("invalid environment variable %r" % (key,))
         for path in self.scratch_dirs:

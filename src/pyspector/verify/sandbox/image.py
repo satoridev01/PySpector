@@ -369,9 +369,11 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     if build_probe and launch.setup_commands:
         lines.append("COPY %s/ %s/" % (BUILD_PROBE_CONTEXT, BUILD_PROBE_DIR_IN_IMAGE))
         lines.append("RUN chmod -R a+rX %s" % BUILD_PROBE_DIR_IN_IMAGE)
+    setup_env = ["%s=%s" % item for item in sorted(launch.setup_env.items())]
     for argv in launch.setup_commands:
-        if build_probe:
-            argv = ["env", "PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] + list(argv)
+        assignments = (["PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] if build_probe else []) + setup_env
+        if assignments:
+            argv = ["env"] + assignments + list(argv)
         lines.append(_exec_form(argv))
     lines.append("RUN chmod -R a+rX /app")
     for rel in seeded_dirs(launch):

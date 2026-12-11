@@ -300,8 +300,10 @@ class LocalPreparedApp(PreparedApp):
                 return [str(candidate)] + argv[1:]
         return list(argv)
 
-    def _run_build_step(self, argv: List[str], reason: str, what: str) -> None:
-        env = self._env(extra={"PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1", **self.sandbox.install_env})
+    def _run_build_step(self, argv: List[str], reason: str, what: str,
+                        settings: Optional[Dict[str, str]] = None) -> None:
+        env = self._env(extra={"PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1", **self.sandbox.install_env,
+                               **(settings or {})})
         try:
             proc = subprocess.run(self._resolve_argv(argv), cwd=str(self.workdir), env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -351,7 +353,7 @@ class LocalPreparedApp(PreparedApp):
                 for argv in self.launch.install_commands:
                     self._run_build_step(argv, "dependency-install-failed", " ".join(argv))
         for argv in self.launch.setup_commands:
-            self._run_build_step(argv, "build-failed", " ".join(argv))
+            self._run_build_step(argv, "build-failed", " ".join(argv), settings=self.launch.setup_env)
         self.timing["build_s"] = round(time.monotonic() - started, 4)
 
     def environment(self) -> Dict[str, str]:

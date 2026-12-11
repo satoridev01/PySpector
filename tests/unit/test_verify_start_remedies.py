@@ -128,6 +128,28 @@ def test_an_app_that_needs_its_own_package_metadata_gets_the_project_installed(t
     assert remedy(launch, detail, root=bare) is None                       # nothing to install
 
 
+def test_a_setting_the_build_time_setup_refused_to_load_without_reaches_the_setup_too():
+    # the build-time migrate of Django projects of an online run: their settings refuse to load without these
+    observed = {
+        "#16 0.475 django.core.exceptions.ImproperlyConfigured: Set the SECRET_KEY environment variable": "SECRET_KEY",
+        "0.526 django.core.exceptions.ImproperlyConfigured: DJANGO_SECRET_KEY is not set. Add it to your .env file or "
+        "environment variables (see .env.example).": "DJANGO_SECRET_KEY",
+        "#18 2.310 RuntimeError: SECRET_KEY is required when DEBUG is False": "SECRET_KEY",
+    }
+    migrate = ["python", "manage.py", "migrate", "--noinput", "--run-syncdb", "--settings=pyspector_build_settings"]
+    for detail, name in observed.items():
+        launch = LaunchSpec(command=["python", "manage.py", "runserver"], setup_commands=[list(migrate)])
+        new, _, _ = remedy(launch, detail, reason="build-failed")
+        assert new.setup_env == {name: new.env[name]}, detail
+        run = [line for line in image_mod.render_dockerfile(new, "python:3.12-slim", build_probe=True).splitlines()
+               if "migrate" in line]
+        assert run == ['RUN ["env", "PYTHONPATH=/pyspector-build-probe", "%s=%s", %s]' % (
+            name, new.env[name], ", ".join('"%s"' % a for a in migrate))], detail
+        assert remedy(new, detail, reason="build-failed") is None          # set once: never again
+    plain = image_mod.render_dockerfile(LaunchSpec(command=["x"], setup_commands=[list(migrate)]), "python:3.12-slim")
+    assert 'RUN ["python", "manage.py", "migrate"' in plain                 # nothing to add: the command as it was
+
+
 def test_a_refused_secret_gets_a_strong_random_value_but_service_credentials_are_never_invented():
     launch = LaunchSpec(command=["python", "app.py"])
     detail = ("RuntimeError: SECRET_KEY (or JWT_SECRET) is set to a known-weak default value. Set a strong "
