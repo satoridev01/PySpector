@@ -174,3 +174,25 @@ def test_corroboration_matches_caller_or_stack_frames():
     assert got == [audit_hit, via_stack]
     assert corroboration([audit_hit, via_stack], SINK, ["os.system"]) == [audit_hit]
     assert corroboration([audit_hit, via_stack], SINK, after_ts=5.5) == [via_stack]
+
+
+def test_the_call_a_command_sink_made_is_the_same_through_a_shell_or_without_one():
+    from pyspector.verify.instrument.events import exec_call
+    from pyspector.verify.models import SinkTarget
+
+    sink = SinkTarget(sink_id="s1", file="dockerized_labs/command_injection_lab/app.py", line=29, end_line=31,
+                      call="subprocess.Popen")
+
+    def audit(preview, event="subprocess.Popen", line=29, file="dockerized_labs/command_injection_lab/app.py"):
+        return {"kind": "audit", "event": event, "file": file, "line": line, "ts": 10.0, "arg": preview}
+
+    # what an online run's command-injection lab asked for, before (shell=True) and after the shell-free fix
+    shell = audit("/bin/sh ['/bin/sh', '-c', 'dig example.com'] cwd=None")
+    direct = audit("dig ['dig', 'example.com'] cwd=None")
+    assert exec_call([shell], sink) == exec_call([direct], sink) == ["dig", "example.com"]
+    assert exec_call([audit("/bin/sh ['/bin/sh', '-c', 'dig example.com; id'] cwd=None")], sink) is None
+    # the fix adds a helper above the call: the same file, another line
+    assert exec_call([audit("dig ['dig', 'example.com'] cwd=None", line=38)], sink) == ["dig", "example.com"]
+    assert exec_call([audit("dig ['dig', 'example.com'] cwd=None", file="tools.py")], sink) is None
+    assert exec_call([audit("/bin/sh ['/bin/sh', '-c', 'dig exam")], sink) is None              # a cut preview
+    assert exec_call([shell], sink, after_ts=11.0) is None

@@ -27,7 +27,6 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import ast
-import os
 import posixpath
 import re
 from pathlib import Path
@@ -272,23 +271,16 @@ class AiohttpAdapter(FrameworkAdapter):
     def _launcher_spec(self, root: Path, app_dir: str, proj: AiohttpProject, entry: EntryCandidate,
                        common: Dict[str, Any], install: List[List[str]], extra_files: Dict[str, str]) -> LaunchSpec:
         prefix = "" if app_dir in ("", ".") else app_dir.rstrip("/") + "/"
-        modname = proj.index.module_name(entry.module.path)
-        valid = bool(modname and all(re.match(r"^[A-Za-z_]\w*$", p) for p in modname.split(".")))
         if entry.origin == "capture":
             mode = "capture"
         elif entry.origin == "factory":
             mode = "factory"
         else:
             mode = "object"
-        rel_paths: List[str] = []
         base = C.safe_join(root, app_dir) or root
-        for r in proj.index.roots:
-            try:
-                rel_paths.append(posixpath.normpath(Path(os.path.relpath(str(r), str(base))).as_posix()))
-            except ValueError:
-                continue
+        modname, rel_paths = C.launcher_import(proj.index, entry.module.path, base)
         file_rel = posixpath.relpath(entry.module.rel, app_dir) if app_dir not in ("", ".") else entry.module.rel
-        text = render_launcher(modname if valid else None, file_rel, entry.attr, mode, rel_paths)
+        text = render_launcher(modname, file_rel, entry.attr, mode, rel_paths)
         extra = dict(extra_files)
         extra[prefix + LAUNCHER_NAME] = text
         return LaunchSpec(command=["python", LAUNCHER_NAME, C.PORT_TOKEN], install_commands=list(install),

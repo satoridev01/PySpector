@@ -169,6 +169,11 @@ pub struct TaintSinkRule {
     /// When absent, any tainted positional or keyword arg may trigger.
     #[serde(default)]
     pub vulnerable_keyword: Option<String>,
+    /// The name of the vulnerable positional parameter when a call passes it by keyword (``url`` of
+    /// ``requests.get(url, params=...)``): only that keyword triggers the sink, where without it any tainted
+    /// keyword would (``params=``, ``json=``, ``headers=`` of a fixed URL are no SSRF).
+    #[serde(default)]
+    pub parameter_name: Option<String>,
 }
 
 fn default_triggers_on() -> String { "all".to_string() }

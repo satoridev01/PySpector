@@ -47,6 +47,7 @@ from test_fix_support import (
 OP = "ssrf-destination-policy"
 SAFE, GUARD, URLOPEN = op_mod.HELPER_SOURCE, op_mod.GUARD_SOURCE, op_mod.URLOPEN_SOURCE
 PINNED = op_mod.PINNED_SOURCE
+PINNED_HTTPX = op_mod.PINNED_HTTPX_SOURCE
 HOOK = '{"response": _outbound_redirect_guard()}'
 
 
@@ -304,6 +305,26 @@ EXACT = [
         build("import httpx\n", "async def f(url):\n    async with httpx.AsyncClient(timeout=5) as client:\n"
                                 "        return await client.get(_safe_outbound_url(url))\n", SAFE),
         id="httpx-async-client-built-in-scope"),
+    pytest.param(
+        # a content extractor that follows redirects
+        "import httpx\n\n\ndef f(url, headers):\n    return httpx.get(url, headers=headers, timeout=20, follow_redirects=True)\n",
+        "httpx.get", None, {}, {},
+        build("import httpx\n", "def f(url, headers):\n"
+                                "    return _public_httpx(timeout=20).get(url, headers=headers, follow_redirects=True)\n",
+              SAFE, PINNED_HTTPX),
+        id="httpx-get-following-redirects-goes-through-the-validating-client"),
+    pytest.param(
+        "import httpx\n\n\ndef f(u, fr):\n    return httpx.get(u, follow_redirects=fr)\n",
+        "httpx.get", None, {}, {},
+        build("import httpx\n", "def f(u, fr):\n    return _public_httpx().get(u, follow_redirects=fr)\n",
+              SAFE, PINNED_HTTPX),
+        id="httpx-get-that-may-follow-redirects"),
+    pytest.param(
+        "import httpx\n\n\ndef f(url):\n    return httpx.get(url, timeout=20, follow_redirects=True)\n",
+        "httpx.get", None, {"redirects": "disable"}, {},
+        build("import httpx\n", "def f(url):\n    return httpx.get(_safe_outbound_url(url), timeout=20, follow_redirects=False)\n",
+              SAFE),
+        id="httpx-get-redirects-disabled"),
     # aiohttp -------------------------------------------------------------------------------
     pytest.param(
         "import aiohttp\n\n\nasync def f(url):\n    async with aiohttp.ClientSession() as session:\n"
@@ -527,9 +548,11 @@ def test_refuses_an_already_guarded_destination():
     assert "already passed through" in reason
 
 
-def test_refuses_requests_session_reuse():
+def test_a_session_built_in_the_function_is_pinned_but_one_configured_elsewhere_is_refused():
     src = "import requests\n\n\ndef f(u):\n    s = requests.Session()\n    return s.get(u)\n"
-    reason = refusal(src, "requests.Session.get", "s.get(")
+    assert "    s = _public_http()\n    return s.get(u)\n" in fix(src, "requests.Session.get", "s.get(").new_source
+    hooked = src.replace("    return s.get(u)\n", "    s.hooks['response'].append(print)\n    return s.get(u)\n")
+    reason = refusal(hooked, "requests.Session.get", "s.get(")
     assert "Session reuse" in reason and "hooks" in reason
 
 
@@ -553,10 +576,10 @@ def test_refuses_an_unsupported_call():
 
 
 @pytest.mark.parametrize("src,call,needle,idx,needle_reason", [
-    ("import httpx\n\n\ndef f(u):\n    return httpx.get(u, follow_redirects=True)\n", "httpx.get", None, 0,
-     "follows redirects"),
-    ("import httpx\n\n\ndef f(u, fr):\n    return httpx.get(u, follow_redirects=fr)\n", "httpx.get", None, 0,
-     "follows redirects"),
+    ("import httpx\n\n\ndef f(u):\n    with httpx.Client() as c:\n        return c.get(u, follow_redirects=True)\n",
+     "httpx.Client.get", "c.get(", 0, "client call follows redirects"),
+    ('import httpx\n\n\ndef f(u):\n    with httpx.stream("GET", u, follow_redirects=True) as r:\n        return r.read()\n',
+     "httpx.stream", None, 1, "httpx.stream follows redirects"),
     ("import httpx\n\n\ndef f(u):\n    with httpx.Client(follow_redirects=True) as c:\n        return c.get(u)\n",
      "httpx.Client.get", "c.get(", 0, "client follows redirects"),
     ("import httpx\n\n\ndef f(u):\n    with httpx.Client(base_url='https://a.example') as c:\n        return c.get(u)\n",
@@ -832,7 +855,9 @@ def load(source: str) -> Dict[str, Any]:
 REQUESTS_APP = "import requests\n\n\ndef run(url):\n    return requests.get(url, timeout=3).text\n"
 URLLIB_APP = ("import urllib.request\n\n\ndef run(url):\n"
               "    return urllib.request.urlopen(url, timeout=3).read().decode()\n")
-APPS = {"requests": (REQUESTS_APP, "requests.get"), "urllib": (URLLIB_APP, "urllib.request.urlopen")}
+HTTPX_APP = "import httpx\n\n\ndef run(url):\n    return httpx.get(url, timeout=3, follow_redirects=True).text\n"
+APPS = {"requests": (REQUESTS_APP, "requests.get"), "urllib": (URLLIB_APP, "urllib.request.urlopen"),
+        "httpx": (HTTPX_APP, "httpx.get")}
 
 
 def pair(kind: str, params: Optional[Dict[str, Any]] = None):
@@ -1413,6 +1438,37 @@ def test_https_pinning_keeps_the_host_name_for_tls(monkeypatch):
     assert seen == [("socket", "Https", "93.184.216.34"), ("tls", "secure.example")]
 
 
+def test_a_checked_address_that_cannot_be_reached_gives_way_to_the_next(monkeypatch):
+    """example.com answered two IPv6 and two IPv4 addresses and its first one timed out now and then: requests itself
+    moved on to the next address, so the pinned connection must too, or normal use breaks after the fix."""
+    import urllib3.connection
+    from urllib3.exceptions import ConnectTimeoutError
+
+    tried = []
+
+    class Reached(Exception):
+        pass
+
+    def fake_socket(connection):                       # no network: the first address times out, the next answers
+        tried.append(connection._dns_host)
+        if len(tried) == 1:
+            raise ConnectTimeoutError(connection, "Connection to example.com timed out. (connect timeout=3)")
+        raise Reached()
+
+    answers = ["2606:4700:10::ac42:93f3", "2606:4700:10::6814:179a", "104.20.23.154", "172.66.147.243"]
+
+    def resolve(host, port, *args, **kwargs):
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 0))
+                for ip in answers]
+
+    monkeypatch.setattr(urllib3.connection.HTTPConnection, "_new_conn", fake_socket)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    _original, patched = pair("requests")
+    with pytest.raises(Reached):
+        patched["run"]("http://example.com/")
+    assert tried == answers[:2]                        # the second checked address, not a failure of normal use
+
+
 def test_pinned_api_keeps_the_requests_signatures_and_defaults(net):
     ns = load("import requests\n\n\n" + SAFE + "\n\n" + PINNED)
     api = ns["_public_http"]()
@@ -1422,3 +1478,237 @@ def test_pinned_api_keeps_the_requests_signatures_and_defaults(net):
     assert api.get("https://public.example/q", params={"a": "1"}).url == "https://public.example/q?a=1"
     assert api.post("https://public.example/p", "body").request.body == "body"                    # data positional
     assert api.request("PUT", "https://public.example/u").request.method == "PUT"
+
+
+# --------------------------------------------------------------------------------------------
+# httpx module functions that follow redirects: a client that validates every hop, connections pinned
+# --------------------------------------------------------------------------------------------
+
+def test_httpx_client_helper_imports_only_the_stdlib_and_the_http_stack_the_call_already_used():
+    tree = ast.parse(PINNED_HTTPX)
+    assert isinstance(tree.body[0], ast.FunctionDef) and len(tree.body) == 1
+    assert "pyspector" not in PINNED_HTTPX.replace(op_mod.PINNED_HTTPX_NAME, "").replace(op_mod.HELPER_NAME, "")
+    imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    assert imported <= {"ipaddress", "socket", "httpx", "httpcore"}, imported
+
+
+class _Redirector(http.server.BaseHTTPRequestHandler):
+    """``/start`` redirects to ``target``; every other path answers ``body of <path>``."""
+
+    hits: List[Tuple[str, str]] = []
+    target = ""
+
+    def do_GET(self):  # noqa: N802 - http.server API
+        type(self).hits.append((self.path, self.headers.get("Host", "")))
+        if self.path == "/start":
+            self.send_response(302)
+            self.send_header("Location", type(self).target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = ("body of %s" % self.path).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture()
+def redirect_server(monkeypatch):
+    pytest.importorskip("httpx")
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "NO_PROXY",
+                "no_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    _Redirector.hits, _Redirector.target = [], ""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Redirector)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def _loopback_counts_as_public(monkeypatch):
+    """These tests are about redirects and pinning, not the address policy: the loopback test server counts as a
+    public address; every other address keeps its real class."""
+    for name, value in (("is_global", True), ("is_private", False), ("is_loopback", False)):
+        real = getattr(ipaddress.IPv4Address, name).fget
+        monkeypatch.setattr(ipaddress.IPv4Address, name, property(
+            lambda self, real=real, value=value: value if str(self) == "127.0.0.1" else real(self)))
+
+
+def test_httpx_redirects_to_permitted_destinations_are_still_followed(monkeypatch, redirect_server):
+    _scripted_resolver(monkeypatch, {"app.example": ["127.0.0.1"]})
+    _loopback_counts_as_public(monkeypatch)
+    original, patched = pair("httpx")
+    _Redirector.target = "http://app.example:%d/final" % redirect_server
+    url = "http://app.example:%d/start" % redirect_server
+    assert original["run"](url) == patched["run"](url) == "body of /final"
+    host = "app.example:%d" % redirect_server
+    assert _Redirector.hits == [("/start", host), ("/final", host)] * 2
+
+
+def test_httpx_a_redirect_to_an_internal_name_is_refused_before_it_is_sent(monkeypatch, redirect_server):
+    _scripted_resolver(monkeypatch, {"app.example": ["127.0.0.1"]})
+    _loopback_counts_as_public(monkeypatch)
+    original, patched = pair("httpx")
+    _Redirector.target = "http://localhost:%d/secret" % redirect_server
+    url = "http://app.example:%d/start" % redirect_server
+    assert original["run"](url) == "body of /secret"           # the control: httpx itself follows it
+    _Redirector.hits = []
+    with pytest.raises(ValueError, match="local or internal name"):
+        patched["run"](url)
+    assert _Redirector.hits == [("/start", "app.example:%d" % redirect_server)]
+
+
+def test_httpx_a_redirect_to_a_non_public_address_is_refused_before_it_is_sent(monkeypatch, redirect_server):
+    _scripted_resolver(monkeypatch, {"app.example": ["127.0.0.1"]})
+    _loopback_counts_as_public(monkeypatch)
+    _original, patched = pair("httpx")
+    _Redirector.target = "http://169.254.169.254/latest/meta-data/"
+    with pytest.raises(ValueError, match="non-public"):
+        patched["run"]("http://app.example:%d/start" % redirect_server)
+    assert _Redirector.hits == [("/start", "app.example:%d" % redirect_server)]
+
+
+def test_httpx_dns_rebinding_after_the_check_reaches_the_internal_server_without_pinning(monkeypatch, redirect_server):
+    """The control: checking the URL and then letting httpx resolve the name again is defeated by rebinding."""
+    _scripted_resolver(monkeypatch, {"rebind.example": ["93.184.216.34", "127.0.0.1"]})
+    unpinned = load("import httpx\n\n\n" + SAFE + "\n\ndef run(url):\n"
+                    "    return httpx.get(_safe_outbound_url(url), timeout=3).text\n")
+    assert unpinned["run"]("http://rebind.example:%d/secret" % redirect_server) == "body of /secret"
+
+
+def test_httpx_dns_rebinding_after_the_check_is_refused_by_the_pinned_connection(monkeypatch, redirect_server):
+    asked = _scripted_resolver(monkeypatch, {"rebind.example": ["93.184.216.34", "127.0.0.1"]})
+    _original, patched = pair("httpx")
+    with pytest.raises(ValueError, match="non-public"):
+        patched["run"]("http://rebind.example:%d/secret" % redirect_server)
+    assert _Redirector.hits == [] and asked == ["rebind.example", "rebind.example"]
+
+
+def test_httpx_the_pinned_connection_goes_to_the_checked_address_and_keeps_the_host_name(monkeypatch, redirect_server):
+    _scripted_resolver(monkeypatch, {"app.example": ["127.0.0.1"]})
+    _loopback_counts_as_public(monkeypatch)
+    real_connect = socket.create_connection
+    connected: List[str] = []
+
+    def record(address, *args, **kwargs):
+        connected.append(address[0])
+        return real_connect(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", record)
+    _original, patched = pair("httpx")
+    assert patched["run"]("http://app.example:%d/data?x=1" % redirect_server) == "body of /data?x=1"
+    assert connected == ["127.0.0.1"]
+    assert _Redirector.hits == [("/data?x=1", "app.example:%d" % redirect_server)]
+
+
+def test_httpx_validating_client_keeps_the_request_api(monkeypatch, redirect_server):
+    _scripted_resolver(monkeypatch, {"app.example": ["127.0.0.1"]})
+    _loopback_counts_as_public(monkeypatch)
+    ns = load("import httpx\n\n\n" + SAFE + "\n\n" + PINNED_HTTPX)
+    base = "http://app.example:%d" % redirect_server
+    response = ns["_public_httpx"](timeout=3).get(base + "/q", params={"a": "1"}, headers={"X-Test": "1"})
+    assert response.status_code == 200 and str(response.url) == base + "/q?a=1"
+    assert response.text == "body of /q?a=1"                   # read before the client closed
+    _Redirector.target = base + "/final"
+    assert ns["_public_httpx"]().get(base + "/start").status_code == 302           # follows only when asked
+    assert ns["_public_httpx"]().request("GET", base + "/start", follow_redirects=True).text == "body of /final"
+
+
+# ---- every fetch of the destination: a session fallback is pinned too, an unguardable client refuses -------------
+
+FALLBACK = '''import cloudscraper
+import requests
+
+
+def fetch_page(url):
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        response = requests.get(url, headers=headers, timeout=10)
+        response.raise_for_status()
+    except requests.RequestException as e:
+        scraper = cloudscraper.create_scraper(delay=100)
+        response = scraper.get(url)
+    return response.text
+'''
+
+
+def _function(source: str, name: str) -> str:
+    return source[source.index("def %s(" % name):]
+
+
+def test_a_session_fallback_fetching_the_same_url_is_pinned_in_the_same_edit():
+    """After requests.get(url) the except handler fetched the same url through a
+    cloudscraper.create_scraper(delay=100) session; a fix of the first call alone left that path open (reviewer:
+    "cloudscraper.get(url) fallback follows redirect unchecked: BYPASS")."""
+    edit = fix(FALLBACK, "requests.get")
+    assert _function(edit.new_source, "fetch_page") == '''def fetch_page(url):
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        response = _public_http().get(url, headers=headers, timeout=10)
+        response.raise_for_status()
+    except requests.RequestException as e:
+        scraper = _public_session(cloudscraper.create_scraper(delay=100))
+        response = scraper.get(url)
+    return response.text
+'''
+    assert "def _public_session(session):" in edit.new_source and "def _public_http():" in edit.new_source
+    assert any("cloudscraper.create_scraper session built at line 11" in note for note in edit.notes)
+
+
+def test_a_local_session_configured_only_by_headers_is_a_pinned_session():
+    """An app's fallback: session = requests.Session(); session.headers.update(BROWSER_HEADERS);
+    session.get(url, timeout=30, allow_redirects=True)."""
+    source = ("import requests\n\nBROWSER_HEADERS = {'User-Agent': 'x'}\n\n\ndef fetch(url):\n"
+              "    try:\n        return requests.get(url, timeout=30).text\n    except requests.RequestException:\n"
+              "        session = requests.Session()\n        session.headers.update(BROWSER_HEADERS)\n"
+              "        resp = session.get(url, timeout=30, allow_redirects=True)\n        return resp.text\n")
+    out = _function(fix(source, "requests.get").new_source, "fetch")
+    assert "session = _public_http()\n" in out and "session.headers.update(BROWSER_HEADERS)" in out
+    # the session's own call, when it is the reported one, is fixed where the session is built
+    own = _function(fix(source, "session.get").new_source, "fetch")
+    assert "session = _public_http()\n" in own
+
+
+def test_a_fetch_of_the_same_destination_that_cannot_be_guarded_refuses_the_fix():
+    # an app's curl_cffi call, imported under an alias
+    curl = FALLBACK.replace("import cloudscraper\n", "from curl_cffi import requests as curl_requests\n").replace(
+        "        scraper = cloudscraper.create_scraper(delay=100)\n        response = scraper.get(url)\n",
+        "        response = curl_requests.get(url, impersonate='chrome120', timeout=30)\n")
+    assert "also fetched by curl_cffi.requests.get at line 11" in refusal(curl, "requests.get")
+    # a session given its own adapters is configured elsewhere
+    mounted = FALLBACK.replace("        response = scraper.get(url)\n",
+                               "        scraper.mount('https://', object())\n        response = scraper.get(url)\n")
+    assert "also fetched by cloudscraper.create_scraper at line 13" in refusal(mounted, "requests.get")
+    # another name for the destination, or a lookup that is no HTTP client, changes nothing
+    other = FALLBACK.replace("response = scraper.get(url)", "response = scraper.get(backup_url)").replace(
+        "def fetch_page(url):", "def fetch_page(url, backup_url):")
+    assert "_public_session" not in _function(fix(other, "requests.get").new_source, "fetch_page")
+    cache = FALLBACK.replace("        scraper = cloudscraper.create_scraper(delay=100)\n        response = scraper.get(url)\n",
+                             "        response = {}.get(url)\n")
+    assert "_public_http().get(url" in fix(cache, "requests.get").new_source
+
+
+def test_the_pinned_session_keeps_its_configuration_and_refuses_internal_destinations(monkeypatch, loopback_server):
+    import requests as _requests
+
+    asked = _scripted_resolver(monkeypatch, {"rebind.example": ["93.184.216.34", "127.0.0.1"],
+                                             "internal.example": ["127.0.0.1"]})
+    helper = load(op_mod.PINNED_SESSION_SOURCE)["_public_session"]
+    session = _requests.Session()
+    session.headers.update({"X-Kept": "yes"})
+    pinned = helper(session)
+    assert pinned is session and pinned.headers["X-Kept"] == "yes"
+    with pytest.raises(ValueError, match="non-public"):
+        pinned.get("http://internal.example:%d/secret" % loopback_server, timeout=3)
+    with pytest.raises(ValueError, match="non-public"):                  # rebinding between check and connect
+        pinned.get("http://rebind.example:%d/secret" % loopback_server, timeout=3)
+    assert _Recorder.hits == [] and "rebind.example" in asked
+    with pytest.raises(ValueError):
+        helper(object())                                                  # only a requests session is pinned

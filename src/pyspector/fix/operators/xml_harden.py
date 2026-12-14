@@ -123,7 +123,11 @@ class XmlHardenOperator(FixOperator):
         if lxml:
             if lxml.group(1) == "iterparse":
                 raise NoSafeFix("iterparse takes its parser options as keywords of another shape", self.id)
-            return Match(operator=self.id, file=ctx.file, node=call, description="harden the lxml parser of %s" % name,
+            # the node reported is the one the edit changes: the parser the call is given (inline, or bound once on an
+            # earlier line: "parser = etree.XMLParser(resolve_entities=True, ...)" then "etree.fromstring(data,
+            # parser)"), else the parse call that gets a parser; FixEngine refuses an edit that leaves it unchanged
+            return Match(operator=self.id, file=ctx.file, node=self._edited_node(parsed, call),
+                         description="harden the lxml parser of %s" % name,
                          info={"parsed": parsed, "kind": "lxml", "call": call})
         switches = _external_switches(parsed.module)
         if not switches:
@@ -151,6 +155,22 @@ class XmlHardenOperator(FixOperator):
             call: cst.Call = match.info["call"]
             module = self._harden_lxml(parsed, call, notes)
         return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)
+
+    @staticmethod
+    def _edited_node(parsed: cstutil.ParsedSource, call: cst.Call) -> cst.CSTNode:
+        """The node _harden_lxml changes for ``call``: its inline XMLParser, the XMLParser its parser name is bound
+        to once, or the call itself (which gets a parser)."""
+        found = cstutil.get_arg(call, 1) or cstutil.get_arg(call, 0, "parser")
+        if found is None:
+            return call
+        value = found[1].value
+        if _is_parser_call(value):
+            return value
+        if isinstance(value, cst.Name):
+            bound = [node for node in _assignments(parsed.module, value.value)]
+            if len(bound) == 1 and _is_parser_call(bound[0]):
+                return bound[0]
+        return call
 
     def _harden_lxml(self, parsed: cstutil.ParsedSource, call: cst.Call, notes: List[str]) -> cst.Module:
         found = cstutil.get_arg(call, 1) or cstutil.get_arg(call, 0, "parser")   # second positional or parser=

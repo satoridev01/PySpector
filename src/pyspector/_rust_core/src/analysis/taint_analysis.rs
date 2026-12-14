@@ -1138,6 +1138,10 @@ fn transfer_function(
                             "urllib.parse.urlsplit", "urllib.parse.urlunsplit",
                             "urllib.parse.urlparse", "urllib.parse.urlunparse",
                             "urllib.parse.urljoin", "urllib.parse.urlencode",
+                            // An archive opened over an uploaded file (and the in-memory file it is often read
+                            // into) carries the upload: tarfile.open(fileobj=upload.stream).extractall(dest)
+                            // reaches the extraction with the request's member names.
+                            "tarfile.open", "zipfile.ZipFile", "ZipFile", "io.BytesIO", "BytesIO",
                         ];
                         // Match both exact names (re.match) and method suffixes (m.group → .group)
                         let is_taint_preserving = !call_name.is_empty() &&
@@ -1147,20 +1151,21 @@ fn transfer_function(
                             });
 
                         if is_taint_preserving {
-                            // Propagate taint from arguments to the result
-                            if let Some(args) = value_node.children.get("args") {
-                                let mut new_origins: HashSet<TaintOrigin> = HashSet::new();
-                                for arg in args {
-                                    for name in extract_names(arg, rq) {
-                                        if let Some(origins) = state.get(&name) {
-                                            new_origins.extend(origins.iter().cloned());
-                                        }
+                            // Propagate taint from arguments (positional and keyword: tarfile.open(fileobj=f))
+                            // to the result
+                            let mut new_origins: HashSet<TaintOrigin> = HashSet::new();
+                            let keyword_values = value_node.children.get("keywords").into_iter().flatten()
+                                .filter_map(|k| k.children.get("value").and_then(|v| v.get(0)));
+                            for arg in value_node.children.get("args").into_iter().flatten().chain(keyword_values) {
+                                for name in extract_names(arg, rq) {
+                                    if let Some(origins) = state.get(&name) {
+                                        new_origins.extend(origins.iter().cloned());
                                     }
                                 }
-                                if !new_origins.is_empty() {
-                                    for target in &targets {
-                                        state.insert(target.clone(), new_origins.clone());
-                                    }
+                            }
+                            if !new_origins.is_empty() {
+                                for target in &targets {
+                                    state.insert(target.clone(), new_origins.clone());
                                 }
                             }
                         } else if is_system_generated {
@@ -1414,6 +1419,14 @@ fn transfer_function(
                                         bool_origins.extend(origins.iter().cloned());
                                     }
                                 }
+                                // a source read is an operand itself: data = request.get_json(silent=True) or {}
+                                // (the origin a bare `data = request.get_json()` gets: the operator's own
+                                // configuration stays OperatorConfig, `os.environ.get("X") or "default"`)
+                                if val.node_type == "Call" {
+                                    if let Some(origin) = source_call_origin(&get_full_call_name(val), ruleset) {
+                                        bool_origins.insert(origin);
+                                    }
+                                }
                             }
                         }
                         if !bool_origins.is_empty() {
@@ -1530,13 +1543,14 @@ fn transfer_function(
                                 // and whether its arguments are tainted → ctx gets taint
                                 if ctx.node_type == "Call" {
                                     check_sink_and_report(ctx, &state, ruleset, file_path, content, &mut issues, &*cx);
-                                    // Propagate taint from call arguments to context var
-                                    if let Some(args) = ctx.children.get("args") {
-                                        for arg in args {
-                                            for name in extract_names(arg, rq) {
-                                                if let Some(o) = state.get(&name) {
-                                                    origins.extend(o.iter().cloned());
-                                                }
+                                    // Propagate taint from call arguments (positional and keyword:
+                                    // tarfile.open(fileobj=f)) to context var
+                                    let keyword_values = ctx.children.get("keywords").into_iter().flatten()
+                                        .filter_map(|k| k.children.get("value").and_then(|v| v.get(0)));
+                                    for arg in ctx.children.get("args").into_iter().flatten().chain(keyword_values) {
+                                        for name in extract_names(arg, rq) {
+                                            if let Some(o) = state.get(&name) {
+                                                origins.extend(o.iter().cloned());
                                             }
                                         }
                                     }
@@ -1770,6 +1784,10 @@ fn detect_taint<'n>(
                 // If vulnerable_keyword is specified, skip non-matching kwargs
                 if let Some(ref vk) = sink.vulnerable_keyword {
                     if kw_arg_name != vk.as_str() { continue; }
+                } else if let Some(ref pn) = sink.parameter_name {
+                    // the vulnerable positional parameter passed by name: only that keyword stands for it (818
+                    // SSRF findings of run43-30d in a day were a fixed URL's json=, params=, headers=, data=)
+                    if kw_arg_name != pn.as_str() { continue; }
                 }
                 if let Some(kw_value) = kw.children.get("value").and_then(|v| v.get(0)) {
                     let kw_names = get_direct_taint_names(kw_value, rq);
@@ -1853,6 +1871,12 @@ fn check_sink_and_report(
         if !matches {
             continue;
         }
+        // an open redirect needs the target's scheme and host: a target built for one of the app's own endpoints, or
+        // that starts with one of its paths, stays on the app's origin whatever the request adds (62% of run43-30d's
+        // OPEN_REDIRECT001 findings of a day were redirect(url_for(...)) or redirect(f"/login/?next={...}"))
+        if sink.vulnerability_id == "OPEN_REDIRECT001" && redirect_stays_on_origin(call_node, sink) {
+            continue;
+        }
 
         let triggers_on = sink.triggers_on.as_str();
         if let Some(h) = detect_taint(sink, call_node, state, ruleset, &cx.env.rq) {
@@ -1888,6 +1912,66 @@ fn check_sink_and_report(
             report_issue(ruleset, &sink.vulnerability_id, file_path, call_node, content, issues, Some(&report), additive);
         }
     }
+}
+
+/// Whether the target of the redirect `call_node` stays on the app's own origin whatever the request adds: a URL the
+/// framework builds for one of the app's endpoints (`url_for(...)`, Django's `reverse(...)`), or one that starts with a
+/// path of the app (`f"/login/?next={...}"`, `"/moods/" + slug`, `reverse("launch") + "?" + query`): no scheme and
+/// host can follow it.  A bare "/" can (`"/" + target` is `//evil.com`) and is no such path.
+fn redirect_stays_on_origin(call_node: &AstNode, sink: &TaintSinkRule) -> bool {
+    call_node
+        .children
+        .get("args")
+        .and_then(|args| args.get(sink.vulnerable_parameter_index))
+        .map(|target| leads_with_own_path(target, 0))
+        .unwrap_or(false)
+}
+
+fn leads_with_own_path(node: &AstNode, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match node.node_type.as_str() {
+        "Call" => {
+            let name = get_full_call_name(node);
+            let last = name.rsplit('.').next().unwrap_or("");
+            last == "url_for" || last == "reverse"
+        }
+        "Constant" => node
+            .fields
+            .get("value")
+            .and_then(|v| v.as_ref())
+            .and_then(|v| v.as_str())
+            .map(is_own_path)
+            .unwrap_or(false),
+        "JoinedStr" => node
+            .children
+            .get("values")
+            .and_then(|values| values.first())
+            .map(|first| first.node_type == "Constant" && leads_with_own_path(first, depth + 1))
+            .unwrap_or(false),
+        "BinOp" => {
+            let adds = node
+                .children
+                .get("op")
+                .and_then(|op| op.first())
+                .map(|op| op.node_type == "Add")
+                .unwrap_or(false);
+            adds && node
+                .children
+                .get("left")
+                .and_then(|left| left.first())
+                .map(|left| leads_with_own_path(left, depth + 1))
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// A literal that starts with one of the app's paths: a '/' and then neither '/' nor '\\'.
+fn is_own_path(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next() == Some('/') && matches!(chars.next(), Some(c) if c != '/' && c != '\\')
 }
 
 /// Check if an f-string (JoinedStr) contains a directly tainted variable and report FSTRING867.
@@ -2188,6 +2272,31 @@ pub(super) fn get_name_from_node(node: &AstNode) -> Option<String> {
         "Name" => node.fields.get("id").and_then(|v| v.as_ref()).and_then(|v| v.as_str().map(String::from)),
         "Attribute" => node.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str().map(String::from)),
         _ => None
+    }
+}
+
+/// The taint origin of a call that is a taint source by the rule set (the same match an assignment's call uses): the
+/// operator's own configuration (`os.environ.get`, `os.getenv`) is `OperatorConfig`, any other source
+/// `HttpRequest`; `None` when the call is no source.
+fn source_call_origin(call_name: &str, ruleset: &RuleSet) -> Option<TaintOrigin> {
+    if call_name.is_empty() {
+        return None;
+    }
+    let is_source = ruleset.taint_sources.iter().any(|source| {
+        if source.function_call.contains('.') {
+            call_name.contains(&source.function_call) || source.function_call.contains(call_name)
+        } else {
+            call_name == source.function_call
+        }
+    });
+    if !is_source {
+        return None;
+    }
+    const OPERATOR_CALL_SOURCES: &[&str] = &["os.environ.get", "os.getenv", "os.environ["];
+    if OPERATOR_CALL_SOURCES.iter().any(|op| call_name.contains(op)) {
+        Some(TaintOrigin::OperatorConfig)
+    } else {
+        Some(TaintOrigin::HttpRequest)
     }
 }
 

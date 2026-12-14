@@ -176,7 +176,7 @@ def test_next_fix_proposes_the_same_site_policy(nxt):
     _root, _d, _engine, _verification, proposal, _work = nxt
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.operator == OPERATOR and proposal.files == ["app.py"]
-    assert "return redirect(_pyspector_safe_redirect(target, own_host=request.host))" in proposal.diff
+    assert "return redirect(_safe_redirect_target(target, own_host=request.host))" in proposal.diff
     assert "import pyspector" not in proposal.diff and "from pyspector" not in proposal.diff
 
 
@@ -219,7 +219,7 @@ def allowlist(tmp_path_factory):
 def test_allowlist_fix_uses_the_visible_constant(allowlist):
     _root, _d, _engine, _verification, proposal, _work = allowlist
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
-    assert ('return redirect(_pyspector_safe_redirect("https://" + host, allowed_hosts=ALLOWED_REDIRECT_HOSTS, '
+    assert ('return redirect(_safe_redirect_target("https://" + host, allowed_hosts=ALLOWED_REDIRECT_HOSTS, '
             'own_host=request.host))') in proposal.diff
     assert "module constant ALLOWED_REDIRECT_HOSTS" in " ".join(proposal.notes)
 

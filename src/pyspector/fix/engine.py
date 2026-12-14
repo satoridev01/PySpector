@@ -249,6 +249,12 @@ def project_facts(root: Path, descriptor: FindingDescriptor,
         "verified": bool(verification is not None and verification.outcome == "verified"),
         "family": descriptor.family,
     }
+    # the app's documented use of the tainted input, which the verification replayed as a legitimate control
+    documented = (getattr(verification, "presentation", None) or {}).get("documented_usage") if verification else None
+    if isinstance(documented, dict) and documented.get("value"):
+        facts["documented_values"] = [str(documented["value"])] + [
+            str(other.get("value")) for other in documented.get("others") or []
+            if isinstance(other, dict) and other.get("value")]
     pv = root / ".python-version"
     try:
         if pv.is_file():

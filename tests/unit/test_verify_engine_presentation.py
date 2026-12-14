@@ -107,6 +107,23 @@ def test_a_control_that_compares_its_response_gets_a_fingerprint(tmp_path):
     assert plain.fingerprint is None and compared.fingerprint and compared.passed
 
 
+def test_a_compared_control_that_echoes_its_replays_canary_keeps_one_fingerprint(tmp_path):
+    # the fix proof replays the plan before and after the fix, each time with canaries of its own; the fixture app
+    # answers ``value: <the seeded attribute>``, so the documented control's response carries the canary
+    engine, _descriptor, _route, _app, plan, _result = _setup(tmp_path)
+    verifier = SimpleNamespace(legitimate_response_stable=False, evaluate=None)
+    control = ControlSpec(name="documented", kind="legitimate", request=plan.controls[0].request,
+                          compare_response=True)
+    prints = []
+    for canary in ("pys3fa2c9e1b7d5a0c4", "pysa1b2c3d4e5f6a7b8"):          # one replay's canary each
+        running = FakeRunning(lambda v, canary=canary: "value: %s" % canary)
+        prints.append(engine._run_control(verifier, plan, control, running, SimpleNamespace(issued=[canary]))
+                      .fingerprint)
+    assert prints[0] and prints[0] == prints[1]
+    other = FakeRunning(lambda v: "value: n/a")
+    assert engine._run_control(verifier, plan, control, other, SimpleNamespace(issued=[])).fingerprint != prints[0]
+
+
 def test_the_demonstration_is_attached_only_when_it_shows_the_identity(tmp_path):
     engine, _descriptor, _route, _app, plan, _result = _setup(tmp_path)
     demo_value = "('pysT' and __import__('os').popen('id').read())"
@@ -154,3 +171,83 @@ def test_a_callback_proof_records_what_the_isolated_oracle_received(tmp_path):
                                                   "user_agent": "Python-urllib/3.9"}]
     assert "public_callback" not in result.presentation                   # the collaborator is opt-in
     assert not [n for n in result.presentation.get("notes", []) if n.startswith("oracle log")]
+
+
+CALLBACK = "0123456789abcdef0123456789abcdef.callback.satori.ci"
+
+
+def test_a_callback_proof_is_mirrored_to_the_satori_host_its_payload_named(tmp_path, monkeypatch):
+    from pyspector.verify import presentation
+
+    engine, descriptor, route, app, plan, result = _setup(tmp_path)
+    plan.oracle = OracleSpec(kind="http-callback", params={"tokens": ["pysT"], "oracle_url": "http://%s:9000" % CALLBACK})
+    result.oracle = OracleEvidence(kind="http-callback", observed=True, detail="1 callback")
+    relayed = []
+
+    def relay(hit, token, host=None, opener=None, what="the hit was mirrored to"):
+        relayed.append((hit["path"], token, host, what))
+        return {"url": "https://%s%s" % (host, hit["path"]), "relayed": True, "confirmed": True, "what": what}
+
+    monkeypatch.setattr(presentation, "relay_public_callback", relay)
+
+    class Calling(FakeRunning):
+        def oracle_hits(self, token=None):
+            return [{"token": "pysT", "method": "GET", "path": "/cb/pysT", "remote": "172.18.0.3",
+                     "headers": {"user-agent": "python-requests/2.32", "host": CALLBACK + ":9000"}}]
+
+    engine._present(SimpleNamespace(), descriptor, app, route, plan, result, Calling(lambda v: "49"))
+    assert relayed == [("/cb/pysT", "pysT", CALLBACK, "the hit was mirrored to")]
+    assert result.presentation["public_callback"]["url"] == "https://%s/cb/pysT" % CALLBACK
+
+
+def test_a_redirect_to_the_satori_host_is_opened_there_as_a_victims_browser_would(tmp_path, monkeypatch):
+    from pyspector.verify import presentation
+
+    engine, descriptor, route, app, plan, result = _setup(tmp_path)
+    plan.oracle = OracleSpec(kind="redirect-location", params={"tokens": ["pysT"], "target_netloc": CALLBACK + ":9000"})
+    result.oracle = OracleEvidence(kind="redirect-location", observed=True, detail="seen",
+                                   data={"location": "http://%s:9000/r/pysT" % CALLBACK, "status": 302})
+    relayed = []
+
+    def relay(hit, token, host=None, opener=None, what="the hit was mirrored to"):
+        relayed.append((hit["path"], token, host, what))
+        return {"url": "https://%s%s" % (host, hit["path"]), "relayed": True, "confirmed": True, "what": what}
+
+    monkeypatch.setattr(presentation, "relay_public_callback", relay)
+    engine._present(SimpleNamespace(), descriptor, app, route, plan, result, FakeRunning(lambda v: "49"))
+    assert relayed == [("/r/pysT", "pysT", CALLBACK, "the redirect target was opened at")]
+    # a redirect to the private oracle name is not mirrored anywhere
+    relayed.clear()
+    plan.oracle = OracleSpec(kind="redirect-location", params={"tokens": ["pysT"], "target_netloc": "oracle:9000"})
+    result.oracle = OracleEvidence(kind="redirect-location", observed=True, detail="seen",
+                                   data={"location": "http://oracle:9000/r/pysT", "status": 302})
+    result.presentation = None
+    engine._present(SimpleNamespace(), descriptor, app, route, plan, result, FakeRunning(lambda v: "49"))
+    assert relayed == [] and "public_callback" not in (result.presentation or {})
+
+
+def test_a_replay_names_the_oracle_as_the_sandbox_that_replays_it(tmp_path):
+    """A plan made where the oracle answered as one registered callback host is replayed (the fix proof) in a
+    sandbox whose oracle has another name: every spelling of the old one follows, the bare authority included."""
+    from pyspector.verify.oracle.canary import CanaryFactory
+
+    other = "f" * 32 + ".callback.satori.ci"
+    request = RequestSpec(method="POST", path="/fetch", encoding="form",
+                          form={"url": ["http://%s:9000/cb/pysT" % CALLBACK], "host": ["%s:9000/cb/pysT" % CALLBACK]})
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="ssrf", verifier="ssrf", framework="flask",
+                       sink=SinkTarget(sink_id="s", file="app.py", line=6, call="requests.get"), request=request,
+                       oracle=OracleSpec(kind="http-callback",
+                                         params={"tokens": ["pysT"], "oracle_url": "http://%s:9000" % CALLBACK}))
+    running = SimpleNamespace(canary_dir="/c", oracle_url="http://%s:9000" % other)
+    rebound = VerificationEngine._rebind_canaries(None, plan, CanaryFactory(seed=7), running)
+    assert CALLBACK not in str(rebound.to_dict())
+    assert rebound.request.form["url"][0].startswith("http://%s:9000/cb/" % other)
+    assert rebound.request.form["host"][0].startswith("%s:9000/cb/" % other)
+    redirect = ExploitPlan(plan_id="r", finding_id="f", family="open-redirect", verifier="redirect", framework="flask",
+                           sink=SinkTarget(sink_id="s", file="app.py", line=6, call="redirect"),
+                           request=RequestSpec(method="GET", path="/go", query={"next": ["http://oracle:9000/r/pysR"]}),
+                           oracle=OracleSpec(kind="redirect-location",
+                                             params={"tokens": ["pysR"], "target_netloc": "oracle:9000"}))
+    moved = VerificationEngine._rebind_canaries(None, redirect, CanaryFactory(seed=8), running)
+    assert moved.oracle.params["target_netloc"] == "%s:9000" % other
+    assert moved.request.query["next"][0].startswith("http://%s:9000/r/" % other)

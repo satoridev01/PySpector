@@ -319,7 +319,7 @@ def _wrap_func(sink: SinkTarget, ci: _CallInfo, func: cst.BaseExpression) -> cst
                  else cst.Name("None")),
             _arg(_literal(sink.argument_keyword, ci.fquotes) if sink.argument_keyword is not None
                  else cst.Name("None")),
-        ],
+        ] + ([_arg(cst.Name("True"))] if getattr(sink, "observe_result", False) else []),
     )
     return cst.Call(func=wrap_call, args=[_arg(func)])
 

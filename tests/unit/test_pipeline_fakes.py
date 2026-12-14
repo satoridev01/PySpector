@@ -410,6 +410,73 @@ def test_sibling_ssrf_sinks_are_fixed_as_one_strictly_proven_bundle(cmdi_project
     assert digests(cmdi_project) == before
 
 
+def _same_source_bundle(cmdi_project, second_source_line: int):
+    """A verified SSRF finding and a sibling sink in its file that was not reproduced; the sibling's source is the
+    verified finding's (line 3) or another one."""
+    from pyspector.findings.model import Location, SourceInfo
+
+    source = (cmdi_project / "app.py").read_text()
+    first_id, second_id = "pys1-" + "1" * 16, "pys1-" + "2" * 16
+    first_line = source.count("\n", 0, source.index("os.system(")) + 1
+    second_line = source.count("\n", 0, source.index("check_output(")) + 1
+    first_desc = fix_descriptor("app.py", first_line, "os.system", family="ssrf", finding_id=first_id)
+    second_desc = fix_descriptor("app.py", second_line, "subprocess.check_output", family="ssrf",
+                                 finding_id=second_id)
+    first_desc.source = SourceInfo(expression="request.json()", kind="http-json", name="url",
+                                   location=Location(file="app.py", line=3, col=10))
+    second_desc.source = SourceInfo(expression="request.json()", kind="http-json", name="url",
+                                    location=Location(file="app.py", line=second_source_line, col=10))
+    proposals = {
+        first_id: FixEngine().propose(cmdi_project, fix_descriptor("app.py", first_line, "os.system",
+                                                                   finding_id=first_id)),
+        second_id: FixEngine().propose(cmdi_project, fix_descriptor("app.py", second_line,
+                                                                    "subprocess.check_output", finding_id=second_id)),
+    }
+
+    class Proposals:
+        def propose(self, root, descriptor, verification, book):
+            return proposals[descriptor.finding_id]
+
+    class OneSinkEngine(FakeEngine):
+        # the replayed request reaches only the first sink (the plan never took the sibling's branch)
+        def replay(self, tree, plan, descriptor):
+            sink = "os.system(f" in (Path(tree) / "app.py").read_text()
+            controls = [ControlResult(name=c.name, kind=c.kind, passed=True, effect_observed=False, status=200)
+                        for c in plan.controls]
+            result = VerificationResult(finding_id=descriptor.finding_id,
+                                        outcome="verified" if sink else "not-reproduced")
+            return ReplayOutcome(descriptor.finding_id, plan.plan_id, result.outcome, sink, result,
+                                 oracle_effect=sink, sink_observed=sink, controls=controls)
+
+    engine = OneSinkEngine({
+        first_id: VerificationResult.from_dict(verified_result(first_id).to_dict()),
+        second_id: VerificationResult(finding_id=second_id, outcome="not-reproduced", reason="no plan reached it"),
+    })
+    result = run_pipeline(cmdi_project, [], options(engine, fix=True, fix_engine=Proposals()),
+                          descriptors=[first_desc, second_desc])
+    return result, first_id, second_id
+
+
+def test_a_sibling_sink_fed_by_the_same_request_value_is_fixed_in_the_same_bundle(cmdi_project):
+    """One submitted URL reached one of four fetches chosen by the text of the URL, and only the generic fetch was
+    reproduced: a fix of that one alone left the URL a way around it."""
+    before = digests(cmdi_project)
+    result, first_id, second_id = _same_source_bundle(cmdi_project, second_source_line=3)
+    fix = result.fixes[first_id]
+    assert fix.is_proven(), fix.to_dict()
+    assert fix.operator == "combined-safe-fixes"
+    assert "os.system(" in fix.diff and "shell=True" in fix.diff          # both sinks are in the one fix
+    assert second_id not in result.fixes                                  # only verified findings get a fix result
+    assert digests(cmdi_project) == before
+
+
+def test_a_sink_fed_by_another_request_value_stays_out_of_the_fix(cmdi_project):
+    result, first_id, _second_id = _same_source_bundle(cmdi_project, second_source_line=9)
+    fix = result.fixes[first_id]
+    assert fix.is_proven() and fix.operator != "combined-safe-fixes"
+    assert "shell=True" not in fix.diff
+
+
 def test_only_verified_findings_are_fixed(cmdi_project):
     descriptor, verification = cmdi_finding(cmdi_project)
     other = make_descriptor("pys1-" + "9" * 16)
@@ -525,7 +592,8 @@ def test_fix_ai_budget_is_shared_between_verified_findings(
         def propose(self, *args, **kwargs):
             return NoSafeFix("needs a different repair", "test")
 
-    def search(root, descriptor, verification, advisor, prove, rejected, options, absolute_deadline=None):
+    def search(root, descriptor, verification, advisor, prove, rejected, options, review_feedback=None,
+               absolute_deadline=None):                    # the signature the pipeline calls
         budgets.append((options.budget_s, options.orchestrated_budget_s))
         return FixAIOutcome(result=None, rejected=list(rejected), info={"attempts": 0})
 

@@ -29,6 +29,7 @@ import pickletools
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from pyspector.verify.models import RequestSpec
 
@@ -231,6 +232,11 @@ def observed_effect(result: Any, canary_text: Optional[str] = None) -> str:
         if lines:
             return "the response contains lines of %s from the sandbox:\n%s" % (target, "\n".join(lines[:4]))
         return "the response contains content of %s" % target
+    if kind == "backtracking-time":
+        data = getattr(oracle, "data", None) or {}
+        return ("the request of %s characters kept the application matching %r for %s s (a same-length input the "
+                "pattern accepts was answered at once)" % (params.get("length", "?"), params.get("pattern", ""),
+                                                           data.get("elapsed_s", "?")))
     if kind == "http-callback":
         tokens = params.get("tokens") or []
         return "the isolated oracle service received a request carrying %s from the application" % (
@@ -284,6 +290,17 @@ def effect_block(shown: Mapping[str, Any], oracle_kind: str) -> str:
         return ("== request received by the isolated oracle (sandbox network, no internet access) ==\n%s\n"
                 % "\n".join(lines))
     return ""
+
+
+def demonstration_block(shown: Mapping[str, Any]) -> str:
+    """The harmless demonstration of a verified sink as the first lines of a PoC output, when the proof itself is in
+    the response (a computed value): what ``id`` answered reads at a glance, where Satori keeps only the start of the
+    evidence text (``""`` without a demonstration that printed one)."""
+    demo = shown.get("demonstration") or {}
+    uid = id_output(demo.get("output"))
+    if not uid:
+        return ""
+    return "== demonstration: %s ==\n%s\n" % (demo.get("what") or "a follow-up request", uid)
 
 
 def negative_summary(result: Any, base_url: str) -> Optional[Dict[str, str]]:
@@ -471,68 +488,151 @@ def with_input_value(request: RequestSpec, name: str, location: str, value: str)
 # a public external reference for out-of-band evidence (Satori's callback collaborator)
 # --------------------------------------------------------------------------------------------
 
-_CALLBACK_HOST = re.compile(r"^([a-z0-9][a-z0-9-]{2,62})\.callback\.satori\.ci$")
+#: What a published reproduction names instead of the sandbox's private oracle and application (as JSSpector's).
+CALLBACK_PLACEHOLDER = "CALLBACK_HOST"
+TARGET_VARIABLE = "TARGET_HOST"
+TARGET_DEFAULT = '%s="${%s:-127.0.0.1}"' % (TARGET_VARIABLE, TARGET_VARIABLE)
 
 
 def callback_host() -> Optional[str]:
     """The Satori callback host configured with ``PYSPECTOR_VERIFY_CALLBACK_URL`` (``https://<id>.callback.satori.ci``),
     else ``None``.  Anything else is ignored: only that fixed service is ever contacted."""
     import os
-    from urllib.parse import urlsplit
 
-    value = os.environ.get("PYSPECTOR_VERIFY_CALLBACK_URL", "").strip()
-    if not value:
-        return None
-    parts = urlsplit(value)
-    host = (parts.hostname or "").lower()
-    if parts.scheme != "https" or not _CALLBACK_HOST.match(host):
-        return None
-    return host
+    from pyspector.verify import callbacks
+
+    return callbacks.host_of(os.environ.get("PYSPECTOR_VERIFY_CALLBACK_URL", ""))
 
 
-def relay_public_callback(hit: Dict[str, Any], token: str, opener: Any = None, poll: Any = None
-                          ) -> Optional[Dict[str, Any]]:
-    """Mirror a verified oracle hit to the Satori collaborator, from the verifier host (the sandboxed app never
-    reaches the internet): ``https://<host><hit path>`` with the hit's method and user agent as metadata, then -
-    when ``SATORI_TOKEN`` is set - confirm through the Satori API that the collaborator recorded the token.  Best
-    effort telemetry: the isolated oracle hit stays the proof and a relay failure changes nothing."""
-    import os
+def relay_public_callback(hit: Dict[str, Any], token: str, host: Optional[str] = None, opener: Any = None,
+                          what: str = "the hit was mirrored to") -> Optional[Dict[str, Any]]:
+    """Mirror a verified oracle hit to the Satori callback ``host`` the payload named (``host`` ``None``: the one
+    ``PYSPECTOR_VERIFY_CALLBACK_URL`` configures), from the verifier's machine - the sandboxed app never reaches the
+    internet: ``https://<host><hit path>``, with the hit's method and user agent as the metadata Satori keeps.  The
+    answer ``CANARY <token>`` confirms the registered callback recorded it.  Best effort: the isolated oracle hit
+    stays the proof and a relay failure changes nothing."""
     import urllib.request
 
-    host = callback_host()
+    from pyspector.verify import callbacks
+
+    host = host if host is not None else callback_host()
     path = str(hit.get("path") or "")
-    if host is None or not token or token not in path or not path.startswith("/"):
+    if not host or not callbacks.is_callback_host(host) or not token or token not in path or not path.startswith("/"):
         return None
     url = "https://%s%s" % (host, path)
-    headers = {"User-Agent": "pyspector-callback-relay (original: %s)" % str(hit.get("user_agent") or
-                                                                           (hit.get("headers") or {}).get("user-agent")
-                                                                           or "unknown")[:120],
-               "X-Original-Method": str(hit.get("method") or "GET")[:10]}
-    out: Dict[str, Any] = {"url": url, "relayed": False, "confirmed": False}
-    open_url = opener or (lambda request: urllib.request.urlopen(request, timeout=10))
+    agent = str(hit.get("user_agent") or (hit.get("headers") or {}).get("user-agent") or "unknown")[:200]
+    headers = {"User-Agent": agent, "X-Satori-Callback-Relay": "isolated-target",
+               "X-Satori-Original-Method": str(hit.get("method") or "GET")[:10]}
+    out: Dict[str, Any] = {"url": url, "relayed": False, "confirmed": False, "what": what}
+    open_url = opener or (lambda request: urllib.request.urlopen(request, timeout=15))
     try:
         with open_url(urllib.request.Request(url, headers=headers)) as response:
-            out["relayed"] = 200 <= int(getattr(response, "status", 200)) < 400
+            status = int(getattr(response, "status", 200))
+            body = response.read(4096)
     except Exception as exc:  # noqa: BLE001
         out["error"] = type(exc).__name__
         return out
-    auth = os.environ.get("SATORI_TOKEN")
-    if not auth:
-        return out
-    api = "https://api-v2.satori.ci/callbacks/%s" % host.split(".", 1)[0]
-    request_headers = {"Authorization": "Bearer %s" % auth}
-    if os.environ.get("SATORI_ORGANIZATION"):
-        request_headers["X-Satori-Organization"] = os.environ["SATORI_ORGANIZATION"]
-    check = poll or (lambda request: urllib.request.urlopen(request, timeout=10))
-    for _ in range(5):
-        try:
-            with check(urllib.request.Request(api, headers=request_headers)) as response:
-                if token.encode("utf-8") in response.read():
-                    out["confirmed"] = True
-                    break
-        except Exception:  # noqa: BLE001
-            pass
+    out["relayed"] = 200 <= status < 400
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+    # the service answers ``CANARY <token>`` (``SATORI_CANARY_<token>`` in its other deployment) for a registered token
+    canary = re.compile(r"(?:SATORI_CANARY_|\bCANARY )%s\b" % re.escape(callbacks.callback_token(host)))
+    out["confirmed"] = out["relayed"] and bool(canary.search(text))
     return out
+
+
+def _private_forms(netlocs: Sequence[str], placeholder: str) -> List[Tuple[str, str]]:
+    """``(private form, public form)`` pairs for each address in ``netlocs`` (``host[:port]``): the URL, its
+    percent-encoded spelling and the bare address, longest first."""
+    pairs: List[Tuple[str, str]] = []
+    for netloc in dict.fromkeys(n for n in netlocs if n):
+        encoded = netloc.replace(":", "%3A")
+        pairs += [("http://" + netloc, "http://" + placeholder), ("https://" + netloc, "https://" + placeholder),
+                  ("http%3A%2F%2F" + encoded, "http%3A%2F%2F" + placeholder),
+                  ("http%3a%2f%2f" + encoded.replace("%3A", "%3a"), "http%3a%2f%2f" + placeholder),
+                  (encoded, placeholder), (netloc, placeholder)]
+        host = netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
+        if host != netloc and "." in host:        # a public name (the callback host) also appears without its port
+            pairs.append((host, placeholder))
+    return sorted(dict.fromkeys(pairs), key=lambda pair: len(pair[0]), reverse=True)
+
+
+def public_text(text: str, target: str, oracle_netlocs: Sequence[str]) -> str:
+    """``text`` of a published proof with the sandbox's private addresses replaced: the oracle (or the callback host
+    the oracle answered under) by ``CALLBACK_HOST``, the application ``target`` by ``TARGET_HOST``."""
+    if not isinstance(text, str) or not text:
+        return text
+    for old, new in _private_forms(oracle_netlocs, CALLBACK_PLACEHOLDER):
+        text = text.replace(old, new)
+    app = urlsplit(target).netloc if target else ""
+    if app:
+        port = app.rsplit(":", 1)[1] if ":" in app else ""
+        public = TARGET_VARIABLE + (":" + port if port else "")
+        text = text.replace(app, public).replace(app.replace(":", "%3A"), public.replace(":", "%3A"))
+    return text
+
+
+def _shell_replace(command: str, old: str, expanded: str) -> Tuple[str, int]:
+    """Replace every ``old`` in a shell ``command`` by ``expanded`` (a string with a ``${VAR}``), quoting it for the
+    context each occurrence is in (single-quoted, double-quoted or bare)."""
+    out: List[str] = []
+    single = double = False
+    opened = -1                       # index in ``out`` of the quote that opened the current single-quoted string
+    count = i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "'" and not double:
+            single = not single
+            opened = len(out) if single else -1
+        elif ch == '"' and not single:
+            double = not double
+        elif ch == "\\" and not single and i + 1 < len(command):
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        elif command.startswith(old, i):
+            if single and opened == len(out) - 1:
+                out.pop()                 # 'http://app:8000/x' -> "http://${VAR}:8000"'/x'
+                out.append('"%s"\'' % expanded)
+                opened = len(out) - 1
+            else:
+                out.append("'\"%s\"'" % expanded if single else expanded if double else '"%s"' % expanded)
+            i += len(old)
+            count += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), count
+
+
+def public_command(command: str, target: str, oracle_netlocs: Sequence[str]) -> str:
+    """A published reproduction command: the private oracle becomes ``CALLBACK_HOST``, and the application ``target``
+    the ``TARGET_HOST`` shell variable (``TARGET_HOST="${TARGET_HOST:-127.0.0.1}"; curl ... "http://${TARGET_HOST}:8000"
+    ...``), as JSSpector's reproductions read."""
+    if not isinstance(command, str) or not command:
+        return command
+    for old, new in _private_forms(oracle_netlocs, CALLBACK_PLACEHOLDER):
+        command = command.replace(old, new)
+    parts = urlsplit(target) if target else None
+    if not parts or not parts.netloc:
+        return command
+    port = ":%d" % parts.port if parts.port else ""
+    command, count = _shell_replace(command, "%s://%s" % (parts.scheme, parts.netloc),
+                                    "%s://${%s}%s" % (parts.scheme, TARGET_VARIABLE, port))
+    return "%s; %s" % (TARGET_DEFAULT, command) if count else command
+
+
+def public_fields(value: Any, target: str, oracle_netlocs: Sequence[str], key: str = "") -> Any:
+    """``value`` (a published proof: dicts, lists, strings) with :func:`public_command` applied to its ``command`` /
+    ``commands`` entries and :func:`public_text` to every other string."""
+    if isinstance(value, str):
+        if key in ("command", "commands"):
+            return public_command(value, target, oracle_netlocs)
+        return public_text(value, target, oracle_netlocs)
+    if isinstance(value, list):
+        return [public_fields(v, target, oracle_netlocs, key) for v in value]
+    if isinstance(value, dict):
+        return {k: public_fields(v, target, oracle_netlocs, str(k)) for k, v in value.items()}
+    return value
 
 
 __all__ = [

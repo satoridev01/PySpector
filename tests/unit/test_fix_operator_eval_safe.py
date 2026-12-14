@@ -439,3 +439,73 @@ def test_fixture_project_sinks(project, tmp_path):
         text = py.read_text(encoding="utf-8")
         for helper in ("def _safe_literal_eval", "def _escape_format_braces", "def _safe_format"):
             assert text.count(helper) <= 1, "%s defined twice in %s" % (helper, py.name)
+
+
+# --------------------------------------------------------------------------------------------
+# an app whose documented use of the input is arithmetic
+# --------------------------------------------------------------------------------------------
+
+CALCULATOR = """\
+from flask import Flask, render_template, request
+
+app = Flask(__name__)
+
+
+@app.route("/lab2", methods=["GET", "POST"])
+def lab2():
+    if request.method == "POST":
+        try:
+            expression = request.form.get("val", "")
+            output = eval(expression)
+            return render_template("lab2.html", output=str(output))
+        except Exception as e:
+            return render_template("lab2.html", output=str(e))
+    return render_template("lab2.html")
+"""
+
+
+def _calculator_edit(facts: Dict[str, Any]) -> Edit:
+    holder = scratch_dir()
+    (holder / "app.py").write_text(CALCULATOR, encoding="utf-8")
+    descriptor = make_descriptor("app.py", line_of(CALCULATOR, "eval("), "eval", family=FAMILY)
+    ctx = build_context(holder, descriptor, facts)
+    op = registry.get(OP)
+    match = op.match(ctx)
+    assert match is not None
+    validated = registry.validate_params(OP, {})
+    edit = op.apply(match, validated)
+    assert not op.postconditions(ctx, edit, validated)
+    return edit
+
+
+def test_an_input_documented_as_arithmetic_is_evaluated_as_arithmetic_only():
+    # the run's lab: the form's placeholder reads "Enter expression (e.g., 7*7)" and the verification replayed it
+    edit = _calculator_edit({"documented_values": ["7*7"]})
+    assert "            output = _safe_arithmetic(expression)\n" in edit.new_source
+    assert eval_safe.ARITHMETIC_HELPER_SOURCE.rstrip("\n") in edit.new_source
+    assert any("'7*7'" in note for note in edit.notes)
+    namespace: Dict[str, Any] = {}
+    exec(eval_safe.ARITHMETIC_HELPER_SOURCE, namespace)
+    arithmetic = namespace["_safe_arithmetic"]
+    assert arithmetic("7*7") == eval("7*7") == 49                   # the documented use, as before
+    for attack in ("('pys64b84085b18d1b18' and 3*4)", "__import__('os').system('id')", "9**9**9"):
+        with pytest.raises(ValueError):
+            arithmetic(attack)
+
+
+def test_without_a_documented_use_the_calculator_is_still_refused():
+    with pytest.raises(NoSafeFix) as info:
+        _calculator_edit({})
+    assert "cannot tell data parsing from expression evaluation" in info.value.reason
+
+
+def test_the_fix_context_carries_the_documented_use_the_verification_replayed():
+    from types import SimpleNamespace
+
+    from pyspector.fix.engine import project_facts
+
+    descriptor = make_descriptor("app.py", 11, "eval", family=FAMILY)
+    verification = SimpleNamespace(outcome="verified", presentation={"documented_usage": {
+        "value": "7*7", "source": "templates/lab2.html:13", "others": [{"value": "2+3"}]}})
+    assert project_facts(scratch_dir(), descriptor, verification)["documented_values"] == ["7*7", "2+3"]
+    assert "documented_values" not in project_facts(scratch_dir(), descriptor, None)

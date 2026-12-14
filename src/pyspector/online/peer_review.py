@@ -9,7 +9,8 @@ schema-conforming verdict whose identity and decision invariants match the stage
 * ``publish_fixed``   a real exploit (attacker control, the planned sink, a non-generic oracle with the controls it
                       needs, a CIA impact) and a verified fix whose diff hash is the staged one;
 * ``publish_unfixed`` a real exploit with no staged fix;
-* ``retry_fix``       a real exploit whose fix was rejected or is inconclusive (held, not published);
+* ``retry_fix``       a real exploit whose fix was rejected or is inconclusive (held while the controller tries a
+                      replacement; when none is accepted, :func:`held_exploits` publishes the exploit without a fix);
 * ``hold_inconclusive`` anything not established (a timeout or build failure is never a false positive);
 * ``delete_false_positive`` a concrete refutation with at least two independent negative controls.
 
@@ -25,6 +26,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -300,7 +302,44 @@ def _locations(finding: Mapping[str, Any]) -> List[Tuple[str, List[str], List[in
     if isinstance(fix, Mapping):
         for path in [fix.get("file")] + list(fix.get("files") or []):
             add(path, "fix")
+        for path, changed in _fix_lines(fix).items():
+            for line in changed:
+                add(path, "fix", line)
     return [(path, sorted(v["roles"]), sorted(v["lines"])) for path, v in found.items()]
+
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
+
+
+def _fix_lines(fix: Mapping[str, Any]) -> Dict[str, List[int]]:
+    """The first and last original line of each hunk of the fix's diff, per file: the code a reviewer checks the
+    fix against."""
+    out: Dict[str, List[int]] = {}
+    current: Optional[str] = None
+    for line in str(fix.get("diff") or "").splitlines():
+        if line.startswith("--- "):
+            path = line[4:].split("\t", 1)[0].strip()
+            current = path[2:] if path.startswith(("a/", "b/")) else (None if path == "/dev/null" else path)
+            continue
+        hunk = _HUNK.match(line)
+        if hunk and current:
+            start, count = int(hunk.group(1)), int(hunk.group(2) or 1)
+            out.setdefault(current, []).extend([max(1, start), max(1, start + count - 1)])
+    return out
+
+
+def _windows(lines: Sequence[int], total: int) -> List[Tuple[int, int]]:
+    """``(first, last)`` line ranges of ``SOURCE_CONTEXT_RADIUS_LINES`` around each relevant line, overlapping or
+    adjacent ones merged (in order)."""
+    out: List[Tuple[int, int]] = []
+    for line in sorted(set(lines or [1])):
+        first = max(1, line - SOURCE_CONTEXT_RADIUS_LINES)
+        last = min(total, line + SOURCE_CONTEXT_RADIUS_LINES)
+        if out and first <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], last))
+        else:
+            out.append((first, last))
+    return out
 
 
 def source_contexts(subject: Path, finding: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -326,20 +365,22 @@ def source_contexts(subject: Path, finding: Mapping[str, Any]) -> Tuple[List[Dic
             continue
         all_lines = text.splitlines()
         if len(text.encode("utf-8")) <= min(budget, 60_000):
-            first, last, complete = 1, len(all_lines), True
+            windows = [(1, len(all_lines))]
         else:
-            center = lines or [1]
-            first = max(1, min(center) - SOURCE_CONTEXT_RADIUS_LINES)
-            last = min(len(all_lines), max(center) + SOURCE_CONTEXT_RADIUS_LINES)
-            complete = first == 1 and last == len(all_lines)
-        excerpt = "\n".join(all_lines[first - 1:last])
-        size = len(excerpt.encode("utf-8"))
-        if size > budget:
-            omissions.append({"path": rel, "reason": "source context budget exhausted"})
-            continue
-        budget -= size
-        contexts.append({"path": rel, "roles": roles, "lines": lines, "first_line": first, "last_line": last,
-                         "complete": complete, "content": excerpt})
+            # one excerpt around each place the finding touches (the sink at line 112 and the route at 6316 of a
+            # 6,000-line file made one excerpt of the whole file, over budget, omitted)
+            windows = _windows(lines, len(all_lines))
+        for first, last in windows:
+            excerpt = "\n".join(all_lines[first - 1:last])
+            size = len(excerpt.encode("utf-8"))
+            if size > budget:
+                omissions.append({"path": rel, "reason": "source context budget exhausted", "first_line": first,
+                                  "last_line": last})
+                continue
+            budget -= size
+            contexts.append({"path": rel, "roles": roles, "lines": [n for n in lines if first <= n <= last],
+                             "first_line": first, "last_line": last,
+                             "complete": first == 1 and last == len(all_lines), "content": excerpt})
     return contexts, omissions
 
 
@@ -550,6 +591,29 @@ def reviewed_finding(finding: Mapping[str, Any], verdict: PeerReviewVerdict) -> 
     return out
 
 
+def held_exploits(document: Mapping[str, Any], *, retries: int) -> List[Dict[str, Any]]:
+    """The findings a review still holds once the controller stopped retrying their fix (``retry_fix``: a verdict
+    that only validates for a real exploit, with every staged fix rejected or inconclusive), as they may be
+    published without a fix.  The controller, not the model, decides ``publish_unfixed`` here; the reviewer's own
+    decision stays beside it, and a rejected diff is never published."""
+    out: List[Dict[str, Any]] = []
+    findings = next((document[k] for k in ("issues", "findings") if isinstance(document.get(k), list)), [])
+    for finding in findings:
+        review = finding.get("peer_review") if isinstance(finding, Mapping) else None
+        if not isinstance(review, Mapping) or review.get("decision") != "retry_fix":
+            continue
+        published = dict(finding)
+        published["peer_review"] = dict(
+            review, decision="publish_unfixed", reviewer_decision="retry_fix",
+            controller_decision="no staged fix was accepted after %d retries; the confirmed exploit is published "
+                                "without a fix" % retries)
+        published["fix"] = {"outcome": "unproven",
+                            "reason": "peer review rejected every proposed fix; the independently confirmed exploit "
+                                      "remains reportable"}
+        out.append(published)
+    return out
+
+
 _PATH_LOCKS: Dict[str, threading.Lock] = {}
 _PATH_LOCKS_GUARD = threading.Lock()
 
@@ -755,7 +819,7 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
     return summary
 
 
-__all__ = [
+__all__ = ["held_exploits", 
     "DECISIONS", "POLICY", "PUBLISHABLE", "PeerReviewConfig", "PeerReviewRun", "PeerReviewVerdict", "ReviewBundle",
     "PrecedentStore", "ReviewCache", "ReviewSummary", "normalize_controller_fields", "precedent_agreement",
     "prepare_review_bundle", "review_prompt",

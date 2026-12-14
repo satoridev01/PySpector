@@ -78,6 +78,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote, urlsplit
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
     EvalContext,
@@ -753,7 +754,7 @@ class _SlotAnalyzer:
     def __init__(self, descriptor: FindingDescriptor, source_text: str,
                  read: Callable[[str], Optional[str]], project_root: Any) -> None:
         self.descriptor = descriptor
-        self.tree = ast.parse(source_text)
+        self.tree = parse_source(source_text)
         self.read = read
         self.project_root = project_root
         self.result = SlotAnalysis()

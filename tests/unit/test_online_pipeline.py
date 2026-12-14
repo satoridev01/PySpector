@@ -297,6 +297,9 @@ def test_summarize_pipeline_counts_histograms_and_timings():
     assert r.verification_outcomes == {"verified": 1, "inconclusive": 2}
     assert r.inconclusive_reasons == {"start-failed": 1, "proof-incomplete": 1}
     assert r.startup_failures == 1 and r.fix_outcomes == {"proven": 1, "unproven": 1}
+    # a recipe won the verified exploit and the proven fix; the unproven claim of d3 counts for nothing
+    assert r.recipe_wins == {"exploit": 1, "fix": 1}
+    assert r.to_event_fields()["recipe_wins"] == {"exploit": 1, "fix": 1}
     # setup = verify_s - sum(exploit_s) = 5; d1 verified after pre(1) + setup(5) + exploit(2)
     assert r.time_to_proof_s == [8.0]
     assert r.time_to_fix_s == [14.0]                              # pre + verify + fix(d1)
@@ -448,7 +451,9 @@ def test_process_repo_bounds_verification_without_blocking_completed_scans(plain
     threads[0].start()
     assert first_inside.wait(2)
     threads[1].start()
-    time.sleep(0.05)
+    deadline = time.monotonic() + 5                       # the second repository scans first, then waits
+    while contexts[1].phase != "waiting for verification" and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert contexts[1].phase == "waiting for verification" and gate.in_use == 1 and peak == 1
     release_first.set()
     for thread in threads:
@@ -802,3 +807,134 @@ def test_local_remote_url_is_never_accepted_by_default():
     from pyspector.evolve import gitpush
     assert not gitpush.remote_url_allowed("/tmp/anything.git")
     assert not gitpush.remote_url_allowed("https://github.com/someone/else")
+
+
+
+
+# the deliberately vulnerable projects below, and the ordinary ones, are shaped as the online run met them
+
+def test_a_project_named_after_the_vulnerability_it_shows_is_deliberately_vulnerable(tmp_path):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    for name in ("acme/Shop-SQL-Injection", "example/sql-injection-lab"):
+        assert intentionally_vulnerable(tmp_path, name), name
+    for name in ("example/weather-service", "acme/invoice-api"):
+        assert intentionally_vulnerable(tmp_path, name) is None, name
+
+
+@pytest.mark.parametrize("readme", [
+    "> \u26a0\ufe0f Vulnerable a prop\u00f3sito. Solo para practicar SAST; no lo expongas a internet.",
+    "> Las rutas `/vuln` son explotables a prop\u00f3sito. Correlas solo en local (el compose expone en `127.0.0.1`).",
+    "**Local-only demonstration.** The Flask application binds to `127.0.0.1:5000` and intentionally contains insecure "
+    "code.",
+    "A five-minute, Linux-based classroom demonstration of **SQL injection authentication bypass**",
+    "De Python-code bevat bewust een SQL-injection-risico; `requirements.txt` bevat bewust een kwetsbare dependency.",
+    "| CWE ID | Vulnerability Class | CVSS Severity | Testbed Endpoint | Empirical Corpus Hit Rate |",
+    "# Banco de Pruebas de Seguridad (v2.0)",
+    "intentionally vuln web Application Security in django.",
+    "The intended flag is `FLAG{EXAMPLE}`. Change `CTF_FLAG` in `.env` before the event.",
+])
+def test_a_readme_saying_it_is_vulnerable_on_purpose_is_recognized(tmp_path, readme):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    (tmp_path / "README.md").write_text(readme, encoding="utf-8")
+    assert intentionally_vulnerable(tmp_path, "someone/project")
+
+
+def test_a_tools_readme_is_not_deliberately_vulnerable(tmp_path):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    (tmp_path / "README.md").write_text(
+        "This tool reviews a Python, JavaScript or TypeScript codebase and explains what it\ncontains, "
+        "what is wrong with it, and what to fix first, with evidence for every finding.", encoding="utf-8")
+    assert intentionally_vulnerable(tmp_path, "example/code-review-tool") is None
+
+
+@pytest.mark.parametrize("path,route,deliberate", [
+    ("benchmarks/repos/vuln_py/app/main.py", "/cmd/popen", True),           # the tool's own vulnerable benchmark
+    ("comments-service/app/routes_vuln.py", "/vuln/ping", True),
+    ("backend/app/api/explain.py", "/api/v1/file-content", False),
+    ("src/invoices/ingestion.py", "/translate", False),
+])
+def test_a_finding_in_a_projects_own_vulnerable_code_is_deliberate(path, route, deliberate):
+    from types import SimpleNamespace
+
+    from pyspector.online.pipeline import deliberate_code
+
+    descriptor = SimpleNamespace(file_path=path, entry=SimpleNamespace(route=SimpleNamespace(path=route)))
+    assert bool(deliberate_code(descriptor)) is deliberate
+
+
+@pytest.mark.parametrize("path,source,deliberate", [
+    ("app.py", '# VULNERABILITY: Hardcoded application secret\napp.secret_key = "super-secret-demo-key-12345"\n', True),
+    ("dockerized_labs/xss_lab/app.py", "        # Vulnerable: Reflects unescaped user input\n", True),
+    ("dockerized_labs/insecure_design_lab/app.py", "                ):  # Vulnerability: Fixed number makes it "
+     "predictable\n", True),
+    ("api/main.py", "        if request.output_path:\n            # Custom destination — caller controls path\n"
+     "            output_path = request.output_path\n", False),
+    # a CTF repository's frontdesk box, a course repository's lab target
+    ("challenges/frontdesk/app.py", "    # INTENTIONALLY VULNERABLE: classic XXE.\n"
+     "    parser = etree.XMLParser(resolve_entities=True, no_network=False, load_dtd=True)\n", True),
+    ("lab6/target/app.py", "# ВРАЗЛИВІСТЬ 11 (CWE-502): десеріалізація недовіреного вмісту cookie.\n", True),
+])
+def test_a_finding_in_a_file_that_labels_its_vulnerabilities_is_deliberate(tmp_path, path, source, deliberate):
+    from pyspector.online.pipeline import deliberate_code
+
+    target = tmp_path / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source, encoding="utf-8")
+    assert bool(deliberate_code(SimpleNamespace(file_path=path, entry=None), tmp_path)) is deliberate
+
+
+def test_a_repository_whose_causal_findings_sit_in_a_file_labelling_them_is_recorded_not_verified(plain):
+    source = plain / "labelled"
+    shutil.copytree(FIXTURE, source, ignore=shutil.ignore_patterns("__pycache__"))
+    app = source / "app.py"
+    app.write_text("# VULNERABILITY: Hardcoded application secret\n" + app.read_text(encoding="utf-8"),
+                   encoding="utf-8")
+    verified = []
+
+    def pipeline(*args, **kwargs):
+        verified.append(args)
+        return verified_pipeline()(*args, **kwargs)
+
+    result = process_repo(row(), make_ctx(plain, pipeline=pipeline, clone=make_clone(source)))
+    assert result.outcome == "done" and not verified
+    assert result.reason == "every causal finding is in deliberately vulnerable code (1): not verified"
+
+
+def test_the_apps_own_declaration_below_the_root_marks_its_findings_deliberate(tmp_path):
+    """A course repository: the root README only indexes the labs; the lab's own README says "Навчальний вразливий
+    застосунок ... містить 13 навмисних вразливостей".  A CTF repository: the box's module docstring says
+    "INTENTIONALLY VULNERABLE: insecure deserialization (Python pickle) in /api/process"."""
+    from pyspector.online.pipeline import deliberate_code
+
+    (tmp_path / "README.md").write_text("# Labs\n\n- lab1\n- lab6\n", encoding="utf-8")
+    lab = tmp_path / "lab6" / "exercise" / "target"
+    lab.mkdir(parents=True)
+    (lab / "README.md").write_text("Навчальний вразливий застосунок для CI/CD: містить 13 навмисних вразливостей.\n",
+                                   encoding="utf-8")
+    (lab / "app.py").write_text("import pickle\n", encoding="utf-8")
+    (tmp_path / "lab1").mkdir()
+    (tmp_path / "lab1" / "app.py").write_text("import os\n", encoding="utf-8")
+    marked = deliberate_code(SimpleNamespace(file_path="lab6/exercise/target/app.py", entry=None), tmp_path)
+    assert marked and "lab6/exercise/target/README.md" in marked
+    assert deliberate_code(SimpleNamespace(file_path="lab1/app.py", entry=None), tmp_path) is None
+    box = tmp_path / "challenges" / "backoffice"
+    box.mkdir(parents=True)
+    (box / "app.py").write_text('"""Backoffice.\n\nINTENTIONALLY VULNERABLE: insecure deserialization (Python pickle) '
+                                'in /api/process\n"""\nimport pickle\n', encoding="utf-8")
+    assert "its module challenges/backoffice/app.py says so" in deliberate_code(
+        SimpleNamespace(file_path="challenges/backoffice/app.py", entry=None), tmp_path)
+    # an ordinary service module of the same checkout stays causal
+    (tmp_path / "orchestrator").mkdir()
+    (tmp_path / "orchestrator" / "app.py").write_text('"""Helpers for the vulnerability report."""\n', encoding="utf-8")
+    assert deliberate_code(SimpleNamespace(file_path="orchestrator/app.py", entry=None), tmp_path) is None
+
+
+def test_a_finding_path_outside_the_checkout_is_never_read(tmp_path):
+    from pyspector.online.pipeline import deliberate_code
+
+    (tmp_path / "outside.py").write_text("# VULNERABILITY: Hardcoded application secret\n", encoding="utf-8")
+    (tmp_path / "checkout").mkdir()
+    assert deliberate_code(SimpleNamespace(file_path="../outside.py", entry=None), tmp_path / "checkout") is None

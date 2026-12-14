@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import os
 import posixpath
 import re
 from pathlib import Path
@@ -208,7 +207,14 @@ class FastAPIAdapter(FrameworkAdapter):
         hints = C.collect_launch_hints(root, app_dir)
         targets = self._native_targets(hints, proj)
         candidates = proj.entry_candidates(targets)
-        entry = candidates[0] if candidates else None
+        wanted = getattr(detection, "entry", None)
+        entry = next((c for c in candidates if C.entry_id(c) == wanted), None) if wanted else None
+        if entry is None:
+            entry = candidates[0] if candidates else None
+        entries: Dict[str, str] = {}
+        for candidate in candidates:
+            if candidate.app_key is not None:
+                entries.setdefault(C.root_id(candidate.app_key), C.entry_id(candidate))
         entrypoint = None
         if entry is not None:
             modname = proj.index.module_name(entry.module.path)
@@ -226,14 +232,29 @@ class FastAPIAdapter(FrameworkAdapter):
                 notes.append("routes-not-served-by-entrypoint: %d route(s) belong to another application object" % unserved)
         health = self._health_path(proj, routes, entry)
         launch, alts, launch_notes = self._plan_launch(root, app_dir, proj, deps, hints, entry, python_version, health,
-                                                       databases, routes)
+                                                       databases, routes, native_ok=not wanted)
         notes.extend(launch_notes)
         for db in databases:
             if db.external:
                 notes.append("external-database: %s (%s)" % (db.kind, db.detail or ""))
         return AppModel(framework=self.name, project_root=str(root), app_dir=app_dir, routes=routes, launch=launch,
                         health_path=health, databases=databases, python_version=python_version,
-                        entrypoint=entrypoint, notes=notes, alt_launches=alts)
+                        entrypoint=entrypoint, notes=notes, alt_launches=alts,
+                        unlaunchable=self._unlaunchable(root, app_dir, launch, alts),
+                        entry=C.entry_id(entry) if entry is not None else None, entries=entries)
+
+    @staticmethod
+    def _unlaunchable(root: Path, app_dir: str, launch: LaunchSpec, alts: Sequence[LaunchSpec]) -> Optional[str]:
+        """Why the app cannot start: the plan is the last resort ``uvicorn main:app`` (no application object found
+        statically, no command the project declares) and its directory has no ``main`` module for it - uvicorn
+        answers ``Could not import module "main"`` (29 repositories of run43-30d in two days, a build each)."""
+        if alts or list(launch.command[:4]) != ["python", "-m", "uvicorn", "main:app"]:
+            return None
+        base = C.safe_join(root, app_dir) or root
+        if (base / "main.py").is_file() or (base / "main").is_dir():
+            return None
+        return ("no application object found statically, no command the project declares serves it, and %s has no "
+                "main module for `uvicorn main:app`" % (app_dir or "."))
 
     @staticmethod
     def _health_path(proj: FastAPIProject, routes: Sequence[RouteSpec], entry: Optional[EntryCandidate]) -> str:
@@ -336,7 +357,7 @@ class FastAPIAdapter(FrameworkAdapter):
 
     def _plan_launch(self, root: Path, app_dir: str, proj: FastAPIProject, deps: C.DependencyInfo,
                      hints: Sequence[C.LaunchHint], entry: Optional[EntryCandidate], python_version: Optional[str],
-                     health: str, databases: Sequence[Any], routes: Sequence[RouteSpec]
+                     health: str, databases: Sequence[Any], routes: Sequence[RouteSpec], native_ok: bool = True
                      ) -> Tuple[LaunchSpec, List[LaunchSpec], List[str]]:
         notes: List[str] = []
         prefix = "" if app_dir in ("", ".") else app_dir.rstrip("/") + "/"
@@ -369,22 +390,16 @@ class FastAPIAdapter(FrameworkAdapter):
                       seeded_dirs=seeded)
         generated: Optional[LaunchSpec] = None
         if entry is not None:
-            modname = proj.index.module_name(entry.module.path)
             attr, factory = entry.attr, (False if entry.origin == "factory-call" else entry.factory)
-            valid = bool(modname and all(re.match(r"^[A-Za-z_]\w*$", p) for p in modname.split(".")))
-            rel_paths: List[str] = []
-            for r in proj.index.roots:
-                try:
-                    rel_paths.append(posixpath.normpath(Path(os.path.relpath(str(r), str(base))).as_posix()))
-                except ValueError:
-                    continue
+            modname, rel_paths = C.launcher_import(proj.index, entry.module.path, base)
             file_rel = posixpath.relpath(entry.module.rel, app_dir) if app_dir not in ("", ".") else entry.module.rel
-            text = render_launcher(modname if valid else None, file_rel, attr, factory, rel_paths)
+            text = render_launcher(modname, file_rel, attr, factory, rel_paths)
             extra = dict(extra_files)
             extra[prefix + LAUNCHER_NAME] = text
             generated = LaunchSpec(command=["python", LAUNCHER_NAME, C.PORT_TOKEN], install_commands=list(install),
                                    extra_files=extra, **common)
-        native = self._native_launch(root, app_dir, proj.index, hints, deps)
+        # the project's own command serves its main application object, not the one a finding's route needs
+        native = self._native_launch(root, app_dir, proj.index, hints, deps) if native_ok else None
         if native is not None:
             nenv = dict(env)
             nenv.update(native.env)

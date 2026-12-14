@@ -578,6 +578,19 @@ def test_evaluate_secret_in_response_is_observed(tmp_path):
     assert out.effect_observed and out.evidence.kind == "response-contains" and out.evidence.observed
 
 
+def test_outside_the_container_no_system_file_read_takes_an_attempt_from_the_later_shapes(tmp_path):
+    # the local runtime is the host and refuses system-file proofs: planned there, two of every three attempts went
+    # to them and the recursive filter's ``percent`` shape (the third) fell past the attempt limit
+    source = (Path(__file__).resolve().parents[1] / "fixtures" / "apps" / "flask" / "path_vuln_read" / "app.py"
+              ).read_text(encoding="utf-8")
+    d = make_descriptor(source, "open", marker="# sink: decoded", flow="concat")
+    plans = PathVerifier().build_plans(make_ctx(d, project(tmp_path, source), limit=6, system_files=False))
+    assert {p.oracle.kind for p in plans} == {"response-contains"}
+    assert "percent" in [p.shape["payload"] for p in plans]
+    inside = PathVerifier().build_plans(make_ctx(d, project(tmp_path, source), limit=6))
+    assert "distinctive-system" in {p.oracle.kind for p in inside}          # the container still reads them
+
+
 def test_evaluate_system_file_requires_the_planned_sink_and_two_clean_miss_controls(tmp_path):
     plans, _ = all_read_plans(tmp_path)
     plan = plans[0]

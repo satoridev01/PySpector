@@ -44,6 +44,10 @@ CAUSAL_FAMILIES = (
     "dynamic-attribute",
     "unsafe-format",
     "plaintext-password",
+    "redos",
+    "nosql-injection",
+    "jwt-forgery",
+    "zip-slip",
 )
 
 #: Rule-level classification (plan section 1).

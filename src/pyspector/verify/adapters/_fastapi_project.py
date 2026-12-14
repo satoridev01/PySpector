@@ -1000,7 +1000,10 @@ class FastAPIProject:
         for mod in sorted(self.modules.values(), key=lambda m: m.rel):
             if str(mod.path) not in in_app:
                 continue
+            script_only = C.script_only_names(mod.tree)        # bound in ``__main__`` only: not importable
             for name, (kind, data) in sorted(mod.top.items()):
+                if name in script_only:
+                    continue
                 if kind == "obj" and self.objects[data].kind == "app":
                     cands.append(EntryCandidate(mod, name, False, data, "object"))
                 elif kind == "func":
@@ -1009,6 +1012,8 @@ class FastAPIProject:
                     if key is not None or FACTORY_NAME.match(name):
                         cands.append(EntryCandidate(mod, name, True, key, "factory"))
             for name, callee, _line in mod.factory_calls:
+                if name in script_only:
+                    continue
                 for tmod, kind, data in self.resolve_symbols(mod, "", callee):
                     if kind == "func" and (self._factory_app(tmod, data) is not None or FACTORY_NAME.match(data.name)):
                         cands.append(EntryCandidate(mod, name, False, self._factory_app(tmod, data), "factory-call",

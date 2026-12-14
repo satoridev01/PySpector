@@ -176,8 +176,8 @@ def test_preview_fix_proposes_the_public_address_policy(preview):
     _root, _d, _engine, _verification, proposal, _work = preview
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.operator == OPERATOR and proposal.files == ["app.py"]
-    assert "_pyspector_safe_url(url)" in proposal.diff
-    assert "_pyspector_redirect_guard" in proposal.diff
+    # a requests call goes through one session that checks every hop and pins it to the checked address
+    assert "_public_http().get(url, timeout=3)" in proposal.diff and "def _public_http(" in proposal.diff
     assert "public addresses only" in " ".join(proposal.notes)
     assert "import pyspector" not in proposal.diff and "from pyspector" not in proposal.diff
 
@@ -261,7 +261,7 @@ def test_allowlist_fix_uses_the_visible_constant(allowlist):
     _root, _d, _engine, _verification, proposal, _work = allowlist
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     assert proposal.operator == OPERATOR
-    assert "_pyspector_urlopen(url, timeout=3, allowed_hosts=ALLOWED_HOSTS)" in proposal.diff
+    assert "_safe_urlopen(url, timeout=3, allowed_hosts=ALLOWED_HOSTS)" in proposal.diff
     assert "module constant ALLOWED_HOSTS" in " ".join(proposal.notes)
 
 
@@ -271,22 +271,23 @@ def test_allowlist_fix_is_proven_by_the_sandwich(allowlist):
 
 
 # --------------------------------------------------------------------------------------------
-# legitimate control broken -> regressed
+# the sandbox's internal destination is not held against the fix
 # --------------------------------------------------------------------------------------------
 
-def test_fix_that_breaks_the_legitimate_control_is_regressed(tmp_path_factory):
+def test_a_fix_is_not_held_to_the_sandboxs_internal_destination(tmp_path_factory):
+    # offline the only destination the app reaches is the internal oracle, which the legitimate control fetches; a
+    # correct destination policy refuses it (here as an unhandled error), so that control is recorded, not required
     root = copy_fixture(tmp_path_factory, "fix_ssrf_strict")
     descriptor = ast_descriptor(root, "requests.get(", "requests.get", route="/preview", param="url")
     work = tmp_path_factory.mktemp("work_strict")
     engine, verification, proposal = verify_and_fix(root, descriptor, work)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
+    internal = [c for c in verification.plan.controls if c.kind == "legitimate" and not c.preserve]
+    assert len(internal) == 1 and internal[0].name == "legitimate"
     result = prove(root, descriptor, engine, verification, proposal, work)
-    assert result.outcome == "regressed", "%s: %s" % (result.outcome, result.reason)
-    assert "controls-preserved" in result.reason
-    names = [s.name for s in result.steps]
-    assert names[-1] == "controls-preserved" and not result.steps[-1].passed
-    assert "restore-and-reproduce" not in names              # the later step never ran (and is not faked)
-    assert result.proof_errors()
+    assert result.outcome == "proven", "%s: %s" % (result.outcome, result.reason)
+    assert [s.name for s in result.steps] == list(PROOF_SANDWICH_STEPS) and not result.proof_errors()
+    assert result.benign_status == 500                       # recorded: the refused URL escapes as a server error
 
 
 # --------------------------------------------------------------------------------------------

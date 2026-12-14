@@ -229,3 +229,59 @@ def test_the_dashboard_starts_the_controller_reads_its_output_and_sees_it_end(tm
             await pilot.press("q")                                   # the run has ended: q closes the view
 
     asyncio.run(drive())
+
+
+def _corpus(root: Path, recipes) -> Path:
+    for kind, cls, rid, maturity in recipes:
+        path = root / ("%s-recipes" % kind) / "recipes" / cls / ("%s.json" % rid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"id": rid, "kind": kind, "maturity": maturity}))
+    return root
+
+
+def test_the_recipes_panel_counts_the_corpus_what_this_pass_added_used_won_and_learned(tmp_path: Path):
+    corpus = _corpus(tmp_path / "corpus", [("exploit", "ssrf", "a1", "guidance"), ("exploit", "ssrf", "a2", "stable"),
+                                           ("fix", "sql-injection", "f1", "guidance")])
+    (corpus / "exploit-recipes" / "recipes" / "ssrf" / "broken.json").write_text("{not json")
+    counts = tui.corpus_counts(str(corpus))
+    assert counts == {"exploit": {"guidance": 1, "stable": 1}, "fix": {"guidance": 1}}
+    s = DashboardState()
+    s.apply(ev("run.start", 1000.0, run="r1", config={"corpus": str(corpus)}))
+    assert s.corpus_dir == str(corpus)
+    s.set_corpus(counts)                                             # the pass's baseline
+    s.apply(ev("repo.end", 1100.0, repo="o/a", lane="ai", outcome="done", verified=1,
+               recipes_consulted={"exploit": 3, "fix": 1}, recipe_wins={"exploit": 1},
+               evolution={"candidates": 2, "staged": 2, "promoted": 1}))
+    s.apply(ev("evolve.promoted", 1101.0, recipes=1, tier="candidate"))
+    _corpus(corpus, [("exploit", "ssrf", "a3", "guidance"), ("exploit", "path-traversal", "a4", "candidate")])
+    s.set_corpus(tui.corpus_counts(str(corpus)))
+    lines = s.recipe_lines()
+    assert lines[0] == "exploit   guidance 2 (+1)  candidate 1 (+1)  stable 1  quarantined 0"
+    assert lines[1] == "fix       guidance 1  candidate 0  stable 0  quarantined 0"
+    assert lines[2] == "this pass: 4 recipe use(s) (exploit 3, fix 1); won 1 exploit(s), 0 fix(es)"
+    assert lines[3] == "learned: 2 candidate(s), 2 staged, 1 promoted, 0 refused"
+    assert any(line.startswith("★ recipes promoted: 1") for line in s.activity)
+    # a new pass starts its own baseline and counters
+    s.apply(ev("run.start", 2000.0, run="r2", config={}))
+    assert s.corpus_dir is None and s.recipe_wins == {} and s.learned == {}
+
+
+def test_the_dashboard_app_shows_the_recipes_panel(tmp_path: Path):
+    pytest.importorskip("textual")
+    corpus = _corpus(tmp_path / "corpus", [("exploit", "ssrf", "a1", "stable")])
+    state = tmp_path / "state"
+    state.mkdir()
+    events = [ev("run.start", 1000.0, run="r1", runtime="docker", concurrency=2, config={"corpus": str(corpus)})]
+    (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    app = tui._build_app(state, None, watch=True)
+
+    async def drive() -> None:
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(1.5)
+            app.refresh_corpus()
+            await pilot.pause(1.0)
+            recipes = str(app.query_one("#recipes").render())
+            assert "exploit" in recipes and "stable 1" in recipes and "learned:" in recipes
+            await pilot.press("q")
+
+    asyncio.run(drive())

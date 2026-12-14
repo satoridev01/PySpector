@@ -57,6 +57,16 @@ def test_plain_json_scan_has_descriptors_and_no_verify_block(flask_project, tmp_
     assert all("finding_id" in i and "exploitation" not in i for i in report["issues"])
 
 
+def test_json_writes_the_report_alone_to_stdout(flask_project, capfd):
+    """A tool reading the process output (Satori parses from the first ``{`` to the end) gets the report and nothing
+    else: no banner, startup note or contact message before it."""
+    result = CliRunner().invoke(cli, ["scan", str(flask_project), "--json", "--msg=True"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(capfd.readouterr().out)           # the report goes straight to the process's stdout
+    assert isinstance(report.get("findings"), list) and report["issues"]
+    assert result.stdout == ""                            # and nothing else does
+
+
 def test_sarif_and_console_scans_do_not_need_descriptors(flask_project, tmp_path):
     out = tmp_path / "r.sarif"
     result = CliRunner().invoke(cli, ["scan", str(flask_project), "-f", "sarif", "-o", str(out)])
@@ -101,7 +111,8 @@ def test_verify_and_fix_results_land_in_the_report(flask_project, tmp_path, monk
     assert result.exit_code == 0, result.output
     assert schema_errors(report) == []
     cmd = [i for i in report["issues"] if i["rule_id"] == "PY103"][0]
-    assert cmd["exploitation"]["outcome"] == "verified" and cmd["poc"]["command"].startswith("curl")
+    assert cmd["exploitation"]["outcome"] == "verified"
+    assert cmd["poc"]["command"].startswith('TARGET_HOST="${TARGET_HOST:-127.0.0.1}"; curl ')
     assert cmd["fix"]["outcome"] == "proven"
     assert report["verify"]["mode"] == "strict" and report["verify"]["summary"]["verified"] == 1
     assert seen["options"].fix is True and seen["options"].verify_options.runtime == "local"

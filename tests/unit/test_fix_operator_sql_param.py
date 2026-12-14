@@ -410,13 +410,50 @@ def test_executemany_refusals(stmt, fragment):
 
 
 @pytest.mark.parametrize("stmt,fragment", [
-    ('q = f"SELECT * FROM t WHERE a = {v}"\nprint(q)\ncur.execute(q)', "not assigned immediately"),
-    ('q = f"SELECT * FROM t WHERE a = {v}"\nw = 1\ncur.execute(q)', "not assigned immediately"),
-    ('q = f"SELECT * FROM t WHERE a = {v}"\ncur.execute(q)\nprint(q)', "used elsewhere"),
     ('q = "SELECT * FROM t WHERE a = "\nq += v\ncur.execute(q)', "not assigned immediately"),
+    ('q = f"SELECT * FROM t WHERE a = {v}"\nv = w\ncur.execute(q)', "not assigned immediately"),
+    ('q = f"SELECT * FROM t WHERE a = {v.strip()}"\nprint(q)\ncur.execute(q)', "not assigned immediately"),
+    ('if v:\n    q = f"SELECT * FROM t WHERE a = {v}"\n    print(q)\ncur.execute(q)', "not assigned immediately"),
 ])
 def test_query_variable_refusals(stmt, fragment):
     assert fragment in refusal(body(stmt), params=QMARK, needle="cur.execute(q")
+
+
+@pytest.mark.parametrize("stmt,expected", [
+    ('q = f"SELECT * FROM t WHERE a = {v}"\nprint(q)\ncur.execute(q)',
+     'q = f"SELECT * FROM t WHERE a = {v}"\nprint(q)\ncur.execute("SELECT * FROM t WHERE a = ?", (v,))'),
+    ('q = f"SELECT * FROM t WHERE a = {v}"\ncur.execute(q)\nprint(q)',
+     'q = f"SELECT * FROM t WHERE a = {v}"\ncur.execute("SELECT * FROM t WHERE a = ?", (v,))\nprint(q)'),
+])
+def test_a_statement_also_used_elsewhere_is_bound_at_the_call(stmt, expected):
+    assert fixed(body(stmt), params=QMARK, needle="cur.execute(q") == body(expected)
+
+
+def test_a_statement_built_before_a_try_and_shown_in_the_page_is_bound_at_the_call():
+    # the run's lab: the query is built, then executed inside a try and shown in the page when the login fails
+    src = (
+        'import sqlite3\nfrom flask import request, render_template\n\n\ndef lab():\n'
+        '    username = request.form.get("username", "")\n'
+        '    password = request.form.get("password", "")\n\n'
+        '    # Vulnerable SQL query construction (intentional)\n'
+        '    sql_query = (\n'
+        '        f"SELECT * FROM users WHERE username=\'{username}\' AND password=\'{password}\'"\n'
+        '    )\n\n'
+        '    try:\n'
+        '        conn = sqlite3.connect("database.db")\n'
+        '        c = conn.cursor()\n'
+        '        result = c.execute(sql_query).fetchone()\n'
+        '        conn.close()\n'
+        '        if result:\n'
+        '            return render_template("lab.html", logged_in_user=result[0])\n'
+        '        return render_template("lab.html", error="Invalid username or password", sql_query=sql_query)\n'
+        '    except sqlite3.Error as e:\n'
+        '        return render_template("lab.html", error=str(e), sql_query=sql_query)\n')
+    edit = fix(src, needle="c.execute(", call="c.execute", params=QMARK)
+    assert ('        result = c.execute("SELECT * FROM users WHERE username=? AND password=?", '
+            '(str(username), str(password))).fetchone()\n') in edit.new_source
+    assert edit.new_source.count("sql_query=sql_query") == 2 and "f\"SELECT * FROM users" in edit.new_source
+    assert any("bound at the call" in note for note in edit.notes)
 
 
 def test_percent_format_with_existing_parameters_is_refused_in_format_style():

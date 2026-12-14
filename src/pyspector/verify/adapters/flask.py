@@ -1314,7 +1314,10 @@ class FlaskProject:
         for mod in sorted(self.modules.values(), key=lambda m: m.rel):
             if str(mod.path) not in in_app:
                 continue
+            script_only = C.script_only_names(mod.tree)        # bound in ``__main__`` only: not importable
             for name, (kind, data) in sorted(mod.top.items()):
+                if name in script_only:
+                    continue
                 if kind == "obj" and self.objects[data].kind == "app":
                     cands.append(EntryCandidate(mod, name, False, data, "object"))
                 elif kind == "func":
@@ -1323,6 +1326,8 @@ class FlaskProject:
                     if key is not None or FACTORY_NAME.match(name):
                         cands.append(EntryCandidate(mod, name, True, key, "factory"))
             for name, callee, _line in mod.factory_calls:
+                if name in script_only:
+                    continue
                 for tmod, kind, data in self.resolve_symbols(mod, "", callee):
                     if kind == "func" and (self._factory_app(tmod, data) is not None or FACTORY_NAME.match(data.name)):
                         cands.append(EntryCandidate(mod, name, False, self._factory_app(tmod, data), "factory-call",
@@ -1421,10 +1426,14 @@ _NO_VALUE = object()
 
 def _annotated_args(factory, required):
     """Arguments built from the parameters' annotations (``create_app(settings: Settings)`` -> ``Settings()``,
-    which reads its values from the environment), or ``None`` when one cannot be built."""
+    which reads its values from the environment), or ``None`` when a parameter is not annotated with a class.  When a
+    declared class cannot be built, what its constructor raised is raised: the app's own error, which a start remedy
+    can act on (a missing setting), where a conventional config name would only fail on the wrong type."""
     args = []
     for param in required:
         kind = param.annotation
+        if kind is param.empty:
+            return None                   # not annotated: a conventional config name may be what it takes
         if isinstance(kind, str):
             try:
                 kind = eval(kind, dict(getattr(factory, "__globals__", {})))  # noqa: S307 - the app's own annotation
@@ -1436,9 +1445,10 @@ def _annotated_args(factory, required):
                 if not found:
                     return None
                 kind = found[0]
-        if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple):
+        if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple, object) \
+                or getattr(kind, "__module__", None) == "typing":     # typing.Any is a class since Python 3.11
             return None
-        built = _NO_VALUE
+        built, error = _NO_VALUE, None
         for maker in [kind] + [getattr(kind, n, None) for n in ("resolve", "from_env", "from_environ", "load",
                                                                   "default", "defaults", "create", "get")]:
             if not callable(maker):
@@ -1446,10 +1456,11 @@ def _annotated_args(factory, required):
             try:
                 built = maker()
                 break
-            except Exception:  # noqa: BLE001 - this constructor needs arguments: try the next one
+            except Exception as exc:  # noqa: BLE001 - this constructor needs arguments: try the next one
+                error = error or exc
                 continue
         if built is _NO_VALUE:
-            return None
+            raise error if error is not None else TypeError("%s cannot be built" % kind.__name__)
         args.append(built)
     return args
 
@@ -1462,19 +1473,38 @@ def _call_factory(factory):
                     if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
         if not required:
             raise
-        last = first
         built = _annotated_args(factory, required)
         if built is not None:
-            try:
-                return factory(*built)
-            except Exception as inner:  # noqa: BLE001 - try the conventional config names
-                last = inner
+            return factory(*built)       # the objects its annotations declare: its own error, if any, stands
+        last = first
         for value in ("development", "default", "production", "testing"):
             try:
                 return factory(*([value] + [None] * (len(required) - 1)))
             except Exception as inner:  # noqa: BLE001 - try the next conventional config name
                 last = inner
         raise last
+
+
+def _init_schema(app, module):
+    """The project's own schema initialisation, set by a start remedy when the app answered that a table of its own
+    does not exist (``PYSPECTOR_INIT_DB=<module>:<function>``; an empty module is the app's): called once, in the
+    app's context when it has one.  A failure is reported and the server still starts."""
+    spec = os.environ.get("PYSPECTOR_INIT_DB", "")
+    if not spec:
+        return
+    name, _, func_name = spec.partition(":")
+    try:
+        owner = module if not name or name == getattr(module, "__name__", None) else importlib.import_module(name)
+        func = getattr(owner, func_name)
+        context = getattr(app, "app_context", None)
+        if callable(context):
+            with context():
+                func()
+        else:
+            func()
+        sys.stderr.write("pyspector-launch: ran %s\\n" % spec)
+    except Exception as exc:  # noqa: BLE001 - the server starts all the same and answers what it can
+        sys.stderr.write("pyspector-launch: %s failed: %s: %s\\n" % (spec, type(exc).__name__, exc))
 
 
 def _load():
@@ -1492,12 +1522,16 @@ def _load():
         spec.loader.exec_module(module)
     target = getattr(module, ATTRIBUTE)
     app = _call_factory(target) if FACTORY else target
+    if isinstance(app, (tuple, list)):
+        # a factory that hands its app back with companions - (app, socketio), (app, scheduler)
+        app = next((a for a in app if hasattr(a, "wsgi_app")), None) or next((a for a in app if callable(a)), app)
     if not callable(app):
         raise SystemExit("pyspector launcher: %r is not a WSGI application" % (ATTRIBUTE,))
     try:
         app.debug = False
     except Exception:  # noqa: BLE001 - plain WSGI callables have no debug flag
         pass
+    _init_schema(app, module)
     return app
 
 
@@ -1704,7 +1738,14 @@ class FlaskAdapter(FrameworkAdapter):
         flaskenv = self._flaskenv(root, app_dir)
         targets = self._native_targets(hints, flaskenv)
         candidates = proj.entry_candidates(targets)
-        entry = candidates[0] if candidates else None
+        wanted = getattr(detection, "entry", None)
+        entry = next((c for c in candidates if C.entry_id(c) == wanted), None) if wanted else None
+        if entry is None:
+            entry = candidates[0] if candidates else None
+        entries: Dict[str, str] = {}
+        for candidate in candidates:
+            if candidate.app_key is not None:
+                entries.setdefault(C.root_id(candidate.app_key), C.entry_id(candidate))
         entrypoint = None
         if entry is not None:
             modname = proj.index.module_name(entry.module.path)
@@ -1721,14 +1762,34 @@ class FlaskAdapter(FrameworkAdapter):
             if unserved:
                 notes.append("routes-not-served-by-entrypoint: %d route(s) belong to another application object" % unserved)
         launch, alts, launch_notes = self._plan_launch(root, app_dir, proj, deps, hints, flaskenv, entry, python_version,
-                                                       health, databases)
+                                                       health, databases, native_ok=not wanted)
         notes.extend(launch_notes)
         for db in databases:
             if db.external:
-                notes.append("external-database: %s (%s)" % (db.kind, db.detail or "")) 
+                notes.append("external-database: %s (%s)" % (db.kind, db.detail or ""))
         return AppModel(framework=self.name, project_root=str(root), app_dir=app_dir, routes=routes, launch=launch,
                         health_path=health, databases=databases, python_version=python_version,
-                        entrypoint=entrypoint, notes=notes, alt_launches=alts)
+                        entrypoint=entrypoint, notes=notes, alt_launches=alts,
+                        unlaunchable=self._unlaunchable(root, app_dir, launch, alts),
+                        entry=C.entry_id(entry) if entry is not None else None, entries=entries)
+
+    @staticmethod
+    def _unlaunchable(root: Path, app_dir: str, launch: LaunchSpec, alts: Sequence[LaunchSpec]) -> Optional[str]:
+        """Why the app cannot start: the plan is the last resort ``flask run`` (no application object found
+        statically, no command the project declares) and nothing tells it where the app is - no ``FLASK_APP`` in its
+        environment or the project's ``.env``/``.flaskenv``, no ``app`` or ``wsgi`` module in its directory - so it
+        answers ``Could not locate a Flask application``."""
+        if alts or list(launch.command[:4]) != ["python", "-m", "flask", "run"] or launch.env.get("FLASK_APP"):
+            return None
+        base = C.safe_join(root, app_dir) or root
+        if any((base / name).exists() for name in ("app.py", "wsgi.py", "app", "wsgi")):
+            return None
+        for directory in (base, root):
+            for name in (".env", ".flaskenv"):
+                if "FLASK_APP" in (C.read_text(directory / name) or ""):
+                    return None
+        return ("no application object found statically, no command the project declares serves it, and `flask run` "
+                "finds no FLASK_APP and no app or wsgi module in %s" % (app_dir or "."))
 
     @staticmethod
     def _flaskenv(root: Path, app_dir: str) -> Dict[str, str]:
@@ -1868,7 +1929,7 @@ class FlaskAdapter(FrameworkAdapter):
 
     def _plan_launch(self, root: Path, app_dir: str, proj: FlaskProject, deps: C.DependencyInfo,
                      hints: Sequence[C.LaunchHint], flaskenv: Dict[str, str], entry: Optional[EntryCandidate],
-                     python_version: Optional[str], health: str, databases: Sequence[Any]
+                     python_version: Optional[str], health: str, databases: Sequence[Any], native_ok: bool = True
                      ) -> Tuple[LaunchSpec, List[LaunchSpec], List[str]]:
         notes: List[str] = []
         prefix = "" if app_dir in ("", ".") else app_dir.rstrip("/") + "/"
@@ -1898,26 +1959,20 @@ class FlaskAdapter(FrameworkAdapter):
                       seeded_dirs=seeded)
         generated: Optional[LaunchSpec] = None
         if entry is not None:
-            modname = proj.index.module_name(entry.module.path)
             if entry.origin == "factory-call":
                 attr, factory = entry.attr, False
             else:
                 attr, factory = entry.attr, entry.factory
-            valid = bool(modname and all(re.match(r"^[A-Za-z_]\w*$", p) for p in modname.split(".")))
-            rel_paths = []
             base = C.safe_join(root, app_dir) or root
-            for r in proj.index.roots:
-                try:
-                    rel_paths.append(posixpath.normpath(Path(os.path.relpath(str(r), str(base))).as_posix()))
-                except ValueError:
-                    continue
+            modname, rel_paths = C.launcher_import(proj.index, entry.module.path, base)
             file_rel = posixpath.relpath(entry.module.rel, app_dir) if app_dir not in ("", ".") else entry.module.rel
-            text = render_launcher(modname if valid else None, file_rel, attr, factory, rel_paths)
+            text = render_launcher(modname, file_rel, attr, factory, rel_paths)
             extra = dict(extra_files)
             extra[prefix + LAUNCHER_NAME] = text
             generated = LaunchSpec(command=["python", LAUNCHER_NAME, C.PORT_TOKEN], install_commands=list(install),
                                    extra_files=extra, **common)
-        native = self._native_launch(root, app_dir, proj.index, hints, flaskenv, entry, deps)
+        # the project's own command serves its main application object, not the one a finding's route needs
+        native = self._native_launch(root, app_dir, proj.index, hints, flaskenv, entry, deps) if native_ok else None
         if native is not None:
             nenv = dict(env)
             nenv.update(native.env)

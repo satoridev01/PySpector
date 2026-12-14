@@ -90,6 +90,9 @@ class Detection:
     confidence: float
     evidence: List[str] = field(default_factory=list)
     app_dir: str = "."
+    #: the application object to launch when the directory has several (an adapter's entry id, ``module.py:attr``);
+    #: ``None``: the adapter's best
+    entry: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -115,6 +118,17 @@ class AppModel:
     services_provided: List[str] = field(default_factory=list)
     #: The runtime the project declares for this app and its alternatives (``adapters.environment``).
     environment: Optional[Dict[str, Any]] = None
+    #: Why nothing can start the app (no application object found statically, no command the project declares, and
+    #: the server's own default cannot find one either); ``None`` when it can be launched.
+    unlaunchable: Optional[str] = None
+    #: The entry launched (``module.py:attr``) and, for a directory with several application objects, the entry that
+    #: serves each of them (``file|scope|name`` of the object -> its entry id): a route another object serves is
+    #: verified on that object's own launch.
+    entry: Optional[str] = None
+    entries: Dict[str, str] = field(default_factory=dict)
+    #: The settings the sandbox set to its throw-away account (``verify.seed_accounts``): a project script that reads
+    #: them creates that account (``adapters.environment.declared_seed_scripts``).
+    seeded_settings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -122,10 +136,21 @@ class AppModel:
     @property
     def needs_external_database(self) -> bool:
         """True when only external servers were found: a sqlite fallback means the sandbox can run
-        (the app picks it when the external settings are absent)."""
+        (the app picks it when the external settings are absent).  A server the detection could not name, whose
+        URL the app reads from the environment (``env:DATABASE_URL``), is provided once the sandbox started the
+        project's services and the launch sets that variable (an app that got Postgres and its DATABASE_URL was
+        still skipped as needing an external database)."""
         if any(d.kind == "sqlite" and not d.external for d in self.databases):
             return False
-        return any(d.external and d.kind not in self.services_provided for d in self.databases)
+        env = getattr(self.launch, "env", None) or {}
+
+        def provided(db: Any) -> bool:
+            if db.kind in self.services_provided:
+                return True
+            detail = str(getattr(db, "detail", "") or "")
+            return bool(self.services_provided) and detail.startswith("env:") and detail[4:] in env
+
+        return any(d.external and not provided(d) for d in self.databases)
 
 
 class FrameworkAdapter(ABC):

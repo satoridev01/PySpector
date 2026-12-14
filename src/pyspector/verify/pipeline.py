@@ -307,24 +307,52 @@ class DockerCommandExecutor:
 
                 apply_declared_environment(app, tree)       # the tests build on the runtime the project declares
                 launch = app.launch
-                # the test image needs the dependencies only; never start the app
-                return LaunchSpec(command=["python", "-c", "pass"], workdir=".", python_version=launch.python_version,
-                                  base_image=launch.base_image, runtime_source=launch.runtime_source,
-                                  install_commands=[list(c) for c in launch.install_commands] + [list(_PYTEST_INSTALL)],
-                                  requirements_files=list(launch.requirements_files),
-                                  setup_commands=[list(c) for c in launch.setup_commands],
-                                  extra_files=dict(launch.extra_files), writable_dirs=list(launch.writable_dirs),
-                                  seeded_dirs=list(launch.seeded_dirs))
+                # the test image needs the dependencies only; never start the app.  Every runtime field the app's
+                # own image builds on stays: the declared base image with its packages and package tool, the system
+                # packages and the runtime alternatives (a project that declares debian:12-slim plus python3:
+                # without its packages the image had no interpreter, "python -c import sys did not complete")
+                from dataclasses import replace as _replace
+
+                # nor its setup: the build-time steps that seed the running app (Django's migrate into a sqlite
+                # seed, the sandbox account) ran here without the app's environment, and every fix proof of one
+                # project stopped at "a modified file does not compile" on that migrate; the tests make their own
+                # database
+                return _replace(launch, command=["python", "-c", "pass"], workdir=".", env={}, services=[],
+                                install_commands=[list(c) for c in launch.install_commands] + [list(_PYTEST_INSTALL)],
+                                requirements_files=list(launch.requirements_files),
+                                setup_commands=[],
+                                extra_files=dict(launch.extra_files), writable_dirs=list(launch.writable_dirs),
+                                seeded_dirs=list(launch.seeded_dirs))
         except Exception:  # noqa: BLE001 - fall back to a bare interpreter image
             pass
         return LaunchSpec(command=["python", "-c", "pass"], install_commands=[list(_PYTEST_INSTALL)])
+
+    def _image(self, work: Path, launch: Any, run_id: str, cancel_kw: Dict[str, Any]) -> Any:
+        """The test image on the declared runtime; when the dependencies do not install there, or its base image
+        cannot be pulled, on each runtime alternative the project declares, in order, as the app's own start does."""
+        from dataclasses import replace as _replace
+
+        from pyspector.verify.adapters.environment import runtime_choice
+        from pyspector.verify.sandbox.base import StartError
+        from pyspector.verify.sandbox.image import ensure_project_image
+
+        alternatives = list(getattr(launch, "runtime_alternatives", None) or [])
+        while True:
+            try:
+                return ensure_project_image(self.cli, work, launch, self.limits, run_id, self.events, **cancel_kw)
+            except StartError as exc:
+                if exc.reason not in ("dependency-install-failed", "build-failed") or not alternatives:
+                    raise
+                self._check_cancelled()
+                launch = _replace(launch, runtime_alternatives=alternatives[1:], **runtime_choice(alternatives[0]))
+                alternatives = alternatives[1:]
 
     def run(self, argv: Sequence[str], cwd: Path, env: Dict[str, str], timeout_s: float) -> Any:
         from pyspector.fix.tests_runner import ExecResult
         from pyspector.verify.sandbox.base import StartError
         from pyspector.verify.sandbox.copytree import safe_copy_project
-        from pyspector.verify.sandbox.base import safe_relative
-        from pyspector.verify.sandbox.image import APP_UID, ensure_project_image, seeded_dirs
+        from pyspector.verify.sandbox.base import mountable, safe_relative
+        from pyspector.verify.sandbox.image import APP_UID, seeded_dirs, write_launch_files
         from pyspector.verify.sandbox.network import DockerError, label_args, new_run_id, resource_name
 
         run_id = new_run_id()
@@ -337,9 +365,12 @@ class DockerCommandExecutor:
             safe_copy_project(Path(cwd), work / "app", max_mb=self.limits.max_copy_mb)
             try:
                 launch = self._launch(Path(cwd))
+                # the files the launch generates (a Dockerfile that installs /app/pyspector_requirements.txt, which
+                # the test context lacked)
+                write_launch_files(work / "app", launch)
                 self._check_cancelled()
                 cancel_kw = {"cancelled": self.cancelled} if self.cancelled is not None else {}
-                image = ensure_project_image(self.cli, work, launch, self.limits, run_id, self.events, **cancel_kw)
+                image = self._image(work, launch, run_id, cancel_kw)
             except StartError as exc:
                 return ExecResult(None, "cannot build the test image: %s: %s" % (exc.reason, exc.detail))
             container_env = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
@@ -358,7 +389,7 @@ class DockerCommandExecutor:
                 args += ["--mount", "type=volume,dst=/app" + ("" if rel == "." else "/" + rel)]
             for d in launch.writable_dirs:
                 rel = safe_relative(d)
-                if rel != ".":
+                if rel != "." and mountable(rel):
                     args += ["--tmpfs", "/app/%s:rw,nosuid,nodev,size=64m,mode=0777,uid=%d,gid=%d"
                              % (rel, APP_UID, APP_UID)]
             for key in sorted(container_env):
@@ -394,7 +425,8 @@ _IMPACT = {
     "path-traversal": 1, "file-operation": 1, "ssrf": 1, "xss": 1, "xxe": 1,
     "open-redirect": 2,
     "sql-injection": 3, "orm-injection": 3, "dynamic-attribute": 3, "symlink": 3, "cookie-file": 3,
-    "unsafe-format": 4, "log-injection": 4, "plaintext-password": 4,
+    "unsafe-format": 4, "log-injection": 4, "plaintext-password": 4, "redos": 4,
+    "nosql-injection": 3, "jwt-forgery": 1, "zip-slip": 1,
 }
 _LOW_IMPACT_SINKS = re.compile(r"(^|\.)(mkdir|makedirs)$")
 
@@ -692,7 +724,9 @@ def _tests_runner(options: PipelineOptions, vopts: VerifyOptions, runtime: Optio
         return TestsRunner(DockerCommandExecutor(vopts.limits, events, work_root=vopts.work_root,
                                                  cancelled=vopts.cancelled), python="python",
                            timeout_s=options.tests_timeout_s)
-    return TestsRunner(HostExecutor(allow_host=vopts.allow_unsafe_local), python=vopts.python or sys.executable,
+    from pyspector.verify.sandbox.local import host_python
+
+    return TestsRunner(HostExecutor(allow_host=vopts.allow_unsafe_local), python=vopts.python or host_python(),
                        timeout_s=options.tests_timeout_s)
 
 
@@ -768,6 +802,28 @@ class _BaselineTestsCache:
         return outcome
 
 
+def same_source_siblings(descriptors: Sequence[FindingDescriptor], descriptor: FindingDescriptor
+                         ) -> List[FindingDescriptor]:
+    """The other findings of ``descriptor``'s family whose sinks are in its file and receive the same request value
+    (the same source expression at the same place).  The request reaches them through other branches, so a fix that
+    guards only the reproduced sink leaves the others open: one app sent one submitted URL to one of four fetches
+    chosen by the text of the URL, and only the generic one was reproduced."""
+    source = descriptor.source
+    if source is None or source.location is None:
+        return []
+    key = (source.expression, source.name, source.location.file, source.location.line, source.location.col)
+    siblings: List[FindingDescriptor] = []
+    for other in descriptors:
+        if (other.finding_id == descriptor.finding_id or other.family != descriptor.family
+                or other.file_path != descriptor.file_path):
+            continue
+        theirs = other.source
+        if theirs is not None and theirs.location is not None and key == (
+                theirs.expression, theirs.name, theirs.location.file, theirs.location.line, theirs.location.col):
+            siblings.append(other)
+    return siblings
+
+
 def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
                book: Optional[Any], root: Path, events: EventLog) -> None:
     from pyspector.fix.engine import FixEngine, FixProposal, combine_proposals
@@ -820,6 +876,30 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
         with events.phase("pipeline.fix", finding_id=fid, **allocation) as extra:
             try:
                 proposal = deterministic_proposal(descriptor, verification)
+                companions: List[FixProposal] = []
+                if isinstance(proposal, FixProposal) and descriptor.family == "ssrf":
+                    # the same request value reaches sibling sinks of this file through other branches: a fix that
+                    # guards only the reproduced one leaves the request a way around it
+                    for other in same_source_siblings(result.descriptors, descriptor):
+                        try:
+                            candidate = deterministic_proposal(other, result.verification.get(other.finding_id))
+                        except Exception as exc:  # a broken sibling fixer must not discard this finding's result
+                            events.emit("fix.bundle.sibling_error", finding_id=fid,
+                                        sibling_finding_id=other.finding_id,
+                                        error="%s: %s" % (type(exc).__name__, exc))
+                            continue
+                        if isinstance(candidate, FixProposal):
+                            companions.append(candidate)
+                    if companions:
+                        try:
+                            bundle = combine_proposals(root, fid, [proposal] + companions)
+                        except NoSafeFix as exc:
+                            events.emit("fix.bundle.refused", finding_id=fid, reason=exc.reason,
+                                        proposals=1 + len(companions))
+                        else:
+                            events.emit("fix.bundle.proposed", finding_id=fid, files=bundle.files,
+                                        proposals=1 + len(companions), finding_ids=bundle.params["finding_ids"])
+                            proposal = bundle
                 if cancelled():
                     raise VerificationCancelled("fix proof budget exhausted")
                 refusal: Optional[str] = None
@@ -851,6 +931,8 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
                             continue
                         if isinstance(candidate, FixProposal):
                             siblings.append(candidate)
+                    known = {s.finding_id for s in siblings}
+                    siblings.extend(c for c in companions if c.finding_id not in known)
                     if len(siblings) > 1:
                         try:
                             bundle = combine_proposals(root, fid, siblings)

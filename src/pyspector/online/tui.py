@@ -11,6 +11,9 @@ cases reads the run's ``events.jsonl`` (plus the child's own output lines).  Eve
 * totals: verified and fixed issues per hour, peer-review decisions, Satori syncs;
 * "where to improve": why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck
   (all slots busy with work queued, discovery, draining, ...);
+* the recipes: the corpus the run learns into by kind and maturity (guidance, candidate, stable, quarantined) with
+  what changed since the pass started, how many findings consulted a recipe, how many verified exploits and proven
+  fixes a recipe enabled or sped up, and what the run learned (staged, promoted, refused);
 * the active jobs (repository, lane, phase, time) and the recent activity.
 
 Keys: ``q`` stops safely (the controller drains; every repository stays resumable) and, once the run has ended,
@@ -54,6 +57,8 @@ HELP = """[b]Keys[/b]
                verification = every slot busy with work queued (more slots help); discovery = GitHub
                search; draining = nothing left to start
                machine = CPU, memory (the Docker VM's when there is one) and free disk, sampled every 5 s
+  Recipes      the corpus the run learns into, by kind and maturity (+ what this pass added), the findings
+               that consulted a recipe, the exploits and fixes a recipe won, and what was learned
   Active       the running jobs with their lane, phase and time"""
 
 
@@ -105,6 +110,12 @@ class DashboardState:
     slot_request: Optional[Dict[str, Any]] = None   # the last control.json written, until confirmed
     resources: Dict[str, Any] = field(default_factory=dict)   # the governor's last sample (online.resources)
     stop_requested: bool = False
+    recipes_consulted: Counter = field(default_factory=Counter)   # recipe uses by kind this pass
+    recipe_wins: Counter = field(default_factory=Counter)         # verified exploits / proven fixes a recipe won
+    learned: Counter = field(default_factory=Counter)             # candidates, staged, promoted, refused
+    corpus_dir: Optional[str] = None                              # the corpus the run learns into (its config)
+    corpus: Dict[str, Dict[str, int]] = field(default_factory=dict)        # kind -> maturity -> recipes, now
+    corpus_start: Optional[Dict[str, Dict[str, int]]] = None              # ... when the pass started
 
     # -- feeding ------------------------------------------------------------------------------
     def note(self, line: str) -> None:
@@ -139,6 +150,12 @@ class DashboardState:
         self.slot_request = None
         self.resources.clear()
         self.stop_requested = False
+        self.recipes_consulted.clear()
+        self.recipe_wins.clear()
+        self.learned.clear()
+        config = event.get("config") if isinstance(event.get("config"), dict) else {}
+        self.corpus_dir = str(config["corpus"]) if config.get("corpus") else None
+        self.corpus_start = None
         self.note("run %s started (%s, concurrency %s)" % (self.run_id, event.get("runtime"),
                                                             event.get("concurrency")))
 
@@ -181,6 +198,8 @@ class DashboardState:
             self.note("→ %s (%s lane)" % (event.get("repo"), event.get("lane") or "?"))
         elif kind == "repo.end":
             self._repo_end(event)
+        elif kind == "evolve.promoted":
+            self.note("★ recipes promoted: %s (%s)" % (event.get("recipes"), event.get("tier") or "corpus"))
         elif kind == "run.error":
             self.note("run error: %s" % event.get("error"))
         elif kind == "run.stop_requested":
@@ -223,6 +242,11 @@ class DashboardState:
             self.attempt_statuses[str(status)] += int(n or 0)
         self.sink_reached += int(event.get("attempts_sink_reached") or 0)
         self.canary_at_sink += int(event.get("attempts_canary_at_sink") or 0)
+        for name, target in (("recipes_consulted", self.recipes_consulted), ("recipe_wins", self.recipe_wins),
+                             ("evolution", self.learned)):
+            for key, n in (event.get(name) or {}).items():
+                if isinstance(n, (int, float)):
+                    target[str(key)] += int(n)
         if event.get("satori"):
             self.synced += 1
         repo = event.get("repo")
@@ -233,6 +257,35 @@ class DashboardState:
                                                                       event.get("causal") or 0))
         else:
             self.note("✗ %s %s: %s" % (repo, outcome, str(event.get("reason") or "")[:120]))
+
+    def set_corpus(self, counts: Dict[str, Dict[str, int]]) -> None:
+        """The corpus counts read now (:func:`corpus_counts`); the first ones of a pass are its baseline."""
+        self.corpus = {k: dict(v) for k, v in counts.items()}
+        if self.corpus_start is None and self.run_id:
+            self.corpus_start = {k: dict(v) for k, v in counts.items()}
+
+    def recipe_lines(self) -> List[str]:
+        lines: List[str] = []
+        kinds = [k for k in ("exploit", "fix", "detection") if k in self.corpus] + sorted(
+            k for k in self.corpus if k not in ("exploit", "fix", "detection"))
+        for kind in kinds:
+            by = self.corpus[kind]
+            start = (self.corpus_start or {}).get(kind, {})
+            parts = []
+            for maturity in MATURITIES:
+                n = int(by.get(maturity, 0))
+                delta = n - int(start.get(maturity, 0)) if self.corpus_start is not None else 0
+                parts.append("%s %d%s" % (maturity, n, (" (%+d)" % delta) if delta else ""))
+            lines.append("%-9s %s" % (kind, "  ".join(parts)))
+        if not kinds:
+            lines.append("corpus: no recipes yet" if self.corpus_dir or self.corpus is not None else "corpus: unknown")
+        consulted = sum(self.recipes_consulted.values())
+        lines.append("this pass: %d recipe use(s)%s; won %d exploit(s), %d fix(es)" % (
+            consulted, (" (%s)" % ", ".join("%s %d" % (k, n) for k, n in sorted(self.recipes_consulted.items())))
+            if consulted else "", self.recipe_wins.get("exploit", 0), self.recipe_wins.get("fix", 0)))
+        lines.append("learned: %d candidate(s), %d staged, %d promoted, %d refused" % tuple(
+            self.learned.get(k, 0) for k in ("candidates", "staged", "promoted", "refused")))
+        return lines
 
     # -- derived ------------------------------------------------------------------------------
     def elapsed(self, now: Optional[float] = None) -> float:
@@ -389,6 +442,28 @@ class DashboardState:
                 for a in sorted(self.active, key=lambda a: -float(a.get("elapsed_s") or 0.0))]
 
 
+MATURITIES = ("guidance", "candidate", "stable", "quarantined")
+
+
+def corpus_counts(corpus_dir: Optional[str] = None) -> Dict[str, Dict[str, int]]:
+    """Recipes of a corpus by kind and maturity (the recipe files' own ``kind`` and ``maturity``); ``corpus_dir``
+    ``None`` is the packaged corpus.  Unreadable files are skipped."""
+    root = Path(corpus_dir) if corpus_dir else Path(__file__).resolve().parent.parent / "corpus"
+    out: Dict[str, Dict[str, int]] = {}
+    for path in sorted(root.glob("*-recipes/recipes/*/*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        kind = str(data.get("kind") or path.parts[-4].split("-")[0])
+        maturity = str(data.get("maturity") or "guidance")
+        out.setdefault(kind, {})
+        out[kind][maturity] = out[kind].get(maturity, 0) + 1
+    return out
+
+
 class EventTail:
     """Incremental reader of an ``events.jsonl`` that may not exist yet (only complete lines are parsed)."""
 
@@ -458,6 +533,7 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
         #middle { height: 12; }
         #lanes { width: 78; height: 100%; border: round $primary; }
         #improve { width: 1fr; height: 100%; border: round $warning; padding: 0 1; }
+        #recipes { height: auto; max-height: 8; border: round $success; padding: 0 1; }
         #active { height: 1fr; min-height: 5; border: round $secondary; }
         #activity { height: 1fr; border: round $primary; }
         #help { display: none; layer: overlay; border: thick $accent; background: $panel; padding: 1 2;
@@ -488,6 +564,7 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
             with Horizontal(id="middle"):
                 yield DataTable(id="lanes", show_cursor=False)
                 yield Static("", id="improve")
+            yield Static("", id="recipes")
             yield DataTable(id="active", show_cursor=False)
             yield RichLog(id="activity", max_lines=MAX_ACTIVITY, wrap=False, markup=False)
             yield Static(HELP, id="help")
@@ -502,6 +579,7 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
             active.add_columns("repository", "lane", "phase", "time")
             active.border_title = "Active"
             self.query_one("#improve", Static).border_title = "Where to improve"
+            self.query_one("#recipes", Static).border_title = "Recipes"
             self.query_one("#activity", RichLog).border_title = "Activity"
             if child_argv:
                 self.child = subprocess.Popen(list(child_argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -512,6 +590,19 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
             else:
                 self.state.note("watching %s" % self.state_dir)
             self.set_interval(0.5, self.refresh_view)
+            self.set_interval(30.0, self.refresh_corpus)
+            self.refresh_corpus()
+
+        def refresh_corpus(self) -> None:
+            """Read the corpus the run learns into (its ``--corpus``, else the packaged one) off the UI thread."""
+            def read() -> None:
+                try:
+                    counts = corpus_counts(self.state.corpus_dir)
+                except Exception:  # noqa: BLE001 - the panel keeps its last counts
+                    return
+                self.call_from_thread(self.state.set_corpus, counts)
+
+            threading.Thread(target=read, daemon=True).start()
 
         def _read_child(self) -> None:
             assert self.child is not None and self.child.stdout is not None
@@ -535,6 +626,7 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
             self.query_one("#header", Static).update(self.state.header())
             self.query_one("#summary", Static).update(self.state.summary_line())
             self.query_one("#improve", Static).update("\n".join(self.state.improvement_lines()))
+            self.query_one("#recipes", Static).update("\n".join(self.state.recipe_lines()))
             lanes = self.query_one("#lanes", DataTable)
             lanes.clear()
             for row in self.state.lane_rows():

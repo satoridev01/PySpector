@@ -656,6 +656,10 @@ class AiohttpProject:
 
     def _resolve_dotted(self, mod: ModuleScan, scope: str, parts: List[str], depth: int
                         ) -> List[Tuple[ModuleScan, str, Any]]:
+        # an alias of itself (``node = node.parent`` in a loop) resolves through here alone, past resolve_symbols'
+        # bound: one project's discovery raised RecursionError for 21 findings
+        if depth > 5 or not parts:
+            return []
         head = parts[0]
         if head == "self":
             return self._resolve_self(mod, scope, parts[1:], depth)

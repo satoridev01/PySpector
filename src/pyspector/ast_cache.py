@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
-from ._ast_encode import AstEncoder, Problem, describe_problem, encode_node  # noqa: F401  (AstEncoder re-exported for tests)
+from ._ast_encode import AstEncoder, Problem, describe_problem, encode_node, parse_source  # noqa: F401  (AstEncoder re-exported for tests)
 from ._parallel import parallel_map
 
 # v1 used pickle (security risk); v2 uses JSON + base64;
@@ -322,7 +322,7 @@ class IncrementalAstCache:
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", category=SyntaxWarning)
                 try:
-                    tree = ast.parse(source, filename=str(file_path))
+                    tree = parse_source(source, filename=str(file_path))
                 except SyntaxError:
                     return {}
             lines = source.splitlines(keepends=True)
@@ -492,7 +492,7 @@ class IncrementalAstCache:
     ) -> FileCacheEntry:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=SyntaxWarning)
-            tree = ast.parse(content, filename=str(file_path))  # SyntaxError propagates
+            tree = parse_source(content, filename=str(file_path))  # SyntaxError propagates
 
         full_json, chunks = _build_ast_json_and_chunks(tree, content, old_chunks)
         return FileCacheEntry(

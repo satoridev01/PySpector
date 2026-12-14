@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover
     def runtime_checkable(cls):  # type: ignore[no-redef]
         return cls
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor, InputSpec
 from pyspector.verify.models import AttemptRecord, RequestSpec
 from pyspector.verify.planning import StrategyHint
@@ -240,9 +241,9 @@ def benign_input_value(spec: InputSpec) -> str:
             return value
     name = spec.name.lower()
     if "email" in name:
-        return "pyspector@example.com"
+        return SANDBOX_EMAIL
     if "pass" in name or name in ("pwd", "secret"):
-        return "Pyspector-Pass-1"
+        return SANDBOX_PASSWORD
     if name.endswith("id") or name in ("page", "limit", "offset", "count", "n", "size", "port"):
         return "1"
     if "url" in name or "uri" in name or name in ("next", "redirect", "callback"):
@@ -316,7 +317,7 @@ def static_guard_values(source: str, line: Optional[int], tainted: Optional[str]
     from one.  The tainted input itself is never returned.
     """
     try:
-        tree = ast.parse(source)
+        tree = parse_source(source)
     except (SyntaxError, ValueError):
         return {}
     func: Optional[ast.AST] = None
@@ -449,13 +450,18 @@ def _select_oracle_family(recipe: RequestRecipe, ctx: OperatorContext, params: D
     recipe.oracle_family = _family_param(params, "select-oracle-family")
 
 
-_LOGIN_RE = re.compile(r"(log-?in|sign-?in|authenticate|auth|token|session)", re.I)
 _REGISTER_RE = re.compile(r"(regist|sign-?up|users?/?$|accounts?/?$)", re.I)
 _PLACEHOLDER_RE = re.compile(r"<[^>]+>|\{[^}]+\}|\(\?P<")
 #: Fixed throw-away identity, valid only inside the verification sandbox.
 SANDBOX_USERNAME = "pyspector"
 SANDBOX_EMAIL = "pyspector@example.com"
-SANDBOX_PASSWORD = "Pyspector-Pass-1"
+#: Its password shares nothing with the username or the email: Django's default ``UserAttributeSimilarityValidator``
+#: refused ``Pyspector-Pass-1`` (0.72 similar to ``pyspector``, the limit is 0.7: "The password is too similar to
+#: the first name", Django sign-ups that re-rendered their form), and apps refused a password containing the
+#: username or the email (three repositories).
+#: Lower and upper case, digits and the same symbol as before (a ``.env`` holds it unquoted, a URL as it is); 16
+#: characters as before (a setting's minimum length up to it still takes it, ``start_remedies``).
+SANDBOX_PASSWORD = "Marlin-Vesper-20"
 
 
 #: Last path segments of a registration route, of an explicit login, of a token or session endpoint, and of
@@ -463,7 +469,12 @@ SANDBOX_PASSWORD = "Pyspector-Pass-1"
 _REGISTER_LAST = re.compile(r"regist|sign-?up", re.I)
 _LOGIN_LAST = re.compile(r"^(?:log-?in|sign-?in)$|log-?in|sign-?in", re.I)
 _TOKEN_LAST = re.compile(r"^(?:authenticate|auth|token|tokens|session|sessions|jwt|access-token|access_token)$", re.I)
-_NOT_LOGIN = re.compile(r"log-?out|sign-?out|refresh|reset|forgot|verif|confirm|revoke|password|me$", re.I)
+_NOT_LOGIN = re.compile(r"log-?out|sign-?out|refresh|reset|forgot|verif|confirm|revoke|password|me$|^code$", re.I)
+#: A login word as a path segment of its own (or joined to another by ``-``, ``_``, ``.``), never inside another word:
+#: run43-30d signed in through ``/author/new/``, ``/api/book/authors/``, ``/v1/agent/reauth``, ``/api/drive/oauth/start``
+#: and OAuth callbacks for their "auth" - none of them a login, none of them ever signed in.
+_LOGIN_SEGMENT = re.compile(
+    r"(?:^|[/_.-])(?:log-?in|sign-?in|authenticat(?:e|ion)|auth|tokens?|sessions?)(?=$|[/_.-])", re.I)
 
 
 def _auth_role(path: str) -> Tuple[Optional[str], int]:
@@ -481,9 +492,9 @@ def _auth_role(path: str) -> Tuple[Optional[str], int]:
         return "login", 2
     if re.fullmatch(r"users?|accounts?", last, re.I):
         return "register", 1
-    if _REGISTER_RE.search(path or "") and not _LOGIN_RE.search(path or ""):
+    if _REGISTER_RE.search(path or "") and not _LOGIN_SEGMENT.search(path or ""):
         return "register", 1
-    if _LOGIN_RE.search(path or "") and not _REGISTER_LAST.search(path or ""):
+    if _LOGIN_SEGMENT.search(path or "") and not _REGISTER_LAST.search(path or ""):
         return "login", 1
     return None, 0
 
@@ -506,8 +517,70 @@ def discover_auth_endpoints(app: "AppModel") -> Tuple[Optional["RouteSpec"], Opt
     return login, register
 
 
+def _account_value(spec: InputSpec) -> str:
+    """The value of a field a registration or login route requires under a name of its own (``contrasena``,
+    ``loginName``, ``userId``): a typed value for numbers and flags, else the sandbox password, the same for every
+    such field, so registration and login agree on the account whichever field holds the secret."""
+    match = re.search(r"\b(int|integer|float|number|bool|boolean)\b", (spec.type_hint or "").lower())
+    return _TYPE_VALUES[match.group(1)] if match else SANDBOX_PASSWORD
+
+
+_CREDENTIAL_NAMES = ("username", "user", "login", "name", "uname", "handle")
+
+
+def _credential_value(name: str) -> Optional[str]:
+    """The sandbox account's value for a field named like a credential (its last path segment), else ``None``."""
+    low = name.rsplit("/", 1)[-1].lower()
+    if "pass" in low:
+        return SANDBOX_PASSWORD
+    if "email" in low:
+        return SANDBOX_EMAIL
+    if low in _CREDENTIAL_NAMES:
+        return SANDBOX_USERNAME
+    return None
+
+
+def _template_credentials(template: Dict[str, Any], declared: Sequence[InputSpec]) -> Dict[str, Any]:
+    """The benign body a route's model declares (FastAPI's ``body_template``: valid for every field - an enum or
+    ``Literal`` member, a flag, a number within its bounds, nested objects) carrying the sandbox account: text fields
+    named like credentials get the account's password, email and user name, and each other required text field that
+    holds the generic benign value gets the account value (the same on registration and login); a value the model
+    constrains stays.  Sign-ups of run43-30d's apps answered 422/400 when every required field got the password: a
+    ``role`` the model limits to ``['designer', ...]``, a ``sector`` choice, ``must_reset_password: bool``."""
+    from pyspector.verify.adapters.common import benign_value
+
+    body = copy.deepcopy(template)
+    for spec in declared:
+        parts = [p for p in spec.name.split("/") if p]
+        if not parts:
+            continue
+        holder: Any = body
+        for part in parts[:-1]:
+            holder = holder.get(part) if isinstance(holder, dict) else None
+        if not isinstance(holder, dict):
+            continue                                       # a path the template does not hold as an object
+        key = parts[-1]
+        present = key in holder
+        current = holder.get(key)
+        if present and not isinstance(current, str):
+            continue                                       # a flag, a number, a list, an object: the model's value
+        credential = _credential_value(key)
+        if credential is not None:
+            if present or not re.search(r"\b(bool|boolean|int|integer|float|number|list|object)\b",
+                                        (spec.type_hint or "").lower()):
+                holder[key] = credential
+        elif present and spec.required and current == benign_value(key, spec.type_hint):
+            holder[key] = _account_value(spec)
+    return body
+
+
 def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpec:
-    names = [p.name for p in route.params if p.location in ("json", "form", "body", "query")]
+    declared = [p for p in route.params if p.location in ("json", "form", "body", "query")]
+    template = (getattr(route, "extras", None) or {}).get("body_template")
+    if isinstance(template, dict):
+        return RequestSpec(method="POST", path=route.path, json=_template_credentials(template, declared),
+                           encoding="json")
+    names = [p.name for p in declared]
     fields: Dict[str, str] = {}
     for name in names:
         low = name.lower()
@@ -517,10 +590,20 @@ def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpe
             fields[name] = SANDBOX_EMAIL
         elif low in ("username", "user", "login", "name", "uname", "handle"):
             fields[name] = SANDBOX_USERNAME
-    if not any("pass" in n.lower() for n in fields):
+    for spec in declared:
+        # the other fields the route requires: left out, the app refuses the request as incomplete (FastAPI's 422
+        # "Field required" on contrasena, correo, loginName, userId, nombre in the runs)
+        if spec.required and spec.name not in fields and "/" not in spec.name:
+            fields[spec.name] = _account_value(spec)
+    # a declared body model (FastAPI's Pydantic body) lists every field the route reads: the guesses below are for
+    # routes whose fields do not show, and a model that forbids extra inputs refuses them (422 "extra_forbidden" on
+    # username for a user_id/password login in the runs)
+    declared_model = isinstance((getattr(route, "extras", None) or {}).get("body_template"), dict)
+    if not declared_model and not any("pass" in n.lower() for n in fields):
         fields["password"] = SANDBOX_PASSWORD
-    if not any(n.lower() in ("username", "user", "login", "name", "uname", "handle", "email") or "email" in n.lower()
-               for n in fields):
+    if not declared_model and not any(
+            n.lower() in ("username", "user", "login", "name", "uname", "handle", "email") or "email" in n.lower()
+            for n in fields):
         fields["username"] = SANDBOX_USERNAME
     if registering and not any("email" in n.lower() for n in fields) and any(
             "email" in p.name.lower() for p in route.params):

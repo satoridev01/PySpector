@@ -29,9 +29,11 @@ Two policies, chosen from what the code itself shows (never guessed):
 Redirects are part of the destination: a 302 to ``http://169.254.169.254/`` would defeat the check.
 ``requests`` gets a ``hooks={"response": ...}`` guard that validates every ``Location`` before it is
 followed; ``urllib`` goes through ``_safe_urlopen`` (an opener whose redirect handler validates every
-hop); ``httpx`` never follows redirects unless ``follow_redirects`` is set (then the operator refuses);
-``aiohttp`` has no per-request hook, so its call must already pass ``allow_redirects=False`` or the
-recipe chooses ``redirects="disable"``.
+hop); ``httpx`` never follows redirects unless ``follow_redirects`` is set: a module function that sets it
+(``httpx.get(url, timeout=20, follow_redirects=True)``) becomes ``_public_httpx(timeout=20).get(url,
+follow_redirects=True)``, a client whose request hook validates every hop before it is sent (a client
+object or ``httpx.stream`` that follows redirects is refused); ``aiohttp`` has no per-request hook, so its
+call must already pass ``allow_redirects=False`` or the recipe chooses ``redirects="disable"``.
 
 Injected code is self-contained (stdlib only, imports inside the functions, never ``pyspector``) and
 idempotent (an identical existing definition is reused; a different one with the same name refuses).
@@ -49,7 +51,7 @@ the URL is passed twice, the dangerous argument is not the URL/host, the destina
 literal (only a path/query is tainted: not a destination decision), the call is already guarded, the
 client is a ``requests.Session``/an object whose construction is not visible (session-level redirects,
 hooks, adapters and ``base_url`` are configured elsewhere), ``httpx``/``aiohttp`` clients configured
-with ``base_url``/``follow_redirects``, ``requests`` calls that already pass ``hooks=``, ``urlopen``
+with ``base_url``/``follow_redirects`` (and ``httpx.stream`` following redirects), ``requests`` calls that already pass ``hooks=``, ``urlopen``
 with ``cafile``/``capath``/``cadefault`` or a module that installs a global opener, an allowlist
 constant that is not a literal set of host names, a public-address policy while the function itself
 references loopback/private destinations (its legitimate contract needs them), and an ``aiohttp`` call
@@ -60,8 +62,10 @@ Behavioural notes (also reported in ``Edit.notes``)
     * ``requests`` calls under the public-address policy go through ``_public_http()``: the same
       functions as ``requests.api`` on a session whose urllib3 connections resolve the host once, check
       every address and connect to the checked address (TLS keeps the host name for SNI and certificate
-      verification), so DNS rebinding has no window.  ``urllib``, ``httpx``, ``http.client`` and
-      ``aiohttp`` resolve the host again after the helper's check: a rebinding window remains there.
+      verification), so DNS rebinding has no window.  So do ``httpx`` module functions that follow redirects,
+      through ``_public_httpx()``: each connection is opened to an address resolved and checked at that
+      moment.  Other ``urllib``, ``httpx``, ``http.client`` and ``aiohttp`` calls resolve the host again
+      after the helper's check: a rebinding window remains there.
     * ``requests``/``urllib`` keep following redirects, but only to destinations the policy allows; a
       refused hop raises ``ValueError`` (``requests``) or is not followed (``urllib`` raises ``HTTPError``).
 """
@@ -85,6 +89,14 @@ HELPER_NAME = "_safe_outbound_url"
 GUARD_NAME = "_outbound_redirect_guard"
 URLOPEN_NAME = "_safe_urlopen"
 PINNED_NAME = "_public_http"
+PINNED_HTTPX_NAME = "_public_httpx"
+PINNED_SESSION_NAME = "_public_session"
+#: Factories of ``requests.Session`` subclasses whose instances a request goes through (an app's
+#: ``cloudscraper.create_scraper(delay=100)`` fallback).
+SESSION_FACTORIES = ("cloudscraper.create_scraper",)
+#: Modules of HTTP clients: a call of theirs that fetches the same destination and cannot be guarded is named in a
+#: refusal instead of being left behind a partial fix.
+HTTP_MODULES = ("requests", "httpx", "urllib", "urllib3", "aiohttp", "curl_cffi", "cloudscraper")
 
 DEFAULT_SCHEMES = ("https", "http")
 
@@ -210,9 +222,9 @@ PINNED_SOURCE = r'''def _public_http():
 
     The URL and every redirect target must be http(s) without credentials and resolve only to public addresses
     (not loopback, private, link-local or cloud metadata, reserved or multicast, also inside an IPv6 form); each
-    connection then goes to the very address that was checked, so DNS rebinding cannot swap in an internal one.
-    TLS still verifies the host name.  A refused destination raises ``ValueError``.  The session closes after its
-    request.
+    connection then goes to an address that was checked, so DNS rebinding cannot swap in an internal one, trying
+    them in the resolver's order as requests does when one cannot be reached.  TLS still verifies the host name.
+    A refused destination raises ``ValueError``.  The session closes after its request.
     """
     import ipaddress
     import socket
@@ -222,6 +234,7 @@ PINNED_SOURCE = r'''def _public_http():
     from requests.adapters import HTTPAdapter
     from urllib3.connection import HTTPConnection, HTTPSConnection
     from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.exceptions import ConnectTimeoutError
 
     def public(address):
         ip = ipaddress.ip_address(address.split("%", 1)[0])
@@ -239,7 +252,7 @@ PINNED_SOURCE = r'''def _public_http():
             raise ValueError("outbound host cannot be resolved")
         if not infos or not all(public(str(info[4][0])) for info in infos):
             raise ValueError("outbound host resolves to a non-public address")
-        return str(infos[0][4][0])
+        return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
     def check(url):
         text = str(url)
@@ -255,8 +268,15 @@ PINNED_SOURCE = r'''def _public_http():
 
     def connect(connection, base):
         host = connection._dns_host
-        connection._dns_host = resolve(host, connection.port)
+        addresses = resolve(host, connection.port)
         try:
+            for address in addresses[:-1]:
+                connection._dns_host = address
+                try:
+                    return base._new_conn(connection)
+                except ConnectTimeoutError:        # refused too: the next checked address, as requests does
+                    pass
+            connection._dns_host = addresses[-1]
             return base._new_conn(connection)
         finally:
             connection._dns_host = host
@@ -295,6 +315,152 @@ PINNED_SOURCE = r'''def _public_http():
     session.mount("https://", Adapter())
     return session
 '''
+
+_PIN_CORE = PINNED_SOURCE[PINNED_SOURCE.index("    def public(address):"):
+                          PINNED_SOURCE.index("    class Adapter(HTTPAdapter):")]
+PINNED_SESSION_SOURCE = (r'''def _public_session(session):
+    """``session`` (a ``requests.Session``, such as a cloudscraper scraper) made to reach only public addresses.
+
+    Its own adapters, headers and cookies stay.  Every request URL and redirect target must be http(s) without
+    credentials and resolve only to public addresses (not loopback, private, link-local or cloud metadata, reserved or
+    multicast, also inside an IPv6 form); each connection then goes to an address that was checked, so DNS rebinding
+    cannot swap in an internal one.  A refused destination raises ``ValueError``.
+    """
+    import ipaddress
+    import socket
+    from urllib.parse import urljoin, urlsplit
+
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.exceptions import ConnectTimeoutError
+
+''' + _PIN_CORE + r'''    pools = {"http": type("HttpPool", (HTTPConnectionPool,), {"ConnectionCls": Http}),
+             "https": type("HttpsPool", (HTTPSConnectionPool,), {"ConnectionCls": Https})}
+
+    def pin(adapter):
+        init = adapter.init_poolmanager
+
+        def init_poolmanager(*args, **kwargs):
+            init(*args, **kwargs)
+            adapter.poolmanager.pool_classes_by_scheme = dict(pools)
+
+        adapter.poolmanager.clear()
+        adapter.poolmanager.pool_classes_by_scheme = dict(pools)
+        adapter.init_poolmanager = init_poolmanager
+
+    if not isinstance(session, requests.Session):
+        raise ValueError("outbound client is not a requests session")
+    for adapter in session.adapters.values():
+        if not isinstance(adapter, HTTPAdapter):
+            raise ValueError("outbound adapter cannot be pinned")
+        pin(adapter)
+    send = session.request
+    redirect_target = session.get_redirect_target
+
+    def request(method, url, *args, **kwargs):
+        check(url)
+        return send(method, url, *args, **kwargs)
+
+    def get_redirect_target(response):
+        target = redirect_target(response)
+        if target:
+            check(urljoin(response.url, target))
+        return target
+
+    session.request = request
+    session.get_redirect_target = get_redirect_target
+    return session
+''')
+
+PINNED_HTTPX_SOURCE = r'''def _public_httpx(allowed_hosts=None, schemes=("https", "http"), **options):
+    """An ``httpx.Client`` for one request whose every hop (the URL and each redirect it follows) must pass
+    ``_safe_outbound_url`` before it is sent.
+
+    Without ``allowed_hosts`` each connection is also opened to an address that was resolved and checked at that
+    moment, so DNS rebinding cannot swap in an internal one, trying them in the resolver's order as httpx does when
+    one cannot be reached; TLS still verifies the host name.  ``options`` are the client settings ``httpx.request``
+    passes to its client (``timeout``, ``verify``, ``cookies``, ``proxy``, ``trust_env``).  A refused destination
+    raises ``ValueError``.  The client closes after its request.
+    """
+    import ipaddress
+    import socket
+
+    import httpcore
+    import httpx
+
+    def public(address):
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+        forms = [ip]
+        if ip.version == 6:
+            forms += [x for x in (ip.ipv4_mapped, ip.sixtofour) if x is not None] + list(ip.teredo or ())
+            if ip in ipaddress.ip_network("64:ff9b::/96"):
+                forms.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        return all(x.is_global and not (x.is_multicast or x.is_reserved or x.is_private) for x in forms)
+
+    class Backend(httpcore.SyncBackend):
+        def connect_tcp(self, host, port, **kwargs):
+            try:
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except (OSError, UnicodeError):
+                raise ValueError("outbound host cannot be resolved")
+            addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
+            if not addresses or not all(public(address) for address in addresses):
+                raise ValueError("outbound host resolves to a non-public address")
+            for address in addresses[:-1]:
+                try:
+                    return httpcore.SyncBackend.connect_tcp(self, address, port, **kwargs)
+                except (httpcore.ConnectError, httpcore.ConnectTimeout):    # the next checked address
+                    pass
+            return httpcore.SyncBackend.connect_tcp(self, addresses[-1], port, **kwargs)
+
+    def check(request):
+        _safe_outbound_url(str(request.url), allowed_hosts, schemes)
+
+    class Client(httpx.Client):
+        def request(self, *args, **kwargs):
+            try:
+                return httpx.Client.request(self, *args, **kwargs)
+            finally:
+                self.close()
+
+    client = Client(event_hooks={"request": [check]}, **options)
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    if allowed_hosts is None and hasattr(pool, "_network_backend"):
+        pool._network_backend = Backend()
+    return client
+'''
+
+#: The keyword arguments of the ``httpx`` request functions that ``httpx.request`` passes to the client it builds
+#: (every other one belongs to the request itself).
+_HTTPX_CLIENT_OPTIONS = ("cookies", "proxy", "proxies", "cert", "verify", "timeout", "trust_env")
+
+
+def _plain_args(args: Sequence[cst.Arg]) -> List[cst.Arg]:
+    """``args`` on one line, comma separated (they move into a new call)."""
+    out = [a.with_changes(comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" ")),
+                          whitespace_after_arg=cst.SimpleWhitespace("")) for a in args]
+    if out:
+        out[-1] = out[-1].with_changes(comma=cst.MaybeSentinel.DEFAULT)
+    return out
+
+
+def httpx_client_call(call: cst.Call, verb: str, policy_args: Sequence[Tuple[str, str]]) -> cst.Call:
+    """``httpx.<verb>(url, ..., timeout=t, follow_redirects=True)`` -> ``_public_httpx(<policy>, timeout=t).<verb>(
+    url, ..., follow_redirects=True)``: the client options go to the client, as ``httpx.request`` does."""
+    client_args = [a for a in call.args if a.keyword is not None and a.keyword.value in _HTTPX_CLIENT_OPTIONS]
+    request_args = [a for a in call.args if not any(a is c for c in client_args)]
+    helper = cst.parse_expression("%s(%s)" % (PINNED_HTTPX_NAME, ", ".join("%s=%s" % kv for kv in policy_args)))
+    assert isinstance(helper, cst.Call)
+    helper = helper.with_changes(args=_plain_args(list(helper.args) + client_args))
+    if request_args and client_args and any(call.args[-1] is c for c in client_args):
+        # the last argument moved out: the request's new last argument takes its comma (none, or a trailing one)
+        last = call.args[-1]
+        request_args[-1] = request_args[-1].with_changes(comma=last.comma,
+                                                         whitespace_after_arg=last.whitespace_after_arg)
+    return call.with_changes(func=cst.Attribute(value=helper, attr=cst.Name(verb)), args=request_args)
+
 
 #: The ``requests`` functions and the parameters their extra positional arguments fill (a session method takes
 #: them as keywords: ``Session.get(url, **kwargs)``).
@@ -731,6 +897,69 @@ def _client_binding(parsed: cstutil.ParsedSource, receiver: cst.BaseExpression
     return None, None
 
 
+def _name_uses(scope: cst.CSTNode, name: str) -> List[cst.Name]:
+    found: List[cst.Name] = []
+
+    class _Uses(cst.CSTVisitor):
+        def visit_Name(self, node: cst.Name) -> None:
+            if node.value == name:
+                found.append(node)
+
+    scope.visit(_Uses())
+    return found
+
+
+def _single_call_value(parsed: cstutil.ParsedSource, receiver: cst.BaseExpression
+                       ) -> Optional[Tuple[cst.Name, cst.Call]]:
+    """``(bound name, call)`` when ``receiver`` is a name assigned once, by ``name = <call>``."""
+    if not isinstance(receiver, cst.Name):
+        return None
+    found = _assignments(parsed, receiver, receiver.value)
+    if len(found) != 1:
+        return None
+    node = getattr(found[0], "node", None)
+    if not isinstance(node, cst.Name):
+        return None
+    holder = parsed.parent_of(node)
+    assign = parsed.parent_of(holder) if isinstance(holder, cst.AssignTarget) else None
+    if isinstance(assign, cst.Assign) and len(assign.targets) == 1 and isinstance(assign.value, cst.Call):
+        return node, assign.value
+    return None
+
+
+def _session_binding(parsed: cstutil.ParsedSource, receiver: cst.BaseExpression, at: cst.CSTNode
+                     ) -> Optional[Tuple[str, cst.Call]]:
+    """``(constructor name, constructor call)`` of a requests session built in the function of ``at`` and configured
+    only through its headers: ``requests.Session()`` or a factory of a ``requests.Session`` subclass
+    (``cloudscraper.create_scraper(delay=100)``).  A session also given adapters, proxies, hooks or auth, or passed
+    on, is configured elsewhere: ``None``."""
+    bound = _single_call_value(parsed, receiver)
+    if bound is None:
+        return None
+    target, ctor = bound
+    qname = parsed.imported_name(ctor.func) or ""
+    if not ((qname == "requests.Session" and not ctor.args) or qname in SESSION_FACTORIES):
+        return None
+    function = enclosing_function(parsed, at)
+    if function is None or enclosing_function(parsed, ctor) is not function:
+        return None
+    for use in _name_uses(function, target.value):
+        if use is target:
+            continue
+        parent = parsed.parent_of(use)
+        if not (isinstance(parent, cst.Attribute) and parent.value is use):
+            return None
+        attr = parent.attr.value
+        if attr in _CLIENT_METHODS or attr == "close":
+            continue
+        outer = parsed.parent_of(parent)
+        if attr == "headers" and ((isinstance(outer, cst.Attribute) and outer.attr.value == "update")
+                                  or isinstance(outer, cst.Subscript)):
+            continue
+        return None
+    return qname, ctor
+
+
 def classify_call(parsed: cstutil.ParsedSource, call: cst.Call) -> Optional[_Target]:
     """The supported outbound call ``call`` is, or ``None``."""
     qname = parsed.imported_name(call.func)
@@ -743,6 +972,10 @@ def classify_call(parsed: cstutil.ParsedSource, call: cst.Call) -> Optional[_Tar
         if ctor_name is not None and CLIENT_CONSTRUCTORS[ctor_name] in ("aiohttp", "httpx"):
             index, keyword = _CLIENT_METHODS[func.attr.value]
             return _Target(SinkSpec(CLIENT_CONSTRUCTORS[ctor_name], index, keyword), call, -1, ctor, ctor_name)
+        session = _session_binding(parsed, func.value, call)
+        if session is not None:
+            index, keyword = _CLIENT_METHODS[func.attr.value]
+            return _Target(SinkSpec("pinned-session", index, keyword), call, -1, session[1], session[0])
     return None
 
 
@@ -836,12 +1069,67 @@ class SsrfPolicyOperator(FixOperator):
                 allow = AllowlistInfo(name=allow.name, problem="the allowlist constant is defined after the call "
                                                                "that would use it")
         private = self._private_evidence(parsed, call)
+        companions = self._same_destination(parsed, call, arg)
         return Match(
-            operator=self.id, file=ctx.file, node=call,
+            # a session fix edits the session's constructor, not the request call
+            operator=self.id, file=ctx.file, node=target.ctor if spec.kind == "pinned-session" else call,
             description="%s with an attacker-controlled destination -> destination policy" % (target.qname or spec.kind),
             info={"parsed": parsed, "target": target, "url_pos": pos, "allowlist": allow, "private": private,
-                  "position": position, "encoding": parsed.encoding, "quote": module_quote(parsed)},
+                  "position": position, "encoding": parsed.encoding, "quote": module_quote(parsed),
+                  "companions": companions},
         )
+
+    def _same_destination(self, parsed: cstutil.ParsedSource, call: cst.Call, arg: cst.Arg) -> List[_Target]:
+        """The other fetches of the reported call's destination in its function.  A session this operator pins joins
+        the edit; a call of an HTTP client that cannot be guarded refuses the fix, naming it: a fallback after the
+        guarded call would still fetch the destination (an app's ``requests.get(url)``, then in its
+        ``except`` a ``cloudscraper.create_scraper(delay=100)`` session's ``get(url)``)."""
+        value = arg.value
+        function = enclosing_function(parsed, call)
+        if not isinstance(value, cst.Name) or function is None:
+            return []
+        name = value.value
+        main_line = parsed.span(call).line
+        rebinds: List[int] = []
+        for assignment in _assignments(parsed, value, name):
+            node = getattr(assignment, "node", None)
+            if isinstance(node, cst.CSTNode):
+                try:
+                    rebinds.append(parsed.span(node).line)
+                except Exception:  # noqa: BLE001 - a binding without a position cannot be ordered
+                    pass
+        companions: List[_Target] = []
+        for other, span in parsed.calls():
+            if other is call or enclosing_function(parsed, other) is not function:
+                continue
+            func = other.func
+            verb = func.attr.value if isinstance(func, cst.Attribute) else None
+            qname = parsed.imported_name(func) or ""
+            if verb not in _CLIENT_METHODS and qname not in MODULE_FUNCTIONS:
+                continue
+            target = classify_call(parsed, other)
+            if target is not None:
+                index, keyword = target.spec.index, target.spec.keyword
+            else:
+                known = MODULE_FUNCTIONS.get(qname)
+                index, keyword = (known.index, known.keyword) if known is not None else _CLIENT_METHODS[verb or "get"]
+            found = _find_url_arg(other, SinkSpec("any", index, keyword))
+            if found is None or not isinstance(found[1].value, cst.Name) or found[1].value.value != name:
+                continue
+            low, high = sorted((main_line, span.line))
+            if any(low < line <= high for line in rebinds):
+                continue                                    # the name holds another value by then
+            if target is not None:
+                if target.spec.kind == "pinned-session":
+                    companions.append(target)
+                continue                                    # a supported client call is a finding of its own
+            receiver = _single_call_value(parsed, func.value) if isinstance(func, cst.Attribute) else None
+            built_by = parsed.imported_name(receiver[1].func) if receiver is not None else None
+            client = next((n for n in (qname, built_by) if n and n.split(".")[0] in HTTP_MODULES), None)
+            if client:
+                raise NoSafeFix("the same destination is also fetched by %s at line %d, which cannot be guarded"
+                                % (client, span.line), self.id)
+        return companions
 
     # -- location ---------------------------------------------------------------------------
     def _locate(self, ctx: MatchContext, line: int, col: Optional[int], end_line: Optional[int],
@@ -891,8 +1179,12 @@ class SsrfPolicyOperator(FixOperator):
         if spec.kind == "httpx":
             follow = kws.get("follow_redirects")
             if follow is not None and not _literal_false(follow[1]):
-                raise NoSafeFix("httpx follows redirects here (follow_redirects is set): a hop cannot be "
-                                "validated per request", self.id)
+                if target.ctor is not None:
+                    raise NoSafeFix("the httpx client call follows redirects (follow_redirects is set): the "
+                                    "client's hops cannot be validated per request", self.id)
+                if target.qname == "httpx.stream":
+                    raise NoSafeFix("httpx.stream follows redirects here (follow_redirects is set): its response "
+                                    "context cannot be wrapped by a validating client", self.id)
             if target.ctor is not None:
                 ckws = cstutil.keyword_args(target.ctor)
                 if cstutil.has_star_args(target.ctor):
@@ -950,7 +1242,11 @@ class SsrfPolicyOperator(FixOperator):
         policy_args, policy_note = self._policy(info, params, schemes, quote, encoding)
         suffix = "".join(", %s=%s" % kv for kv in policy_args)
         public_policy = not any(key == "allowed_hosts" for key, _value in policy_args)
-        pin = spec.kind == "requests" and public_policy
+        kws = cstutil.keyword_args(call)
+        follow = kws.get("follow_redirects")
+        httpx_follows = spec.kind == "httpx" and follow is not None and not _literal_false(follow[1])
+        httpx_client = httpx_follows and target.ctor is None and redirects != "disable"
+        pin = (spec.kind == "requests" or httpx_client) and public_policy
         notes: List[str] = [policy_note, "a refused destination raises ValueError before any connection is made"]
         if pin:
             notes.append("every connection (redirect hops included) goes to the address that was checked: the "
@@ -959,11 +1255,16 @@ class SsrfPolicyOperator(FixOperator):
             notes.append("the host is resolved by the helper and again by the HTTP library: no address "
                          "pinning, a DNS-rebinding window remains")
         helpers: List[str] = []
-        kws = cstutil.keyword_args(call)
         args = list(call.args)
         pos = info["url_pos"]
+        sessions = ([target] if spec.kind == "pinned-session" else []) + list(info.get("companions") or [])
+        if sessions and not public_policy:
+            raise NoSafeFix("the destination is fetched through a session, which only the public-address policy pins: "
+                            "the allowlist cannot be applied to it", self.id)
 
-        if spec.kind == "urllib":
+        if spec.kind == "pinned-session":
+            new_call = call                       # the request stays; its session is pinned below
+        elif spec.kind == "urllib":
             extra = list(policy_args)
             if redirects == "disable":
                 extra.append(("follow_redirects", "False"))
@@ -974,6 +1275,12 @@ class SsrfPolicyOperator(FixOperator):
             for key, text in extra:
                 new_call = new_call.with_changes(args=append_keyword(new_call, key, cst.parse_expression(text)))
             helpers = [URLOPEN_SOURCE, HELPER_SOURCE]
+        elif httpx_client:
+            # httpx follows redirects here: a client whose request hook checks every hop before it is sent
+            verb = (target.qname or "").rsplit(".", 1)[-1]
+            new_call = httpx_client_call(call, verb, policy_args)
+            helpers = [PINNED_HTTPX_SOURCE, HELPER_SOURCE]
+            notes.append("redirects are still followed; every hop is validated by a request hook before it is sent")
         elif pin:
             # a session whose every connection (redirect hops included) is checked and pinned: nothing else to add
             verb = (target.qname or "").rsplit(".", 1)[-1]
@@ -1045,15 +1352,45 @@ class SsrfPolicyOperator(FixOperator):
                     raise NoSafeFix("aiohttp has no per-request redirect hook: the call follows redirects, so "
                                     "pass allow_redirects=False or use redirects='disable'", self.id)
             elif spec.kind == "httpx":
-                notes.append("httpx does not follow redirects unless follow_redirects is set")
+                if httpx_follows:          # redirects="disable"
+                    args2 = list(new_call.args)
+                    args2[follow[0]] = args2[follow[0]].with_changes(value=cst.Name("False"))
+                    new_call = new_call.with_changes(args=args2)
+                    notes.append("redirects are not followed (follow_redirects=False); a 3xx is returned as is")
+                else:
+                    notes.append("httpx does not follow redirects unless follow_redirects is set")
 
-        module = cstutil.replace_node(parsed.module, call, new_call)
+        pairs: List[Tuple[cst.CSTNode, cst.CSTNode]] = [(call, new_call)]
+        for session in sessions:
+            if session.ctor is None or any(old is session.ctor for old, _new in pairs):
+                continue
+            old, new, source, note = self._pin_session(parsed, session)
+            pairs.append((old, new))
+            helpers.append(source)
+            notes.append(note)
+        module = cstutil.replace_nodes(parsed.module, pairs)
         try:
-            for source in helpers:
+            for source in dict.fromkeys(helpers):
                 module = cstutil.add_module_function(module, source.replace("\n", parsed.module.default_newline))
         except cstutil.ImportConflict as exc:
             raise NoSafeFix(str(exc), self.id)
         return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)
+
+    @staticmethod
+    def _pin_session(parsed: cstutil.ParsedSource, session: _Target
+                     ) -> Tuple[cst.CSTNode, cst.CSTNode, str, str]:
+        """``(constructor, its replacement, helper source, note)``: ``requests.Session()`` becomes ``_public_http()``
+        (a pinned session, its headers still apply); a factory's session is wrapped by ``_public_session``."""
+        ctor = session.ctor
+        assert ctor is not None
+        line = parsed.span(ctor).line
+        if session.qname == "requests.Session":
+            return (ctor, cst.parse_expression("%s()" % PINNED_NAME), PINNED_SOURCE,
+                    "the session built at line %d is a pinned session (%s); its header updates still apply"
+                    % (line, PINNED_NAME))
+        return (ctor, cst.Call(func=cst.Name(PINNED_SESSION_NAME), args=[cst.Arg(value=ctor)]), PINNED_SESSION_SOURCE,
+                "the %s session built at line %d is pinned by %s: its adapters, headers and cookies stay, every "
+                "request and redirect hop goes to a checked public address" % (session.qname, line, PINNED_SESSION_NAME))
 
     def _policy(self, info: Dict[str, Any], params: Dict[str, Any], schemes: List[str], quote: str,
                 encoding: str) -> Tuple[List[Tuple[str, str]], str]:
@@ -1106,7 +1443,8 @@ class SsrfPolicyOperator(FixOperator):
         after = _unguarded_calls(new_parsed)
         if after >= before:
             problems.append("the number of unguarded outbound calls did not decrease (%d -> %d)" % (before, after))
-        if not any(cstutil.module_binds(new_parsed.module, name) for name in (HELPER_NAME, PINNED_NAME)):
+        if not any(cstutil.module_binds(new_parsed.module, name) for name in (HELPER_NAME, PINNED_NAME,
+                                                                              PINNED_HTTPX_NAME, PINNED_SESSION_NAME)):
             problems.append("no destination policy helper (%s or %s) is defined in the module" % (
                 HELPER_NAME, PINNED_NAME))
         return problems

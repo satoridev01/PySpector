@@ -5,8 +5,8 @@ The engine already retries ``No module named 'x'`` with x's curated distribution
 repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` fixes, each tried at most once:
 
 * **read-only directory** - the app creates or writes a directory under the project at startup
-  (``Read-only file system: '/app/blobs'``): the directory becomes writable (an empty tmpfs when the project has no
-  files there, a seeded copy when it has);
+  (``Read-only file system: '/app/blobs'``, ``PermissionError: [Errno 13] Permission denied: 'data/snapshots'``):
+  the directory becomes writable (an empty tmpfs when the project has no files there, a seeded copy when it has);
 * **an absolute directory the app writes** (``Read-only file system: '/data'``): an empty tmpfs is mounted there,
   never over a system or sandbox location;
 * **a newer interpreter** - the app imports a name the standard library gained later (``cannot import name
@@ -42,19 +42,23 @@ runs unchanged.  Python 3.9 compatible.
 from __future__ import annotations
 
 import ast
+import json
 import posixpath
 import re
 import secrets
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratch_dir
 
 #: The only system packages a remedy may add (Debian names, installed with apt at image build time).
 BUILD_TOOLS = ("build-essential",)
 
-_READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
+#: the project tree is read-only in the sandbox, or not writable by the app's user (an app that creates
+#: ``data/snapshots`` at import: ``PermissionError: [Errno 13] Permission denied: 'data/snapshots'``)
+_UNWRITABLE = r"(?:Read-only file system|PermissionError: \[Errno 13\] Permission denied)"
+_READ_ONLY = re.compile(_UNWRITABLE + r": '/app/([^'\n]+)'")
 _SUGGESTED_INSTALL = re.compile(r"pip3? install ((?:[A-Za-z0-9][A-Za-z0-9_.\-]*(?:\[[A-Za-z0-9_,\-]+\])?"
                                 r"(?:[<>=!~]=?[A-Za-z0-9_.*]+)? ?){1,8})")
 _DIST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*(?:\[[A-Za-z0-9_,\-]+\])?(?:[<>=!~]=?[A-Za-z0-9_.*]+)?$")
@@ -68,6 +72,26 @@ _SYS_PATH_LINE = re.compile(r"^SYS_PATH = (\[.*\])$", re.M)
 _LIBPQ = re.compile(r"libpq library not found|no pq wrapper available|libpq\.so\.5: cannot open")
 _GRAPHICS_LIBS = ("libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1")
 _MISSING_SHARED = re.compile(r"lib(?:GL|xcb|gthread-2\.0|glib-2\.0|SM|Xext|Xrender)\.so[.\d]*: cannot open shared object file")
+#: A runtime library the loader names, which a binary wheel (or a build of it cached from an image that had the
+#: library) links against and the slim images do not install, -> the Debian package shipping it: as run43-30d's
+#: repositories needed them (lightgbm ``libgomp.so.1``, mysqlclient's ``MySQLdb`` ``libmariadb.so.3``, pyodbc
+#: ``libodbc.so.2``, rasterio ``libexpat.so.1``, cairocffi ``libcairo.so.2``, tkinter ``libtk8.6.so``, ``libpulse.so.0``,
+#: ``libEGL.so.1``).
+_RUNTIME_LIBRARIES = {
+    "libmariadb.so.3": "libmariadb3", "libgomp.so.1": "libgomp1", "libodbc.so.2": "libodbc2",
+    "libexpat.so.1": "libexpat1", "libcairo.so.2": "libcairo2", "libtk8.6.so": "libtk8.6",
+    "libpulse.so.0": "libpulse0", "libEGL.so.1": "libegl1",
+}
+_SHARED_OBJECT = re.compile(r"([\w.+-]+\.so(?:\.[\d.]+)?): cannot open shared object file")
+#: a native library a module looks up itself and names in its own error, and the packages that provide it: sounddevice
+#: imports PortAudio at import time (22 repositories of run43-30d in a week: ``OSError: PortAudio library not
+#: found``); WeasyPrint loads GObject first among Pango's libraries (9: ``cannot load library 'libgobject-2.0-0'``),
+#: which libpango-1.0-0 and libpangoft2-1.0-0 bring - with them it imports and renders a PDF in
+#: python:3.12-slim-bookworm
+_LIBRARY_MESSAGES = (
+    (re.compile(r"PortAudio library not found"), ("libportaudio2",)),
+    (re.compile(r"cannot load library 'libgobject-2\.0-0'"), ("libpango-1.0-0", "libpangoft2-1.0-0")),
+)
 _CLIENT_HEADERS = (
     (re.compile(r"pg_config executable not found|pg_config is required|libpq-fe\.h: No such file"), ("libpq-dev",),
      "psycopg2"),
@@ -76,7 +100,7 @@ _CLIENT_HEADERS = (
     (re.compile(r"Failed building wheel for python-ldap|lber\.h: No such file|ldap\.h: No such file|sasl/sasl\.h: No "
                 r"such file|\(python-ldap\)"), ("libldap-dev", "libsasl2-dev"), "python-ldap"),
 )
-_READ_ONLY_REL = re.compile(r"Read-only file system: '((?![/~])[^'\n]+)'")
+_READ_ONLY_REL = re.compile(_UNWRITABLE + r": '((?![/~])[^'\n]+)'")
 _READ_ONLY_ABS = re.compile(r"Read-only file system: '(/(?!app/)[^'\n]+)'")
 #: The app needs a newer interpreter: a name its standard library gained later (``glob.translate`` is 3.13).
 _NEWER_STDLIB = re.compile(r"(?:cannot import name '\w+' from '[\w.]+'|module '[\w.]+' has no attribute '\w+')"
@@ -85,6 +109,22 @@ _BUILD_TOOLS = re.compile(
     r"Failed to build installable wheels|Failed building wheel for|command '(?:[\w./-]*/)?(?:gcc|cc|g\+\+|c\+\+)' "
     r"failed|(?:gcc|cc|g\+\+): (?:not found|No such file)|unable to execute '(?:gcc|cc)'|Python\.h: No such file|"
     r"error: command '[^']*(?:gcc|cc)' failed|You need a C compiler|Microsoft Visual C\+\+ .* is required")
+#: pip installs a requirement the project declares from a Git repository (``git+https://...``) and the image has no
+#: git (three repositories in a day)
+_NO_GIT = re.compile(r"No such file or directory: 'git' while executing command git")
+#: GitPython, imported by the app, finds no git executable when it loads ("ImportError: Bad git executable." or "...:
+#: Failed to initialize: Bad git executable."; 6 repositories of run43-30d in four days)
+_GITPYTHON_NO_GIT = re.compile(r"ImportError: (?:Failed to initialize: )?Bad git executable\.")
+#: pip has no distribution of a requirement for the sandbox's platform, once the index retry is spent: Windows-only
+#: pywin32 that requirements files list without a platform marker (three repositories: ``pywin32>=306``, imported
+#: inside the functions that run on Windows) stopped the whole dependency install
+_NO_DISTRIBUTION = re.compile(r"Could not find a version that satisfies the requirement ([A-Za-z0-9][A-Za-z0-9._-]*)"
+                              r"[^\n]*\(from versions: none\)")
+#: a work image the sandbox had just built was gone when the next build or the run needed it: "failed to resolve
+#: source metadata for docker.io/library/pyspector-verify:...: pull access denied", "Unable to find image
+#: 'pyspector-probe:...' locally" - eight repositories in two days
+_WORK_IMAGE_GONE = re.compile(r"(?:failed to resolve source metadata for docker\.io/library/|Unable to find image ')"
+                              r"pyspector-(?:verify|probe):")
 _INDEX_HICCUP = re.compile(
     r"\(from versions: none\)|ReadTimeoutError|ConnectTimeoutError|Connection reset by peer|"
     r"Temporary failure in name resolution|Max retries exceeded with url|IncompleteRead")
@@ -92,8 +132,12 @@ _INDEX_HICCUP = re.compile(
 
 _NOT_INSTALLED = re.compile(r"PackageNotFoundError: No package metadata was found for|No module named '[\w.]+\._?version'")
 _SECRET_NAME = re.compile(r"\b([A-Z][A-Z0-9_]{1,60}(?:SECRET|_KEY|TOKEN|SALT|PASSWORD)[A-Z0-9_]{0,30})\b")
-_SECRET_REFUSAL = re.compile(r"weak|insecure|default|not set|must be set|missing|required|KeyError|is empty|too short",
-                             re.I)
+_SECRET_REFUSAL = re.compile(r"weak|insecure|default|not set|must be set|missing|required|KeyError|is empty|too short|"
+                             r"no puede estar vacia|falta o usa el valor por defecto", re.I)
+#: Where a secret the app reads from a file (``SECRET_KEY_FILE``) is written in the project copy.
+_SECRET_FILES = "/app/.pyspector-secrets/"
+#: The message of an exception the app stops with (``RuntimeError: DJANGO_SECRET_KEY es la de ejemplo ...``).
+_FINAL_EXCEPTION = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?:Error|Exception)\b: ([^\n]+)$", re.M)
 _PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg")
 #: Settings a remedy never invents a value for (credentials of real services are not ours to make up).
 _NOT_OURS = re.compile(r"AWS|GITHUB|STRIPE|SLACK|TWILIO|SENDGRID|OPENAI|ANTHROPIC|GOOGLE|AZURE|GCP|API_KEY")
@@ -153,31 +197,41 @@ _AT_LEAST = re.compile(r"\b([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|/|(?i:and|or|y|e|und|
                        r"(?i:must|should|needs to|has to|debe|deben|deve|devem|muss|müssen|doit|doivent)\b[^\n]{0,60}?"
                        r"(?i:at least|al menos|pelo menos|mindestens|au moins|a minimum of)\s+(\d{1,4})\s*"
                        r"(?i:characters|chars|caracteres|zeichen|caract\u00e8res|bytes|letters)")
+#: The same minimum written in Chinese (``CONSOLE_PIN 至少需要 6 个字符``).
+_AT_LEAST_ZH = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s*至少需要\s*(\d{1,4})\s*个字符")
 #: A setting limited to listed values (``BRIDGE_ENV must be one of ['development', 'production']``).
-_ONE_OF = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80})\s+(?i:must be one of|should be one of|must be either|has to be "
-                     r"one of|debe ser uno de)\s*:?\s*(\[[^\]\n]{1,400}\]|\([^)\n]{1,400}\)|\{[^}\n]{1,400}\}|"
-                     r"(?:['\"][^'\"\n]{1,60}['\"]\s*(?:,|or|\|)?\s*){2,})")
+_ONE_OF = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80}) must be one of (\[[^\]\n]{1,400}\])")
 #: Values a sandbox prefers among the allowed ones (never a production mode it cannot satisfy).
-_SANDBOX_CHOICES = ("development", "dev", "local", "test", "testing", "debug")
+_SANDBOX_CHOICES = ("development", "local", "test")
 #: A key that must be (URL-safe) Base64: it gets 32 random bytes in that form.
-_BASE64_KEY = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80})\s+(?i:must be|should be|is not)\s+(?i:a\s+)?(?i:valid\s+)?"
-                         r"(?:\d{1,3}[- ]?(?i:byte|bit)s?\s+)?(?i:url-?safe\s+)?(?i:base-?64)")
-#: An instruction to add settings to the environment (``add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env``).
-_ADD_TO_ENV = re.compile(r"\b(?i:add|set|define|provide|configure)\s+((?:[A-Z][A-Z0-9_]{2,80})(?:\s*(?:,|and|or)\s*"
-                         r"[A-Z][A-Z0-9_]{2,80})*)\s+(?i:to|in|into)\s+(?i:the\s+)?(?i:\.env|environment|env)\b")
+_BASE64_KEY = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,80}) must be URL-safe Base64")
 _FERNET = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\s+(?i:must be|should be|is not|isn't|debe ser|n'est pas)\b[^\n]{0,40}?"
                      r"(?i:fernet)")
 #: An imperative naming the setting: ``Set RESEARCH_DATABASE_URL``, ``Set SESSION_SECRET to at least 32 ...``.
 _SET_IMPERATIVE = re.compile(r"(?:^|[:\"'(]\s*|\.\s+)Set ([A-Z][A-Z0-9_]{2,80})\b(?!\w)", re.M)
+#: An SDK naming the variables it reads, either one enough - OpenAI's client at import: "Missing credentials. Please pass
+#: an `api_key`, `workload_identity`, `admin_api_key`, or set the `OPENAI_API_KEY` or `OPENAI_ADMIN_KEY` environment
+#: variable." (four repositories): the first is set.  And "AI_PROVIDER=openai requires OPENAI_API_KEY to be set".
+_SET_EITHER = re.compile(r"\bset the [`'\"]?([A-Z][A-Z0-9_]{2,80})[`'\"]? or [`'\"]?[A-Z][A-Z0-9_]{2,80}[`'\"]? "
+                         r"(?:environment|env) var")
+_REQUIRES_SET = re.compile(r"\brequires ([A-Z][A-Z0-9_]{2,80}) to be set\b")
 _NOT_SET = re.compile(
     r"(?:setting|set|provide|define|export) (?:the )?[`'\"]?([A-Z][A-Z0-9_]{2,80})[`'\"]? (?:environment|env) "
     r"var(?:iable)?|"
-    r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
+    r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\b\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
     r"\b([A-Z][A-Z0-9_]{2,80})['\"`]?\s+(?:(?:environment |env )?var(?:iable)?\s+)?(?:is not set|must be set|is "
     r"required|is missing|not set|not found in (?:the )?environment|is undefined|ist nicht gesetzt|nicht gesetzt|"
-    r"fehlt|no est[aá] definid[ao]|no definid[ao]|n'est pas d[ée]finie|non d[ée]finie|n[aã]o (?:est[aá] )?definid[ao]|"
+    r"fehlt|no est[aá] definid[ao]|no definid[ao]|n'est pas d[ée]finie|non d[ée]finie|manquante|"
+    r"ortam de[gğ]i[sş]keni zorunlu|n[aã]o (?:est[aá] )?definid[ao]|"
     r"未设置|未配置|が設定されていません)|(?:Umgebungsvariable|variable de entorno|variable d'environnement|"
     r"vari[aá]vel de ambiente|环境变量)\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})", re.I)
+#: "JWT_SECRET is not configured", "FERNET_KEY environment variable is not configured.": a setting the app requires;
+#: only a variable's name (with an underscore) - "LLM is not configured" names a feature of the app, not a setting.
+_NOT_CONFIGURED = re.compile(r"\b([A-Z][A-Z0-9]*_[A-Z0-9_]{1,80})['\"`]?\s+(?:(?:environment |env )?var(?:iable)?\s+)?"
+                             r"is not configured\b")
+#: python-decouple's ``config('NAME')`` without a default (two repositories): ``UndefinedValueError: DEBUG not
+#: found. Declare it as envvar or define a default value.``
+_DECOUPLE_UNDEFINED = re.compile(r"\b([A-Z][A-Z0-9_]{1,80}) not found\. Declare it as envvar or define a default value")
 _APP_FRAME = re.compile(r'File "/app/([^"]+)", line (\d+)')
 _LINE_ENV = re.compile(r"""(?:environ\.get|getenv|environ\[|env\.\w+|env)\s*\(?\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]""")
 _SUBSCRIPT_ENV = re.compile(r"""os\.environ\[\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]\s*\]""")
@@ -223,7 +277,8 @@ def _env_prefix(root: Optional[Path], limit: int = 400) -> str:
     return prefixes.pop() if len(prefixes) == 1 else ""
 
 
-def _template_values(root: Optional[Path], workdir: str) -> Dict[str, str]:
+def _template_values(root: Optional[Path], workdir: str, raw: bool = False) -> Dict[str, str]:
+    """The values the project's ``.env`` templates give; ``raw``: as written, placeholders included."""
     from pyspector.verify.services import _read_env_file
 
     out: Dict[str, str] = {}
@@ -236,8 +291,8 @@ def _template_values(root: Optional[Path], workdir: str) -> Dict[str, str]:
         for name in (".env.example", ".env.sample", ".env.template", "env.example", ".env.dist", "example.env"):
             for key, value in _read_env_file(base / name).items():
                 value = value.strip().strip("'\"")
-                if key not in out and not _PLACEHOLDER.search(value) and "://localhost" not in value \
-                        and "://127.0.0.1" not in value and "${" not in value:
+                if key not in out and (raw or (not _PLACEHOLDER.search(value) and "://localhost" not in value
+                                               and "://127.0.0.1" not in value and "${" not in value)):
                     out[key] = value
     return out
 
@@ -257,6 +312,8 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
         return "[]"
     if lowered.startswith(("dict", "mapping")):
         return "{}"
+    if "FERNET" in upper:
+        return fernet_key(name)                          # cryptography refuses anything but a Fernet key
     if lowered.startswith("bool") or re.search(r"^(?:DEBUG|TESTING)$|^(?:ENABLE|USE|IS|ALLOW|DISABLE)_|_(?:ENABLED|"
                                                r"DEBUG|ON|FLAG)$", upper):
         return "False" if literal else "false"
@@ -279,6 +336,8 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
         return "localhost"
     if re.search(r"_(?:PATH|DIR|DIRECTORY|FOLDER|FILE|ROOT)$", upper):
         return "/tmp/pyspector"
+    if re.search(r"(?:^|_)TIMEZONE$", upper):
+        return "UTC"                                    # a time zone every zone database knows
     if _NOT_OURS.search(upper):
         return _THIRD_PARTY_VALUE
     from pyspector.verify.seed_accounts import account_value
@@ -358,6 +417,8 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
     for names, minimum in _AT_LEAST.findall(text):
         for name in re.findall(r"[A-Z][A-Z0-9_]{2,80}", names):
             overrides[name] = long_value(int(minimum), name)
+    for name, minimum in _AT_LEAST_ZH.findall(text):
+        overrides[name] = long_value(int(minimum), name)
     for name in _FERNET.findall(text):
         overrides[name] = fernet_key(name)
     prefix_for_fields = None
@@ -375,12 +436,29 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             prefix_for_fields = _env_prefix(root) if prefix_for_fields is None else prefix_for_fields
             name = (prefix_for_fields + name).upper()
         overrides[name] = fernet_key(name)
-    for names in _ADD_TO_ENV.findall(text):
-        for name in re.findall(r"[A-Z][A-Z0-9_]{2,80}", names):
-            found.setdefault(name, (False, None))
+    for names in _NAME_LIST.findall(text):
+        listed = re.findall(r"[A-Z][A-Z0-9_]{2,80}", names)
+        if any("_" in n for n in listed):              # a list of settings, not of words
+            for name in listed:
+                found.setdefault(name, (False, None))
+    for name in _PROBLEM_LINE.findall(text):
+        found.setdefault(name, (False, None))
+    for name in _DECOUPLE_UNDEFINED.findall(text):
+        found.setdefault(name, (False, None))
+    if _STILL_EXAMPLE.search(text):
+        from pyspector.verify.seed_accounts import SERVICE_CREDENTIAL
+
+        for name in _STILL_EXAMPLE.findall(text):
+            # a fresh secret; never another service's credential (it must match that service) nor a third party's
+            if _SECRET_NAME.fullmatch(name) and not _NOT_OURS.search(name) and not SERVICE_CREDENTIAL.search(name):
+                overrides[name] = secrets.token_hex(32)
     for name in _SET_IMPERATIVE.findall(text):
         if name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
             found.setdefault(name, (False, None))
+    for name in _NOT_CONFIGURED.findall(text):
+        found.setdefault(name, (False, None))
+    for name in _SET_EITHER.findall(text) + _REQUIRES_SET.findall(text):
+        found.setdefault(name, (False, None))
     for match in _NOT_SET.finditer(text):
         name = next((g for g in match.groups() if g), None)
         if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
@@ -416,11 +494,21 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             found[name] = (False, "=" + default)          # an explicit value (see test_value)
     for name, value in overrides.items():
         found[name] = (False, "=!" + value)               # replaces a value already set
-    return [(name, literal, kind) for name, (literal, kind) in found.items()]
+    from pyspector.verify.services import SANDBOX_OWNED
+
+    # the sandbox sets these itself (the interpreter's PATH, the port to listen on): never a setting the app lacks
+    return [(name, literal, kind) for name, (literal, kind) in found.items() if name not in SANDBOX_OWNED]
+
+
+#: python-decouple's ``config('X')`` / ``config('X', cast=Csv())`` without a default, in a module that imports it
+_DECOUPLE_IMPORT = re.compile(r"^\s*(?:from\s+decouple\s+import\b|import\s+decouple\b)", re.M)
+_DECOUPLE_REQUIRED = re.compile(r"""\bconfig\(\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]\s*"""
+                                r"""(?:,\s*cast\s*=\s*[\w.]+(?:\(\s*\))?\s*)?\)""")
 
 
 def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
-    """``os.environ["X"]`` reads without a default: each one stops the app when X is not set."""
+    """``os.environ["X"]`` reads without a default, and python-decouple's ``config('X')`` without one: each stops the
+    app when X is not set, one at a time (one app ran out of start attempts on its fourth ``UndefinedValueError``)."""
     if root is None:
         return []
     from pyspector.verify.adapters.common import iter_python_files
@@ -431,10 +519,15 @@ def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for name in _SUBSCRIPT_ENV.findall(text):
+        found = list(_SUBSCRIPT_ENV.findall(text))
+        if _DECOUPLE_IMPORT.search(text):
+            found += _DECOUPLE_REQUIRED.findall(text)
+        for name in found:
             if name not in names:
                 names.append(name)
-    return names
+    from pyspector.verify.services import SANDBOX_OWNED
+
+    return [name for name in names if name not in SANDBOX_OWNED]       # set by the sandbox itself
 
 
 def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
@@ -449,6 +542,7 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
     database_url = launch.env.get("DATABASE_URL")
     from pyspector.verify.seed_accounts import account_value
 
+    services: Set[str] = set()                  # reaches a service the sandbox starts: not there while the image builds
     for name, literal, kind in missing[:MAX_ENV_NAMES]:
         account = account_value(name) if not literal and not str(kind or "").startswith("=") else None
         # a seeded account's settings sign in with the sandbox's login, whatever the template suggests
@@ -457,6 +551,7 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             # another spelling of the database the sandbox started (a sync driver for *_SYNC)
             value = re.sub(r"\+(?:asyncpg|aiosqlite|aiomysql|asyncmy|psycopg_async)", "", database_url) \
                 if "SYNC" in name.upper() else database_url
+            services.add(name)
         env[name] = value if value is not None else test_value(name, kind, literal)
         named.append(name)
     for name in _required_reads(root):
@@ -464,14 +559,23 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             break
         if name not in env:
             env[name] = templates.get(name) or test_value(name)
-    return (replace(launch, env=env), "missing-env",
+    # the app's settings load in its build-time setup too (Django's migrate): it needs the same values there
+    added = {k: v for k, v in env.items() if k not in launch.env and k not in services}
+    return (replace(launch, env=env, setup_env={**launch.setup_env, **added}), "missing-env",
             "start: the app requires %s; set test values" % ", ".join(sorted(named)))
 
 
+#: A startup message that ends by listing the settings it lacks, in whatever language it is written
+#: ("Fehlende Pflicht-Umgebungsvariablen: APP_TIMEZONE, STORAGE_BUCKET"): setting names after the last colon.
+_NAME_LIST = re.compile(r":[ \t]*([A-Z][A-Z0-9_]{2,80}(?:[ \t]*,[ \t]*[A-Z][A-Z0-9_]{2,80})+)[ \t]*\.?[ \t]*$", re.M)
+#: One problem per line that names the setting ("- PROJECT_NAME: Field required", "- SECRET_KEY is missing ...").
+_PROBLEM_LINE = re.compile(r"^[ \t]*-[ \t]*([A-Z][A-Z0-9_]{2,80})(?::[ \t]*Field required\b|[ \t]+is missing\b)", re.M)
+#: A secret the app refuses as the example's ("SECRET_KEY is missing or still set to the example value"): it gets a
+#: fresh one even when a template gave it.
+_STILL_EXAMPLE = re.compile(r"\b([A-Z][A-Z0-9_]{2,80})\b[^\n]{0,60}?\bstill set to the example value")
 #: An instruction to put settings in the app's ``.env`` (``add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env``): some
 #: apps read such settings only from that file, never from the environment.
-_TO_DOTENV = re.compile(r"\b(?i:add|set|define|put|provide|configure)\s+([A-Z][A-Z0-9_]{2,80}(?:\s*(?:,|and|or)\s*"
-                        r"[A-Z][A-Z0-9_]{2,80})*)\s+(?i:to|in|into)\s+(?i:the\s+|your\s+)?\.env(?!\w|\.\w)")
+_TO_DOTENV = re.compile(r"\badd ([A-Z][A-Z0-9_]{2,80}(?: and [A-Z][A-Z0-9_]{2,80})*) to \.env(?!\w|\.\w)")
 
 
 def _dotenv_value(value: str) -> str:
@@ -536,8 +640,39 @@ def async_driver_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[Launc
     return new, "async-driver", "start: the app uses an async database engine; switched to %s" % ", ".join(drivers)
 
 
+def _imports_name(path: Path, name: str) -> bool:
+    """``path`` imports the top-level module ``name`` by its absolute name (``from celery import Celery``)."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name.split(".")[0] == name for alias in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and not node.level and (node.module or "").split(".")[0] == name:
+            return True
+    return False
+
+
+def wraps_library(root: Path, base: str, name: str) -> bool:
+    """The project's module ``name`` in ``base`` wraps the library it is named after: ``proj/celery.py`` holding
+    ``from celery import Celery``, a ``kubernetes`` subpackage of a package importing ``kubernetes``.  A missing
+    ``name`` is then that library, not the project's module, and ``base`` on the import path would make the module
+    import itself (``partially initialized module 'celery'``).  A top-level package of a src layout importing its own
+    name is not a wrapper: its directory is not a package."""
+    directory = Path(root) / base if base not in ("", ".") else Path(root)
+    module = directory / (name + ".py")
+    if module.is_file():
+        return _imports_name(module, name)
+    package = directory / name
+    if package.is_dir() and (directory / "__init__.py").is_file():
+        return any(_imports_name(path, name) for path in sorted(package.glob("*.py"))[:50])
+    return False
+
+
 def _package_root(root: Path, parts: List[str], max_depth: int = 4, skip_root: bool = False) -> Optional[str]:
-    """The project directory under which ``parts`` (``['mmisp', 'api']``) exist as nested directories or a module."""
+    """The project directory under which ``parts`` (``['mmisp', 'api']``) exist as nested directories or a module
+    (one that wraps the library it is named after does not count)."""
     skip = {".git", "node_modules", ".venv", "venv", "site-packages", "tests", "test", "docs", "build", "dist"}
     frontier = [(root, 0)]
     while frontier:
@@ -545,7 +680,9 @@ def _package_root(root: Path, parts: List[str], max_depth: int = 4, skip_root: b
         target = base.joinpath(*parts)
         if (target.is_dir() or target.with_suffix(".py").is_file()) and not (skip_root and base == root):
             rel = base.relative_to(root).as_posix()
-            return "." if rel in ("", ".") else rel
+            rel = "." if rel in ("", ".") else rel
+            if not wraps_library(root, rel, parts[0]):
+                return rel
         if depth >= max_depth:
             continue
         try:
@@ -587,8 +724,12 @@ def project_module_missing(detail: str, root: Optional[Path] = None) -> bool:
     """``No module named 'x'`` for a module the project itself contains (a traceback frame runs from it, or - with
     ``root`` - a dotted name whose packages exist in the project)."""
     found = re.search(r"No module named '([A-Za-z_][\w]*)'", detail or "")
-    if found and re.search(r'File "/app/[^"]+?/%s/[^"]+\.py"' % re.escape(found.group(1)), detail):
-        return True
+    if found:
+        for frame in re.finditer(r'File "/app/([^"]+?)/%s/[^"]+\.py"' % re.escape(found.group(1)), detail):
+            if root is None or not wraps_library(Path(root), frame.group(1), found.group(1)):
+                return True
+    if found and root is not None and shipped_example(Path(root), found.group(1), "py") is not None:
+        return True                     # a module the project ships as its example (settings.example.py)
     dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)'", detail or "")
     return bool(dotted and root is not None and _package_root(Path(root), dotted.group(1).split("."),
                                                               skip_root=True) is not None)
@@ -599,6 +740,378 @@ def project_module_missing(detail: str, root: Optional[Path] = None) -> bool:
 _MISSING_DIR = re.compile(r"RuntimeError: Directory '([^'\n]{1,200})' does not exist")
 #: pydantic-settings reads a complex field (a list, a dict) from the environment as JSON.
 _SETTINGS_PARSE = re.compile(r'SettingsError: error parsing value for field "([A-Za-z_][A-Za-z0-9_]{0,80})" from source')
+
+
+#: the app opens its ``.env`` file itself and fails when the repository does not ship one (python-decouple's
+#: ``Config(RepositoryEnv(BASE_DIR / ".env"))``)
+_MISSING_DOTENV = re.compile(r"No such file or directory: '((?:/app/)?(?:[^'\n]+/)?\.env)'")
+
+
+def missing_dotenv_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app opens a ``.env`` file the repository does not ship (``FileNotFoundError: [Errno 2] No such file or
+    directory: '/app/.env'``): an empty one is written into the copy; the settings still come from the environment,
+    which python-decouple reads first."""
+    workdir = safe_relative(launch.workdir)
+    for path in reversed(_MISSING_DOTENV.findall(detail or "")):
+        if path.startswith("/app/"):
+            joined = posixpath.normpath(path[len("/app/"):])
+        else:
+            joined = posixpath.normpath(posixpath.join(workdir, path)) if workdir != "." else posixpath.normpath(path)
+        if joined.startswith(".."):
+            continue
+        try:
+            target = safe_relative(joined)
+        except ValueError:
+            continue
+        if target in launch.extra_files or (root is not None and (Path(root) / target).exists()):
+            continue
+        return (replace(launch, extra_files={**launch.extra_files, target: ""}), "env-file",
+                "start: the app opens %s, which the repository does not ship; wrote an empty one" % target)
+    return None
+
+
+#: A configuration file of the project's own that the repository ships only as its example, ``.example`` before
+#: the extension (``import settings`` beside ``settings.example.py``; ``/app/config.ini`` beside
+#: ``config.example.ini``).
+_CONFIG_FILE = re.compile(r"((?:/app/)?(?:[\w.-]+/)*)([A-Za-z_][\w-]*)\.(py|ini|json|ya?ml|toml|cfg|conf)\b")
+_TOP_MODULE = re.compile(r"No module named '([A-Za-z_]\w*)'")
+_WALK_SKIP = frozenset({"node_modules", "venv", "site-packages", "__pycache__"})
+
+
+def shipped_example(root: Path, stem: str, ext: str, directory: Optional[str] = None) -> Optional[str]:
+    """Project-relative path of ``<stem>.example.<ext>``: in ``directory`` when given, else the shallowest one."""
+    import os
+
+    name = "%s.example.%s" % (stem, ext)
+    if directory is not None:
+        try:
+            rel = safe_relative(directory)
+        except ValueError:
+            return None
+        candidate = posixpath.join(rel, name) if rel != "." else name
+        return candidate if (Path(root) / candidate).is_file() else None
+    found: List[str] = []
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(str(root)):
+        dirnames[:] = sorted(d for d in dirnames if d not in _WALK_SKIP and not d.startswith("."))
+        seen += len(filenames)
+        if name in filenames:
+            found.append(os.path.relpath(os.path.join(dirpath, name), str(root)).replace(os.sep, "/"))
+        if seen > 20000:
+            break
+    return min(found, key=lambda rel: (rel.count("/"), rel)) if found else None
+
+
+def example_config_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app needs a configuration file the repository ships only as its example: the example is copied to the
+    name the app reads, beside it, as a developer does on a fresh checkout (``import settings`` with
+    ``settings.example.py``; ``Copie config.example.ini para config.ini``)."""
+    if root is None:
+        return None
+    text = detail or ""
+    wanted: List[Tuple[str, str, Optional[str]]] = [(m, "py", None) for m in _TOP_MODULE.findall(text)[-1:]]
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    for line in lines[-3:]:
+        if line.startswith('File "'):
+            continue
+        for prefix, stem, ext in _CONFIG_FILE.findall(line):
+            # "/app/config.ini": the app reads it there; a bare "config.ini": beside its example
+            wanted.append((stem, ext, (prefix[len("/app/"):].rstrip("/") or ".") if prefix.startswith("/app/") else None))
+    for stem, ext, directory in dict.fromkeys(wanted):
+        example = (shipped_example(Path(root), stem, ext, directory) if directory is not None else None) \
+            or shipped_example(Path(root), stem, ext)
+        if example is None:
+            continue
+        folder = directory if directory is not None else posixpath.dirname(example)
+        try:
+            folder = safe_relative(folder or ".")
+        except ValueError:
+            continue
+        target = posixpath.join(folder, "%s.%s" % (stem, ext)) if folder != "." else "%s.%s" % (stem, ext)
+        if target in launch.extra_files or (Path(root) / target).exists():
+            continue
+        try:
+            content = (Path(root) / example).read_text(encoding="utf-8", errors="replace")[:64 * 1024]
+        except OSError:
+            continue
+        return (replace(launch, extra_files={**launch.extra_files, target: content}), "example-config",
+                "start: the app reads %s, which the repository ships as %s; copied it" % (target, example))
+    return None
+
+
+#: A file the app opens at startup that a shell script of the project's own writes (a util/cert.py reads
+#: rsa_public_key.pem, which the project's generate_key.sh makes with ``openssl ... -out rsa_public_key.pem``).
+_MISSING_FILE = re.compile(r"No such file or directory: '((?:/app/)?[^'\n]+)'")
+
+
+def _script_writing(root: Path, name: str) -> Optional[str]:
+    """Project-relative path of the shallowest shell script that writes ``name`` (``-out name``, ``> name``)."""
+    import os
+
+    writes = re.compile(r"(?:-out|>)\s*[\"']?(?:[\w./-]*/)?%s(?![\w.-])" % re.escape(name))
+    found: List[str] = []
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(str(root)):
+        dirnames[:] = sorted(d for d in dirnames if d not in _WALK_SKIP and not d.startswith("."))
+        for filename in filenames:
+            if not filename.endswith(".sh"):
+                continue
+            seen += 1
+            path = os.path.join(dirpath, filename)
+            try:
+                if os.path.getsize(path) > 64 * 1024:
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            if writes.search(text):
+                found.append(os.path.relpath(path, str(root)).replace(os.sep, "/"))
+        if seen > 200:
+            break
+    return min(found, key=lambda rel: (rel.count("/"), rel)) if found else None
+
+
+def secret_file_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app opens the file a ``<NAME>_FILE`` variable names (Docker's convention for a secret) and the file is not
+    there, which the error gives by its path alone (``..._DATABASE_PASSWORD_FILE: /data/db-password`` in an app's
+    Compose file, a file of the operator's own archive): the secret is provided as a file, as
+    :func:`strong_secret_remedy` provides one the app names."""
+    missing = set(_MISSING_FILE.findall(detail or ""))
+    names = [name for name, value in launch.env.items() if name.endswith("_FILE") and str(value) in missing]
+    return strong_secret_remedy(launch, names, root) if names else None
+
+
+def key_script_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app opens a file the repository does not ship, and a shell script of the project's own writes it in the
+    directory the app reads it from: the script runs there when the image is built, as the project's own setup step
+    (its keys: ``openssl genrsa ... -out rsa_private_key.pem``, ``openssl rand -hex 32 > aes_key.txt``)."""
+    import shlex
+
+    if root is None:
+        return None
+    for path in reversed(_MISSING_FILE.findall(detail or "")):
+        if not path.startswith("/app/"):
+            continue
+        try:
+            rel = safe_relative(path[len("/app/"):])
+        except ValueError:
+            continue
+        name = posixpath.basename(rel)
+        if name == ".env" or (Path(root) / rel).exists():
+            continue
+        script = _script_writing(Path(root), name)
+        folder = posixpath.dirname(script) if script else None
+        if script is None or folder != posixpath.dirname(rel):
+            continue
+        try:
+            first = (Path(root) / script).read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+        except OSError:
+            continue
+        shell = "bash" if first and "bash" in first[0] else "sh"
+        command = ["sh", "-c", "cd %s && %s ./%s" % (shlex.quote("/app/" + folder if folder else "/app"), shell,
+                                                    shlex.quote(posixpath.basename(script)))]
+        if command in launch.setup_commands:
+            continue
+        return (replace(launch, setup_commands=[list(c) for c in launch.setup_commands] + [command]), "key-script",
+                "start: the app reads %s, which the project's %s writes; ran it when the image was built" % (rel, script))
+    return None
+
+
+#: The app needs a Fernet key (cryptography's ``Fernet key must be 32 url-safe base64-encoded bytes``, "must be a
+#: Fernet key (urlsafe base64, 32 bytes)", "chave Fernet em base64"): 20 repositories of run43-30d got a hex value.
+_NEEDS_FERNET = re.compile(r"Fernet|url-?safe[- ]base64")
+_FERNET_ATTRIBUTE = re.compile(r"Fernet\(\s*[\w.]*?\b([a-z_][a-z0-9_]*(?:key|secret)[a-z0-9_]*)\b")
+#: the settings field a pydantic validation error names on the line above its message (``encryption_key\n  Value
+#: error, encryption_key must be a valid Fernet key``, ``mfa_encryption_key\n  Value error, ... must be a
+#: urlsafe-base64 32-byte key``)
+_FERNET_FIELD = re.compile(r"^([a-z_][a-z0-9_]*)\n[ \t]+Value error, [^\n]*?(?:Fernet|url-?safe[- ]base64)", re.M)
+
+
+def _valid_fernet(value: str) -> bool:
+    import base64
+    import binascii
+
+    try:
+        return len(base64.urlsafe_b64decode(value.strip().encode("ascii"))) == 32
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return False
+
+
+def fernet_key_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app needs a Fernet key and the one it read is none: the settings it names (``Fernet(FERNET_KEY...)``,
+    ``Fernet(settings.encryption_key...)`` read from a prefixed ``..._ENCRYPTION_KEY``, ``BUSINESS_NUMBER_KEY must
+    be a Fernet key``) get a fresh one.  A valid Fernet key, the project's own, is never replaced."""
+    import base64
+
+    text = detail or ""
+    if not _NEEDS_FERNET.search(text):
+        return None
+    names = [n for n in _SECRET_NAME.findall(text) if not _NOT_OURS.search(n)]
+    # a setting the line that asks for the key names, whatever its name ("Defina ..._CHAVE_MESTRA (chave Fernet em
+    # base64)")
+    names += [n for line in text.splitlines() if _NEEDS_FERNET.search(line)
+              for n in re.findall(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]{2,80}\b", line) if not _NOT_OURS.search(n)]
+    for attribute in _FERNET_ATTRIBUTE.findall(text) + _FERNET_FIELD.findall(text):
+        upper = attribute.upper()
+        names += [n for n in launch.env if n == upper or n.endswith("_" + upper)] or [upper]
+    names += [n for n in launch.env if "FERNET" in n.upper()]
+    wanted = [n for n in dict.fromkeys(names) if not n.endswith("_FILE") and not _valid_fernet(str(launch.env.get(n) or ""))]
+    if not wanted:
+        return None
+    env = dict(launch.env)
+    for name in wanted[:4]:
+        env[name] = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+    return (replace(launch, env=env, setup_env={**launch.setup_env, **{n: env[n] for n in wanted[:4]}}),
+            "fernet-key", "start: the app needs a Fernet key in %s; generated one" % ", ".join(sorted(wanted[:4])))
+
+
+#: SQLite could not create the app's database file: its directory does not exist in the sandbox or is read-only
+#: (106 repositories of run43-30d: ``os.environ.get("DB_PATH", "/opt/backups/backup-manager.db")``,
+#: ``"/data/dashboard.sqlite3"``).
+_SQLITE_UNOPENED = re.compile(r"unable to open database file")
+#: a SQLite file the project names: a string literal or a setting ending in .db / .sqlite / .sqlite3 / .db3, bare or
+#: as a ``sqlite:///`` URL
+_SQLITE_FILE = re.compile(r"""["']((?:sqlite(?:\+\w+)?:///)?[^"'\s:]{0,200}?[\w-]+\.(?:db|sqlite3?|db3))["']""")
+_SQLITE_VALUE = re.compile(r"^(?:sqlite(?:\+\w+)?:///)?[^\s:]{0,200}?[\w-]+\.(?:db|sqlite3?|db3)$")
+#: the data directory a project keeps its database in, set from a literal (``data_dir: str = "data"``, ``DATA_DIR =
+#: BASE_DIR / "data"``, ``DATA_DIR = _env("IPAM_DATA_DIR", "/var/lib/ipam")``): the database path is built from it
+_DATA_DIR = re.compile(r"^\s*(?:self\.)?(?:[A-Z][A-Z0-9_]*_)?(?:DATA_DIR|data_dir)\b\s*(?::[^=\n]{1,40})?=(?!=)([^\n]+)$", re.M)
+_PATH_LITERAL = re.compile(r"""["']((?![A-Z][A-Z0-9_]*["'])[\w./~-]{1,200})["']""")
+
+
+def sqlite_dir_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """SQLite could not open the app's database file (``unable to open database file``, which names no path): the
+    directories of the SQLite files the project names, in its settings or its code, become writable: an empty
+    scratch directory outside the project (``/data``, ``/opt/backups``), a writable or seeded one inside it."""
+    if root is None or not _SQLITE_UNOPENED.search(detail or ""):
+        return None
+    from pyspector.verify.adapters.common import iter_python_files
+
+    named: List[str] = [str(v) for v in launch.env.values() if _SQLITE_VALUE.match(str(v).strip())]
+    for path in iter_python_files(Path(root), limit=400):
+        rel_file = path.relative_to(Path(root)).as_posix()
+        if re.search(r"(?:^|/)(?:tests?|migrations)/|(?:^|/)test_[^/]*\.py$", rel_file):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        named += _SQLITE_FILE.findall(text)
+        if "sqlite" in text.lower() or ".db" in text:
+            for expression in _DATA_DIR.findall(text):
+                literals = _PATH_LITERAL.findall(expression)
+                if not literals:
+                    continue
+                directory = literals[-1].rstrip("/")
+                named.append(directory + "/database.db")                      # a file in that directory
+                if not directory.startswith("/"):                             # or beside the module that sets it
+                    beside = posixpath.normpath(posixpath.join(posixpath.dirname(rel_file), directory))
+                    if not beside.startswith(".."):
+                        named.append("/app/%s/database.db" % beside)
+    workdir = safe_relative(launch.workdir)
+    writable, seeded, scratch = list(launch.writable_dirs), list(launch.seeded_dirs), list(launch.scratch_dirs)
+    added: List[str] = []
+    # a path with its directory first: a bare file name only says "somewhere in the working directory"
+    for raw in sorted(dict.fromkeys(named), key=lambda r: "/" not in re.sub(r"^sqlite(?:\+\w+)?:///", "", r.strip())):
+        file = re.sub(r"^sqlite(?:\+\w+)?:///", "", raw.strip())
+        if not file or file.startswith(":memory"):
+            continue
+        if file.startswith("/") and not file.startswith("/app/"):
+            try:
+                directory = safe_scratch_dir(posixpath.dirname(file))
+            except ValueError:
+                continue
+            if directory not in scratch:
+                scratch.append(directory)
+                added.append(directory)
+        else:
+            inside = file[len("/app/"):] if file.startswith("/app/") else posixpath.normpath(posixpath.join(workdir, file))
+            if inside.startswith(".."):
+                continue
+            found = _writable_rel(inside, root, launch.workdir)
+            if found is None:
+                continue
+            rel, populated = found
+            # a directory the project does not have is still missing in a writable copy of the project
+            if rel in writable or rel in seeded or ("." in seeded and (Path(root) / rel).is_dir()):
+                continue
+            (seeded if populated or rel == "." else writable).append(rel)
+            added.append(rel)
+        if len(added) >= 4:
+            break
+    if not added:
+        if "." in seeded:
+            return None
+        # the file's directory is built where the project's literals do not say it (``os.path.join(ROOT, "data",
+        # "reports.db")``, ``Path(__file__).resolve().parents[3] / "data" / "app.db"``, ``os.path.join(DB_DIR,
+        # "database.db")``), or the directories made writable were not it: run43-30d stopped there for a third of
+        # its apps that SQLite failed - a writable copy of the whole project, wherever in it the file is
+        seeded.append(".")
+        added.append("the project directory")
+    return (replace(launch, writable_dirs=writable, seeded_dirs=seeded, scratch_dirs=scratch), "sqlite-dir",
+            "start: SQLite could not open the app's database file; made %s writable" % ", ".join(added))
+
+
+#: the app answered that a table of its own does not exist: its schema was never created
+_MISSING_TABLE = re.compile(r"no such table: \w+|Table '[^'\n]+' doesn't exist|relation \"[^\"\n]+\" does not exist")
+#: a project function that creates the schema (called by the app's ``__main__`` or ``flask init-db``, which the
+#: generated launcher does not run): the names the online run's projects use
+_INIT_FUNCTION = re.compile(r"^def (init_db|initialize_database|init_database|create_tables)\(\s*\)", re.M)
+_LAUNCHER_LINE = re.compile(r"^(MODULE|MODULE_FILE|SYS_PATH) = (.*)$", re.M)
+
+
+def init_db_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The app answered that a table of its own does not exist (``no such table: products``, ``Table 'app.companies'
+    doesn't exist``, ``relation "users" does not exist``) and the project defines its schema initialisation in a
+    function its ``__main__`` or ``flask init-db`` calls (``def init_db():``): the generated launcher calls it once
+    before serving (``PYSPECTOR_INIT_DB``), the app's module first."""
+    if root is None or "PYSPECTOR_INIT_DB" in launch.env or not _MISSING_TABLE.search(detail or ""):
+        return None
+    name = next((n for n in launch.extra_files if posixpath.basename(n) == "pyspector_launch.py"), None)
+    if name is None:
+        return None                                       # only the generated launchers call it
+    values = {}
+    for key, raw in _LAUNCHER_LINE.findall(launch.extra_files[name]):
+        try:
+            values[key] = json.loads(raw)
+        except ValueError:
+            return None
+    base = posixpath.dirname(name)
+    target = posixpath.normpath(posixpath.join(base, values.get("MODULE_FILE") or "")) if values.get("MODULE_FILE") else None
+    roots = [posixpath.normpath(posixpath.join(base, entry)) for entry in values.get("SYS_PATH") or ["."]]
+    from pyspector.verify.adapters.common import iter_python_files
+
+    files = [target] if target else []
+    files += [Path(f).relative_to(Path(root)).as_posix() for f in iter_python_files(Path(root), limit=400)]
+    for rel in dict.fromkeys(f for f in files if f):
+        if re.search(r"(?:^|/)(?:tests?|migrations)/", rel):
+            continue
+        try:
+            text = (Path(root) / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        found = _INIT_FUNCTION.search(text)
+        if not found:
+            continue
+        if rel == target:
+            module = values.get("MODULE") or ""                 # the app's own module, however the launcher loads it
+        else:
+            module = None
+            for entry in roots:
+                prefix = "" if entry in (".", "") else entry + "/"
+                if prefix and not rel.startswith(prefix):
+                    continue
+                dotted = rel[len(prefix):][:-3].replace("/", ".")
+                if all(part.isidentifier() for part in dotted.split(".")):
+                    module = dotted[:-len(".__init__")] if dotted.endswith(".__init__") else dotted
+                    break
+            if module is None:
+                continue
+        spec = "%s:%s" % (module, found.group(1))
+        return (replace(launch, env={**launch.env, "PYSPECTOR_INIT_DB": spec}), "init-db",
+                "start: the app has no schema; ran the project's %s() (%s) before serving" % (found.group(1), rel))
+    return None
 
 
 def missing_dir_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[LaunchSpec, str, str]]:
@@ -659,13 +1172,47 @@ def settings_json_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) 
             "start: pydantic-settings reads %s as JSON; gave the value as JSON" % ", ".join(changed))
 
 
+def strong_secret_remedy(launch: LaunchSpec, found_names: List[str], root: Optional[Path]
+                         ) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """Strong random values for the app's own secrets it refused: one that is absent, a template's placeholder
+    (empty, "replace-with-...", "changeme") or the very value the project's template gives as its example
+    ("cambie-esto"); never a value of the project's own, never a third party's credential."""
+    examples = _template_values(root, launch.workdir, raw=True)
+    names = [n for n in dict.fromkeys(found_names)
+             if not _NOT_OURS.search(n)
+             and (_PLACEHOLDER.search(str(launch.env.get(n) or "").strip())
+                  or str(launch.env.get(n) or "").strip() == examples.get(n, "\0")
+                  # a secret read from a file (Docker's ``_FILE`` convention) the app could not read: ours to provide
+                  or (n.endswith("_FILE") and not str(launch.env.get(n) or "").startswith(_SECRET_FILES)))]
+    if not names:
+        return None
+    env = dict(launch.env)
+    files = dict(launch.extra_files)
+    for name in names[:4]:
+        if name.endswith("_FILE"):
+            rel = posixpath.join(_SECRET_FILES[len("/app/"):].rstrip("/"), name[:-len("_FILE")])
+            files[rel] = secrets.token_hex(32)
+            env[name] = "/app/" + rel
+        else:
+            env[name] = secrets.token_hex(32)
+    return (replace(launch, env=env, extra_files=files,
+                    setup_env={**launch.setup_env, **{n: env[n] for n in names[:4]}}),
+            "strong-secret", "start: the app refused %s; set strong random values" % ", ".join(sorted(names[:4])))
+
+
 def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False,
-           reason: str = ""
+           reason: str = "", image_retried: bool = False
            ) -> Optional[Tuple[LaunchSpec, str, str]]:
     """``(new launch, kind, note)`` for the first remedy ``detail`` calls for, or ``None``.  ``kind`` is
-    ``writable-dir``, ``build-tools``, ``install-project``, ``strong-secret``, ``missing-env`` or ``index-retry``; ``index_retried`` says the one index retry was used."""
+    ``writable-dir``, ``git``, ``build-tools``, ``install-project``, ``strong-secret``, ``missing-env``, ``index-retry``, ``unavailable-requirement`` or ``image-retry``; ``index_retried`` says the one index retry was used, ``image_retried`` the one rebuild of a work image that was gone."""
     text = detail or ""
-    for found_remedy in (missing_dir_remedy(launch, text), settings_json_remedy(launch, text, root)):
+    if not image_retried and _WORK_IMAGE_GONE.search(text):
+        return replace(launch), "image-retry", "sandbox: a work image it had just built was gone; built it again"
+    for found_remedy in (fernet_key_remedy(launch, text), missing_dir_remedy(launch, text),
+                         settings_json_remedy(launch, text, root),
+                         missing_dotenv_remedy(launch, text, root), init_db_remedy(launch, text, root),
+                         example_config_remedy(launch, text, root), key_script_remedy(launch, text, root),
+                         sqlite_dir_remedy(launch, text, root), secret_file_remedy(launch, text, root)):
         if found_remedy is not None:
             return found_remedy
     for path in reversed(_READ_ONLY.findall(text)):
@@ -783,7 +1330,8 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         # a src layout: the module lives in the project (a traceback frame runs from /app/<root>/<module>/...) but
         # <root> is not on the launcher's sys.path
         module = missing_pkg.group(1)
-        roots = [m.group(1) for m in re.finditer(r'File "/app/([^"]+?)/%s/[^"]+\.py"' % re.escape(module), text)]
+        roots = [m.group(1) for m in re.finditer(r'File "/app/([^"]+?)/%s/[^"]+\.py"' % re.escape(module), text)
+                 if root is None or not wraps_library(Path(root), m.group(1), module)]
         for root_dir in roots[:1]:
             changed = {}
             for name, body in launch.extra_files.items():
@@ -820,8 +1368,16 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             kept = [e for e in entries if posixpath.normpath(posixpath.join(base, e)).strip("./") != directory]
             if len(kept) != len(entries):
                 changed[name] = body[:match.start(1)] + repr(kept) + body[match.end(1):]
-        if changed:
-            new = replace(launch, extra_files={**launch.extra_files, **changed})
+        # the directory may be on PYTHONPATH instead (a remedy or the project's own environment put it there)
+        paths = [p for p in (launch.env.get("PYTHONPATH") or "").split(":") if p]
+        kept_paths = [p for p in paths if posixpath.normpath(p) != "/app/" + directory]
+        env = launch.env
+        if len(kept_paths) != len(paths):
+            env = {k: v for k, v in launch.env.items() if k != "PYTHONPATH"}
+            if kept_paths:
+                env["PYTHONPATH"] = ":".join(kept_paths)
+        if changed or env is not launch.env:
+            new = replace(launch, extra_files={**launch.extra_files, **changed}, env=env)
             return new, "shadowing-module", "start: %s/%s.py shadowed the installed %s; removed %s from sys.path" % (
                 directory, module, module, directory)
     if re.search(r"requires NumPy 2\.0 or newer|compiled using NumPy 1\.x cannot be run in\s+NumPy 2|numpy\.dtype size "
@@ -842,11 +1398,28 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             new = replace(launch, system_packages=list(launch.system_packages) + wanted)
             return new, "shared-libraries", "start: a native module needs graphics libraries; installed %s" % (
                 ", ".join(wanted))
+    libraries = [name for name in dict.fromkeys(_SHARED_OBJECT.findall(text)) if name in _RUNTIME_LIBRARIES]
+    wanted = [p for p in dict.fromkeys(_RUNTIME_LIBRARIES[name] for name in libraries) if p not in launch.system_packages]
+    for pattern, packages in _LIBRARY_MESSAGES:
+        missing = [p for p in packages if p not in launch.system_packages and p not in wanted]
+        if pattern.search(text) and missing:
+            libraries.append(pattern.pattern.replace("\\", ""))
+            wanted.extend(missing)
+    if wanted:
+        new = replace(launch, system_packages=list(launch.system_packages) + wanted)
+        return new, "shared-libraries", "start: a native module needs %s; installed %s" % (
+            ", ".join(libraries), ", ".join(wanted))
     for pattern, packages, what in _CLIENT_HEADERS:
         wanted = [p for p in packages + BUILD_TOOLS if p not in launch.system_packages]
         if pattern.search(text) and wanted:
             new = replace(launch, system_packages=list(launch.system_packages) + wanted)
             return new, "client-headers", "deps: %s builds from source; installed %s" % (what, ", ".join(wanted))
+    if _NO_GIT.search(text) and "git" not in launch.system_packages:
+        new = replace(launch, system_packages=list(launch.system_packages) + ["git"])
+        return new, "git", "deps: a requirement installs from a Git repository; installed git"
+    if _GITPYTHON_NO_GIT.search(text) and "git" not in launch.system_packages:
+        new = replace(launch, system_packages=list(launch.system_packages) + ["git"])
+        return new, "git", "start: the app's GitPython needs the git executable; installed git"
     if _BUILD_TOOLS.search(text) and not set(BUILD_TOOLS) <= set(launch.system_packages):
         new = replace(launch, system_packages=list(launch.system_packages) + [
             p for p in BUILD_TOOLS if p not in launch.system_packages])
@@ -859,14 +1432,9 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             new = replace(launch, install_commands=[list(c) for c in launch.install_commands] + [command])
             return new, "install-project", "deps: the app needs its own package metadata; installed the project"
     if _SECRET_REFUSAL.search(text):
-        names = [n for n in dict.fromkeys(_SECRET_NAME.findall(text))
-                 if not _NOT_OURS.search(n) and n not in launch.env]
-        if names:
-            env = dict(launch.env)
-            for name in names[:4]:
-                env[name] = secrets.token_hex(32)
-            return (replace(launch, env=env), "strong-secret",
-                    "start: the app refused %s; set strong random values" % ", ".join(sorted(names[:4])))
+        found = strong_secret_remedy(launch, _SECRET_NAME.findall(text), root)
+        if found is not None:
+            return found
     driver = async_driver_remedy(launch, text)
     if driver is not None:
         return driver
@@ -876,8 +1444,54 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     settings = settings_remedy(launch, text, root)
     if settings is not None:
         return settings
+    finals = _FINAL_EXCEPTION.findall(text)
+    if finals:
+        # a refusal in any language names the secret in the exception the app stops with ("RuntimeError:
+        # DJANGO_SECRET_KEY es la de ejemplo o es muy corta"): after the remedies that know a setting's format
+        found = strong_secret_remedy(launch, _SECRET_NAME.findall(finals[-1]), root)
+        if found is not None:
+            return found
     if not index_retried and _INDEX_HICCUP.search(text):
         return replace(launch), "index-retry", "deps: the package index did not answer; retried the build once"
+    if index_retried:
+        return unavailable_requirement_remedy(launch, text, root)
+    return None
+
+
+def _requirement_name(line: str) -> Optional[str]:
+    """The normalised project name a requirements-file line installs (``pywin32>=306`` -> ``pywin32``), or ``None``
+    for comments, options and blank lines."""
+    if line.lstrip().startswith(("#", "-")):
+        return None
+    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+    return re.sub(r"[-_.]+", "-", match.group(1)).lower() if match else None
+
+
+def unavailable_requirement_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]
+                                   ) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """A requirement pip has no distribution of for the sandbox's platform (``_NO_DISTRIBUTION``), the index retry
+    spent: the requirements file it is listed in, without that line, so the rest installs.  An app that imports it
+    only where it runs (on Windows) starts; one that needs it stops at that import, as it did at the install."""
+    match = _NO_DISTRIBUTION.search(detail or "")
+    if match is None:
+        return None
+    name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+    for rel in launch.requirements_files:
+        content = launch.extra_files.get(rel)
+        if content is None and root is not None:
+            try:
+                content = (Path(root) / safe_relative(rel)).read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                content = None
+        if not content:
+            continue
+        lines = content.splitlines()
+        kept = [line for line in lines if _requirement_name(line) != name]
+        if len(kept) == len(lines):
+            continue
+        return (replace(launch, extra_files={**launch.extra_files, rel: "\n".join(kept) + "\n"}),
+                "unavailable-requirement", "deps: pip has no distribution of %s for the sandbox's platform; installed "
+                "the rest of %s" % (match.group(1), rel))
     return None
 
 

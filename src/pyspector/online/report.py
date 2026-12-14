@@ -132,6 +132,7 @@ class RepoResult:
     outcome: str = "done"                 # one of OUTCOMES
     reason: str = ""                      # why failed/skipped/timeout/stopped (never a secret)
     retryable: bool = False               # failed/timeout only: may be attempted again
+    retry_after_s: float = 0.0            # failed only: retried after this wait without spending an attempt
     attempt: int = 1
     lane: str = ""                        # "ai" (Sonnet exploit lanes) or "deterministic"
     revision: str = ""                    # the commit actually analysed
@@ -155,6 +156,7 @@ class RepoResult:
     time_to_proof_s: List[float] = field(default_factory=list)    # per verified finding, from job start
     time_to_fix_s: List[float] = field(default_factory=list)      # per proven fix, from job start
     recipes_consulted: Dict[str, int] = field(default_factory=dict)   # kind -> count of recipe uses
+    recipe_wins: Dict[str, int] = field(default_factory=dict)   # verified exploits / proven fixes a recipe enabled or sped up
     evolution: Dict[str, Any] = field(default_factory=dict)       # {candidates, staged, promoted, ...}
     peer_review: Dict[str, int] = field(default_factory=dict)     # verified findings by peer-review decision
     satori: Dict[str, Any] = field(default_factory=dict)          # the Satori sync of the approved findings
@@ -210,7 +212,7 @@ class RepoResult:
             if name in kwargs:
                 kwargs[name] = int(_num(kwargs[name]))
         for name in ("timings", "verification_outcomes", "fix_outcomes", "fix_failed_steps", "inconclusive_reasons",
-                     "recipes_consulted",
+                     "recipes_consulted", "recipe_wins",
                      "evolution", "peer_review", "satori", "contacts", "attempt_statuses"):
             if not isinstance(kwargs.get(name, {}), dict):
                 kwargs[name] = {}
@@ -238,7 +240,22 @@ class RepoResult:
             "attempt_statuses": dict(sorted(self.attempt_statuses.items())),
             "attempts_sink_reached": self.attempts_sink_reached,
             "attempts_canary_at_sink": self.attempts_canary_at_sink,
+            # what the recipes did for this repository, and what the run learned from it (the dashboard's Recipes)
+            "recipes_consulted": dict(sorted(self.recipes_consulted.items())),
+            "recipe_wins": dict(sorted(self.recipe_wins.items())),
+            "evolution": _evolution_counts(self.evolution),
         }
+
+
+def _evolution_counts(evolution: Mapping[str, Any]) -> Dict[str, int]:
+    """The counts of an evolution summary (lists become their length): candidates, staged, promoted, refused."""
+    out: Dict[str, int] = {}
+    for key in ("candidates", "staged", "promoted", "refused"):
+        value = evolution.get(key) if isinstance(evolution, Mapping) else None
+        n = len(value) if isinstance(value, (list, tuple)) else (int(value) if isinstance(value, (int, float)) else 0)
+        if n:
+            out[key] = n
+    return out
 
 
 # --------------------------------------------------------------------------------------------

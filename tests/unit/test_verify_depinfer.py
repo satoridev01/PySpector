@@ -191,6 +191,32 @@ def test_missing_module_at_start_is_installed_and_retried(tmp_path):
     assert any("installed SQLAlchemy" in n for n in app.notes)
 
 
+def test_a_postgres_role_or_database_the_app_asks_for_is_created_and_the_start_retried(tmp_path):
+    from pyspector.verify.adapters.common import DbInfo
+    from pyspector.verify.services import plan_services
+
+    engine, app, inst = _engine_and_app(tmp_path)
+    services = plan_services(tmp_path, ".", [DbInfo(kind="postgres", external=True)], [], []).services
+    app.launch = LaunchSpec(command=["python", "app.py"], services=services)
+    sandbox = _FakeSandbox([
+        StartError("needs-external-database", 'peewee.OperationalError: connection to server at "postgres" '
+                   '(172.23.0.3), port 5432 failed: FATAL:  role "photos" does not exist'),
+        StartError("needs-external-database", 'psycopg2.OperationalError: connection to server at "postgres" '
+                   '(172.21.0.3), port 5432 failed: FATAL:  database "ledger" does not exist'),
+        "ok"])
+    sandbox.kind = "docker"
+    _prepared, running = _start(engine, sandbox, app, inst, tmp_path)
+    pg = running.launch.services[0]
+    assert (pg.roles, pg.databases) == (["photos"], ["ledger"])
+    assert any("created" in n and "role photos" in n for n in app.notes)
+    # the same refusal again: nothing new to create, so the start fails as before
+    again = _FakeSandbox([StartError("needs-external-database", 'FATAL:  role "photos" does not exist')])
+    again.kind = "docker"
+    app.launch = running.launch
+    with pytest.raises(StartError):
+        _start(engine, again, app, inst, tmp_path)
+
+
 def test_retries_are_bounded(tmp_path):
     engine, app, inst = _engine_and_app(tmp_path)
     mods = ["sqlalchemy", "jwt", "yaml", "redis", "celery", "bs4"]
@@ -271,6 +297,22 @@ def test_a_failed_install_is_retried_only_on_the_runtimes_the_project_declares(t
     assert app.launch.base_image == "python:3.9-slim" and running.launch.runtime_source == "ci.yml:7"
     assert [n for n in app.notes if n.startswith("runtime: the dependencies")] == [
         "runtime: the dependencies do not install on python:3.10-slim; retried on python:3.9-slim (declared by ci.yml:7)"]
+
+
+def test_an_image_that_cannot_be_pulled_is_replaced_by_the_next_declared_runtime(tmp_path):
+    # a project declares FROM mcp-runner:latest, an image its compose builds locally
+    engine, app, inst = _engine_and_app(tmp_path)
+    app.launch = LaunchSpec(command=["python", "app.py"], base_image="mcp-runner:latest", runtime_source="Dockerfile:1",
+                            runtime_alternatives=[{"image": "python:3.12-slim", "python": "3.12", "kind": "default",
+                                                   "source": ""}])
+    sandbox = _FakeSandbox([StartError("build-failed", "ERROR: failed to build: failed to solve: mcp-runner:latest: "
+                                       "failed to resolve source metadata for docker.io/library/mcp-runner:latest: "
+                                       "pull access denied, repository does not exist or may require authorization: "
+                                       "server message: insufficient_scope: authorization failed"), "ok"])
+    sandbox.kind = "docker"
+    _start(engine, sandbox, app, inst, tmp_path)
+    assert [l.base_image for l in sandbox.launches] == ["mcp-runner:latest", "python:3.12-slim"]
+    assert any(n.startswith("runtime: the image mcp-runner:latest cannot be pulled") for n in app.notes)
 
 
 def test_without_another_declared_runtime_the_install_failure_is_reported(tmp_path):

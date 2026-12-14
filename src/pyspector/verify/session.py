@@ -47,14 +47,33 @@ class Session:
 
 _HOST_REFUSAL = re.compile(r"host_not_allowed|invalid host header|disallowedhost|invalid http_host|host not allowed|"
                            r"untrusted host|bad host|not an allowed host|allowed_hosts", re.I)
+#: A refusal that names the request's host, whatever its wording or language: "forbidden host", "Lokaler Dienst:
+#: ungültiger Host.", "Hôte refusé.", "localhost only", "Chỉ cho phép localhost", "requests must target the loopback
+#: runtime address", "仅允许SSH回环访问" (68 repositories of run43-30d answered so).
+_HOST_WORD = re.compile(r"\bhost\b|\bh[oô]te\b|localhost|loopback|回环", re.I)
+#: A refusal of a request that does not come from the app's own pages (a same-origin check on ``Origin`` or
+#: ``Referer``): "Request origin is not allowed", "origin_not_allowed", "(cross-origin)", "cross_site",
+#: "请求来源不受信任".
+_ORIGIN_REFUSAL = re.compile(r"origin|cross[-_ ]site|来源", re.I)
+
+
+def _text(body: bytes) -> str:
+    return (body or b"")[:2000].decode("utf-8", "replace")
 
 
 def host_refused(status: int, body: bytes) -> bool:
-    """The app refused the request's ``Host`` (``ALLOWED_HOSTS``, ``TrustedHostMiddleware``): it sees ``app``, the
-    sandbox's network name, and accepts only its configured hosts, which nearly always include ``localhost``."""
+    """The app refused the request's ``Host`` (``ALLOWED_HOSTS``, ``TrustedHostMiddleware``, a local tool that serves
+    only ``localhost``): it sees ``app``, the sandbox's network name, and accepts only its configured hosts, which
+    nearly always include ``localhost``."""
     if status == 421:                                  # Misdirected Request: the server refuses this Host
         return True
-    return status in (400, 403) and bool(_HOST_REFUSAL.search((body or b"")[:2000].decode("utf-8", "replace")))
+    return status in (400, 403) and bool(_HOST_REFUSAL.search(_text(body)) or _HOST_WORD.search(_text(body)))
+
+
+def origin_refused(status: int, body: bytes) -> bool:
+    """The app refused a request that does not come from its own pages: a browser on the app's page sends
+    ``Origin`` and ``Referer`` of the app's own address, and so does the request."""
+    return status in (400, 403) and bool(_ORIGIN_REFUSAL.search(_text(body)))
 
 
 _CUSTOM_HEADER = re.compile(r"\b(X-[A-Za-z0-9][A-Za-z0-9-]{1,40})\b")
@@ -233,4 +252,5 @@ def email_identity(step: RequestSpec) -> Optional[RequestSpec]:
     return out
 
 
-__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "host_refused", "is_auth_challenge", "missing_header", "login_steps"]
+__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "host_refused", "is_auth_challenge", "missing_header",
+           "origin_refused", "login_steps"]

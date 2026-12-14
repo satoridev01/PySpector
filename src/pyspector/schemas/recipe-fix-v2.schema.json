@@ -598,7 +598,11 @@
             "log-injection",
             "dynamic-attribute",
             "unsafe-format",
-            "plaintext-password"
+            "plaintext-password",
+            "redos",
+            "nosql-injection",
+            "jwt-forgery",
+            "zip-slip"
           ]
         },
         "sink_family": {

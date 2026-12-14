@@ -69,6 +69,35 @@ def scan(root: Path) -> List[FindingDescriptor]:
     return enrich.descriptors_from_issues(issues, str(root))
 
 
+def scan_absolute(root: Path) -> List[FindingDescriptor]:
+    """Descriptors from the REAL scanner given absolute file paths, as the online pipeline runs it: a rule finding and
+    a taint finding of one CWE on one line then deduplicate as they do in production."""
+    from pyspector._rust_core import run_scan
+    from pyspector.cli import AstEncoder
+    from pyspector.config import get_default_rules
+
+    files = []
+    for path in sorted(root.rglob("*.py")):
+        code = path.read_text(encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast_json = json.dumps(ast.parse(code), cls=AstEncoder)
+        files.append({"file_path": str(path.resolve()), "content": code, "ast_json": ast_json})
+    issues = list(run_scan(str(root.resolve()), get_default_rules(), {"exclude": []}, files))
+    return enrich.descriptors_from_issues(issues, str(root.resolve()))
+
+
+def pick_any(descriptors: List[FindingDescriptor], root: Path, marker: str, rules, rel: str = "app.py"
+             ) -> FindingDescriptor:
+    """The causal descriptor of any of ``rules`` on the line containing ``marker`` (whichever deduplication kept)."""
+    line = line_of(root, rel, marker)
+    found = [d for d in descriptors if d.file_path in (rel, str((root / rel).resolve())) and d.line_number == line
+             and d.rule_id in rules and d.classification == "causal"]
+    assert found, "scanner produced no causal %s finding at %s:%d (%s): %s" % (
+        "/".join(rules), rel, line, marker, [(d.rule_id, d.line_number, d.classification) for d in descriptors])
+    return found[0]
+
+
 def line_of(root: Path, rel: str, marker: str) -> int:
     for i, text in enumerate((root / rel).read_text(encoding="utf-8").split("\n"), 1):
         if marker in text:

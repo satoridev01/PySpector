@@ -361,3 +361,102 @@ def test_likely_web_applications_are_queued_first_then_by_stars():
     assert [c.full_name for c in order_candidates([lib, app, api])] == ["b/app", "c/api", "a/lib"]
     item = {"full_name": "x/web", "stargazers_count": 7, "description": "Django portal", "topics": ["django"]}
     assert RepoCandidate.from_api_item(item).web_hint == 3
+
+
+# --------------------------------------------------------------------------- coverage across passes
+
+def _t(text):
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def leaf(window, per_hour=600):
+    """Whether :func:`busy_github` answered ``window`` with at most 1000 pushes (walked, not split)."""
+    return int(per_hour * ((_t(window[1]) - _t(window[0])).total_seconds() + 1) / 3600) <= 1000
+
+
+def busy_github(per_hour=600):
+    """GitHub with ``per_hour`` pushes in every hour of the past: a window answers its pushes' count, so a window
+    longer than about 1.5 hours has more than 1000 and is split; ``queried`` keeps every window asked."""
+    queried = []
+
+    def handler(path, params):
+        a, b = params["q"].split("pushed:")[1].split("..")
+        if (a, b) not in queried:                    # a window's later pages ask the same window again
+            queried.append((a, b))
+        span = (_t(b) - _t(a)).total_seconds() + 1
+        total = int(per_hour * span / 3600)
+        items = [item("o/%s-%d" % (a.replace(":", ""), i)) for i in range(min(total, 100))]
+        if int(params.get("page", 1)) > 1:
+            items = []
+        return resp(items, total=total)
+
+    return FakeHttp(handler), queried
+
+
+def test_windows_are_walked_newest_first_and_recorded_but_the_live_one():
+    http, queried = busy_github()
+    walked = dc.Coverage(query="q")
+    saves = []
+    dc.discover_github(client(http), dc.DiscoveryOptions(since=NOW - timedelta(hours=6)), now=NOW,
+                       on_batch=lambda batch: None, coverage=walked, on_covered=lambda c: saves.append(list(c.spans)))
+    leaves = [w for w in queried if leaf(w)]
+    assert leaves[0][1] == "2026-03-01T12:00:00Z"                              # the newest window first
+    assert [_t(a) for a, _ in leaves] == sorted((_t(a) for a, _ in leaves), reverse=True)
+    # every window was walked but the one reaching the present, whose last pushes may not be searchable yet
+    assert walked.spans == [(NOW - timedelta(hours=6), _t(leaves[0][0]) - timedelta(seconds=1))]
+    assert len(saves) == len(leaves) - 1
+
+
+def test_a_pass_goes_on_where_the_last_one_stopped_newest_pushes_first():
+    walked = dc.Coverage(query="q")
+    first, queried = busy_github()
+    opts = dc.DiscoveryOptions(since=NOW - timedelta(days=2), max_raw=300)
+    dc.discover_github(client(first), opts, now=NOW, on_batch=lambda batch: None, coverage=walked)
+    assert walked.spans and walked.spans[0][0] > NOW - timedelta(hours=12)      # max_raw stopped it early
+    reached = walked.spans[0][0]
+    later = NOW + timedelta(hours=2)
+    second, asked = busy_github()
+    dc.discover_github(client(second), dc.DiscoveryOptions(since=later - timedelta(days=2), max_raw=600), now=later,
+                       on_batch=lambda batch: None, coverage=walked)
+    starts = [_t(a) for a, b in asked if leaf((a, b))]
+    assert starts[0] >= NOW - timedelta(hours=2)                               # the pushes since the last pass
+    assert min(starts) < reached                                               # then older than it reached
+    assert not any(reached <= start < NOW - timedelta(hours=2) for start in starts)   # never walked again
+    assert walked.spans[0][0] < reached                                        # the walked part grew older
+
+
+def test_a_window_a_stop_cut_short_is_not_recorded():
+    http, _ = busy_github()
+    walked = dc.Coverage(query="q")
+    stops = iter([False, False, True])
+    dc.discover_github(client(http), dc.DiscoveryOptions(since=NOW - timedelta(hours=1)), now=NOW,
+                       on_batch=lambda batch: None, coverage=walked, should_stop=lambda: next(stops, True))
+    assert walked.spans == []
+
+
+def test_coverage_needs_streamed_batches_and_no_limit():
+    http, _ = busy_github()
+    with pytest.raises(ValueError):
+        dc.discover_github(client(http), dc.DiscoveryOptions(), now=NOW, coverage=dc.Coverage(query="q"))
+    with pytest.raises(ValueError):
+        dc.discover_github(client(http), dc.DiscoveryOptions(limit=5000), now=NOW, on_batch=lambda b: None,
+                           coverage=dc.Coverage(query="q"))
+
+
+def test_a_kept_coverage_belongs_to_its_query_and_window(tmp_path):
+    path = tmp_path / "discovery.json"
+    query = dc.discovery_query(dc.DiscoveryOptions(max_size_kb=30000))
+    kept = dc.Coverage(query=query)
+    kept.add(NOW - timedelta(days=40), NOW - timedelta(days=31))
+    kept.add(NOW - timedelta(hours=5), NOW - timedelta(hours=3))
+    kept.add(NOW - timedelta(hours=3) + timedelta(seconds=1), NOW - timedelta(hours=1))   # adjacent: merged
+    kept.save(path)
+    since = NOW - timedelta(days=30)
+    loaded = dc.Coverage.load(path, query, since)
+    assert loaded.spans == [(NOW - timedelta(hours=5), NOW - timedelta(hours=1))]
+    assert loaded.gaps(since, NOW) == [(NOW - timedelta(hours=1) + timedelta(seconds=1), NOW),
+                                       (since, NOW - timedelta(hours=5) - timedelta(seconds=1))]
+    assert loaded.walked_within(since, NOW) == timedelta(hours=4, seconds=1)
+    assert dc.Coverage.load(path, dc.discovery_query(dc.DiscoveryOptions(min_stars=5)), since).spans == []
+    path.write_text("{not json")
+    assert dc.Coverage.load(path, query, since).spans == []

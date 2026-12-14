@@ -17,7 +17,8 @@ Explicit opt-in only (``pyspector online --satori-sync``).  For one repository i
 
 The sync is recorded in a JSON state file (pending before the external mutation, synced after confirmation), so a
 crash between the two resumes instead of duplicating.  A refused account (HTTP 401/402/403) stops every later
-sync of the run.  Nothing else in PySpector talks to Satori.
+sync of the run.  Besides the sync, an online run lists the repositories Satori already holds an issue or
+advisory for (:class:`ReportedRepositories`) and does not analyze them again.
 
 Python 3.9 compatible.
 """
@@ -34,10 +35,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
-from pyspector.satori_format import PROOF_HEADING, advisory_markdown, jsspector_findings
+from pyspector.satori_format import jsspector_findings
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
 _EMPTY_LISTING = re.compile(r"^No [A-Za-z ]+ found\.?$")
@@ -137,6 +138,19 @@ class SatoriClient:
             raise SatoriError("satori query returned a non-object JSON value")
         return payload
 
+    def token(self) -> str:
+        """The account token the CLI holds under the profile (``SATORI_TOKEN`` wins): Satori's REST API (its security
+        callbacks) acts as the same account as the synchronization.  ``""`` when there is none."""
+        env = self.environment()
+        if (env.get("SATORI_TOKEN") or "").strip():
+            return env["SATORI_TOKEN"].strip()
+        done = self.run(["config", "token"], timeout_s=60.0)
+        if done.returncode:
+            return ""
+        lines = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip() for line in (done.stdout or "").splitlines()]
+        lines = [line for line in lines if line and not line.startswith("Satori CLI ")]
+        return lines[-1] if lines and re.fullmatch(r"[A-Za-z0-9._~+/=-]{16,}", lines[-1]) else ""
+
     def whoami(self) -> str:
         done = self.run(["whoami"], timeout_s=45.0)
         name = re.search(r"^Name:\s*(.+)$", done.stdout or "", re.MULTILINE)
@@ -175,28 +189,26 @@ class SatoriClient:
             raise SatoriError("satori local --sync failed: %s" % (message or "exit %d" % done.returncode), status)
         return (done.stdout or "") + (done.stderr or "")
 
-    def advisory_draft(self, issue_id: str) -> Dict[str, Any]:
-        """The security advisory of a Satori issue: its draft, created when the issue has none."""
-        return self.query(["issue", issue_id, "advisory"])
-
-    def edit_advisory(self, advisory_id: str, *, vector: Optional[str] = None, severity: Optional[str] = None,
-                      body: Optional[str] = None) -> None:
-        """Set a draft advisory's CVSS vector and severity and/or its description."""
-        args = ["advisory", advisory_id, "edit"]
-        if vector is not None and severity is not None:
-            args += ["--cvss-vector", vector, "--severity", severity.lower()]
-        with tempfile.TemporaryDirectory(prefix="pyspector-advisory-") as tmp:
-            if body is not None:
-                path = Path(tmp) / "body.md"
-                path.write_text(body, encoding="utf-8")
-                args += ["--body-file", str(path)]
-            if len(args) == 3:
-                return
-            done = self.run(args, timeout_s=60.0)
-        if done.returncode:
-            code, message = satori_error(done.stdout or "", done.stderr or "")
-            raise SatoriError("update of advisory %s failed: %s" % (advisory_id, message or "exit %d"
-                                                                    % done.returncode), code)
+    def listed_repositories(self, listing: str, quantity: int = 100, max_pages: int = 200) -> Set[str]:
+        """The repositories every item of a paged listing names (``issues`` or ``advisories``), as
+        :func:`repository_key` spells them.  The paging options go after the subcommand (before it the CLI ignores
+        them)."""
+        found: Set[str] = set()
+        seen = 0
+        for page in range(1, max_pages + 1):
+            payload = self.query([listing, "--page", str(page), "--quantity", str(quantity)])
+            items = payload.get("items")
+            if not isinstance(items, list):
+                raise SatoriError("satori %s listing returned no items array" % listing)
+            for item in items:
+                repository = item.get("repository") if isinstance(item, dict) else None
+                if isinstance(repository, str) and repository.strip():
+                    found.add(repository_key(repository))
+            seen += len(items)
+            total = payload.get("total")
+            if len(items) < quantity or (isinstance(total, int) and seen >= total):
+                break
+        return found
 
     def delete_report(self, report_id: str) -> None:
         done = self.run(["report", report_id, "delete"], timeout_s=60.0)
@@ -205,80 +217,64 @@ class SatoriClient:
             raise SatoriError("report delete failed: %s" % (message or "exit %d" % done.returncode), status)
 
 
-# --------------------------------------------------------------------------------------------
-# CVSS of the advisories
-# --------------------------------------------------------------------------------------------
-
-def _issue_location(issue: Mapping[str, Any]) -> Tuple[str, int]:
-    snapshot = issue.get("snapshot") if isinstance(issue.get("snapshot"), Mapping) else {}
-    identity = issue.get("identity") if isinstance(issue.get("identity"), Mapping) else {}
-    path = str(snapshot.get("filePath") or identity.get("path") or "")
-    line = snapshot.get("lineNumber") or identity.get("start_line") or 0
-    try:
-        return re.sub(r"^(?:\./)+", "", path), int(line)
-    except (TypeError, ValueError):
-        return re.sub(r"^(?:\./)+", "", path), 0
+def repository_key(name: str) -> str:
+    """``owner/repo`` as the queue and Satori spell it, compared case-insensitively (as GitHub compares names)."""
+    value = re.sub(r"^(?:https?://)?(?:www\.)?github\.com/", "", (name or "").strip(), flags=re.I).rstrip("/")
+    return re.sub(r"\.git$", "", value).lower()
 
 
-#: the advisory layout PySpector writes; a synced execution records the one its drafts have
-ADVISORY_FORMAT = 2
-_SATORI_LINK = re.compile(r"^Satori finding: https?://\S+$", re.M)
+class ReportedRepositories:
+    """The repositories Satori already holds an issue or advisory for: an online run does not analyze them again
+    (as JSSpector's discovery).  :meth:`load` lists them (the controller does it before the first job);
+    :meth:`contains` lists them again once ``refresh_s`` has passed, in the asking thread while the others keep the
+    previous set.  A listing that fails keeps the last set and is retried after ``retry_s`` (the controller stops the
+    pass when the first one fails).  :meth:`add` records a repository this run synchronized."""
 
+    LISTINGS = ("issues", "advisories")
 
-def _satori_default(description: str) -> bool:
-    """Whether an advisory's description is the one Satori generated for the finding (never a person's text)."""
-    text = description.lstrip()
-    return text.startswith("### Affected:") and "### Analysis:" in text and PROOF_HEADING not in text
+    def __init__(self, client: "SatoriClient", refresh_s: float = 1800.0, retry_s: float = 300.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.client = client
+        self.refresh_s = refresh_s
+        self.retry_s = retry_s
+        self.clock = clock
+        self.error: Optional[str] = None
+        self._names: Optional[Set[str]] = None
+        self._added: Set[str] = set()
+        self._next = 0.0
+        self._lock = threading.Lock()
 
-
-def draft_advisories(client: "SatoriClient", issues: Sequence[Mapping[str, Any]],
-                     findings: Sequence[Mapping[str, Any]]) -> Tuple[List[Dict[str, str]], List[str]]:
-    """Create the security advisory draft of each synced Satori issue, as its issue reads: the description becomes
-    the finding's exploit, fix and code (``advisory_markdown``) in place of Satori's generic text, and the draft gets
-    the CVSS 4.0 vector PySpector rated the finding with and the severity CVSS derives from it (Satori publishes an
-    advisory only with both, agreeing).  ``findings`` are the synced findings (``jsspector_findings``), matched to
-    an issue by file and line.  A published advisory is never changed, nor a vector or a description someone else
-    set.  Returns ``(drafts updated, errors)``."""
-    from pyspector.cvss_rating import score
-
-    located: Dict[Tuple[str, int], Mapping[str, Any]] = {}
-    for finding in findings:
-        file, line = finding.get("file"), finding.get("line")
-        if file and line:
-            located[(re.sub(r"^(?:\./)+", "", str(file)), int(line))] = finding
-    done: List[Dict[str, str]] = []
-    errors: List[str] = []
-    for issue in issues:
-        issue_id = issue.get("id")
-        finding = located.get(_issue_location(issue))
-        if not isinstance(issue_id, str):
-            continue
-        if finding is None:
-            errors.append("%s: no synced finding at its location" % issue_id)
-            continue
-        vector = finding.get("cvss_vector")
-        scored = score(vector) if isinstance(vector, str) else None
-        if scored is None:
-            errors.append("%s: its finding has no CVSS rating" % issue_id)
+    def load(self) -> Optional[int]:
+        """List the repositories now: how many Satori names, or ``None`` when the listing failed."""
         try:
-            advisory = client.advisory_draft(issue_id)
-            advisory_id = advisory.get("id")
-            if not isinstance(advisory_id, str) or advisory.get("external_id"):
-                continue
-            description = str(advisory.get("description") or "")
-            rate = scored is not None and not advisory.get("cvss_vector")
-            rewrite = _satori_default(description)
-            if not (rate or rewrite):
-                continue
-            link = _SATORI_LINK.findall(description)
-            client.edit_advisory(advisory_id, vector=vector if rate else None, severity=scored[1] if rate else None,
-                                 body=advisory_markdown(finding, link[-1] if link else None) if rewrite else None)
+            names: Set[str] = set()
+            for listing in self.LISTINGS:
+                names |= self.client.listed_repositories(listing)
         except SatoriError as exc:
-            errors.append("%s: %s" % (issue_id, exc))
-            continue
-        done.append({"advisory": advisory_id, "issue": issue_id, "vector": str(vector or ""),
-                     "severity": scored[1] if scored else "", "body": "rewritten" if rewrite else "kept"})
-    return done, errors
+            self.error = str(exc)
+            self._next = self.clock() + self.retry_s
+            return None
+        self.error = None
+        self._names = names
+        self._next = self.clock() + self.refresh_s
+        return len(names)
+
+    def contains(self, name: str) -> bool:
+        if self.clock() >= self._next and self._lock.acquire(blocking=False):
+            try:
+                if self.clock() >= self._next:
+                    self.load()
+            finally:
+                self._lock.release()
+        key = repository_key(name)
+        names = self._names
+        return key in self._added or (names is not None and key in names)
+
+    def add(self, name: str) -> None:
+        self._added.add(repository_key(name))
+
+    def count(self) -> int:
+        return len((self._names or set()) | self._added)
 
 
 # --------------------------------------------------------------------------------------------
@@ -389,9 +385,6 @@ class SyncResult:
     error: Optional[str] = None
     account_refused: bool = False
     exploitability: Dict[str, int] = field(default_factory=dict)
-    #: the advisory drafts given their CVSS vector (``draft_advisories``) and why any could not be
-    advisories: List[Dict[str, str]] = field(default_factory=list)
-    advisory_errors: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v not in (None, {}, [], False, "") or k == "success"}
@@ -456,7 +449,7 @@ def _stage(report: Mapping[str, Any], stage: Path, ref: Optional[str] = None) ->
         "settings:\n"
         "  name: PySpector\n"
         "  description: %s\n"
-        "  video: https://youtu.be/FOX1lDDR_ro\n"
+        "  video: https://youtu.be/lF5hEvF4w_I\n"
         "test:\n  run:\n%s" % (json.dumps(description), lines),
         encoding="utf-8",
     )
@@ -543,8 +536,6 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         else:
             result.error = "cancelled"
             return result
-        # every issue reaches Satori ready to publish: its advisory draft, with PySpector's CVSS vector
-        result.advisories, result.advisory_errors = draft_advisories(client, issues, report["findings"])
     except SatoriError as exc:
         result.error = str(exc)
         result.account_refused = exc.account_refused
@@ -556,47 +547,10 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
                                "fingerprints": sorted(str(f.get("fingerprint")) for f in approved),
                                "confirmed_status": "TP",
                                "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        if not result.advisory_errors:
-            data["synced"][key]["advisories_format"] = ADVISORY_FORMAT
     state.update(mark_synced)
     result.success = True
     return result
 
 
-def draft_synced_advisories(client: SatoriClient, state: SyncState, runs_dir: Path,
-                            cancelled: Callable[[], bool] = lambda: False) -> List[Dict[str, str]]:
-    """The advisory drafts of the findings synced before PySpector drafted them as they are now (``ADVISORY_FORMAT``):
-    each synced execution of ``state`` whose drafts are older, rated and written from its repository's report under
-    ``runs_dir``.  An execution is marked once every one of its issues has its draft."""
-    done: List[Dict[str, str]] = []
-    for key, entry in list((state.load().get("synced") or {}).items()):
-        if cancelled():
-            break
-        if not isinstance(entry, dict) or entry.get("advisories_format") == ADVISORY_FORMAT \
-                or not entry.get("execution_id"):
-            continue
-        repo_dir = Path(runs_dir) / str(entry.get("repository") or "").replace("/", "__")
-        try:
-            document = json.loads((repo_dir / "report.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        fingerprints = set(entry.get("fingerprints") or [])
-        synced = [i for i in document.get("issues") or [] if isinstance(i, dict)
-                  and str(i.get("fingerprint")) in fingerprints]
-        findings = sync_report(document, synced, repo_dir / "checkout")["findings"]
-        try:
-            drafted, errors = draft_advisories(client, client.issues(str(entry["execution_id"])), findings)
-        except SatoriError:
-            continue
-        done.extend(drafted)
-        if not errors:
-            def mark(data: Dict[str, Any], key: str = key) -> None:
-                if isinstance(data["synced"].get(key), dict):
-                    data["synced"][key]["advisories_format"] = ADVISORY_FORMAT
-            state.update(mark)
-    return done
-
-
-__all__ = ["ADVISORY_FORMAT", "SatoriClient", "SatoriError", "SyncResult", "SyncState", "approved_findings",
-           "draft_advisories",
-           "draft_synced_advisories", "satori_error", "sync_key", "sync_report", "synchronize"]
+__all__ = ["SatoriClient", "SatoriError", "SyncResult", "SyncState", "approved_findings", "satori_error", "sync_key",
+           "sync_report", "synchronize"]

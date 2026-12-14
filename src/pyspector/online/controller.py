@@ -47,11 +47,13 @@ import threading
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from pyspector.online.discover import (DiscoveryOptions, RepoCandidate, discover_github, import_repos_file)
+from pyspector.online.discover import (Coverage, DiscoveryOptions, RepoCandidate, discover_github, discovery_query,
+                                       import_repos_file)
 from pyspector.online.estimate import Estimate, estimate, load_history
 from pyspector.online.github import GitHubClient, get_token
 from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, OnlineOptionsError, RepoContext,
@@ -75,6 +77,8 @@ POLL_S = 0.2
 JOB_GRACE_S = 2.0
 #: Every this often, verify/probe images older than :data:`IMAGE_MAX_AGE_S` are removed (whatever built them).
 IMAGE_SWEEP_S = 600.0
+#: The GitHub ``pushed:`` windows discovery has walked (:class:`~pyspector.online.discover.Coverage`).
+DISCOVERY_COVERAGE = "discovery.json"
 IMAGE_MAX_AGE_S = 3600.0
 
 
@@ -171,6 +175,11 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
     }, probes)
     add = report.checks.append
     env = probes.env()
+    if not options.local_only and not options.analyze_uncontactable:
+        add(Check("contacts", OK, "repositories whose maintainers publish no contact channel are skipped")
+            if get_token(env) else
+            Check("contacts", FAIL, "the contact check of each repository needs a GitHub token (GraphQL)",
+                  "export GITHUB_TOKEN, or pass --analyze-uncontactable"))
     docker = probes.docker_version() is not None if options.runtime != "local" else False
     if options.runtime == "docker":
         pass  # the generic docker check already fails when the daemon is unreachable
@@ -221,7 +230,9 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
         profile = options.satori_profile or env.get("SATORI_PROFILE") or "default"
         try:
             account = client.whoami()
-            client.query(["--page", "1", "--quantity", "1", "issues"])
+            # the paging options go after the subcommand: before it the CLI ignores them and lists every issue,
+            # which outgrew the query's 90 s once the organization held a few hundred
+            client.query(["issues", "--page", "1", "--quantity", "1"])
         except SatoriError as exc:
             add(Check("satori", FAIL, "profile %s: %s" % (profile, exc),
                       "authenticate %s (a CLI token under the profile) or pass --satori-profile" % options.satori_cli))
@@ -341,6 +352,7 @@ class OnlineController:
         self._latest: Dict[str, RepoResult] = {}
         self._source_trees: Dict[str, str] = {}
         self._source_trees_lock = threading.Lock()
+        self._reported: Optional[Any] = None             # repositories Satori already holds (not analyzed again)
         self._max_active = 0
         self.summary: Optional[OnlineSummary] = None
 
@@ -452,6 +464,29 @@ class OnlineController:
         self._max_active = 0
         run_dir.clear_stop()           # we hold the lock: a stop flag found now is stale
 
+    def _reported_repositories(self, events: EventLog) -> Optional[Any]:
+        """The repositories Satori already holds an issue or advisory for, listed before the first job: a run that
+        synchronizes with Satori does not analyze them again (``--analyze-reported`` does).  The listing is
+        mandatory, as JSSpector's: when it fails the pass stops (it would report those repositories twice); a later
+        refresh that fails keeps the last set."""
+        opts = self.options
+        if not opts.satori_sync or opts.analyze_reported or opts.dry_run or opts.local_only:
+            return None
+        client = opts.satori()
+        if client is None:
+            return None
+        from pyspector.online.satori import ReportedRepositories
+
+        reported = ReportedRepositories(client)
+        count = reported.load()
+        if count is None:
+            from pyspector.online.satori import SatoriError
+
+            events.emit("satori.reported", ok=False, error=reported.error)
+            raise SatoriError("cannot list the repositories Satori already holds: %s" % reported.error)
+        events.emit("satori.reported", ok=True, repositories=count)
+        return reported
+
     def _install_signal_handlers(self) -> Dict[int, Any]:
         if threading.current_thread() is not threading.main_thread():
             return {}
@@ -483,6 +518,9 @@ class OnlineController:
             src = Path(str(queue) + suffix)
             if src.exists():
                 shutil.move(str(src), str(archive / ("queue-%s.sqlite%s" % (stamp, suffix))))
+        walked = run_dir.root / DISCOVERY_COVERAGE          # the windows walked for that queue go with it
+        if walked.exists():
+            shutil.move(str(walked), str(archive / ("discovery-%s.json" % stamp)))
         events.emit("queue.archived", archive=str(archive))
 
     def _docker_in_use(self) -> bool:
@@ -526,6 +564,9 @@ class OnlineController:
             events.emit("run.start", resumed=resumed, concurrency=plan.concurrency, local_only=opts.local_only,
                         evolve=evolution.enabled, dry_run=opts.dry_run, runtime=opts.runtime,
                         run_minutes=opts.run_minutes, config=snapshot_config(opts.to_config()))
+            if opts.satori_sync and not opts.dry_run:
+                self._install_callbacks(events)
+            self._reported = self._reported_repositories(events)
             if opts.resume:
                 counts["recovered"] = queue.recover_inflight()
                 if counts["recovered"]:
@@ -627,16 +668,25 @@ class OnlineController:
             detail = {"source": "repos-file", "errors": len(parsed.errors), "duplicates": parsed.duplicates}
         else:
             client = self.github_client or GitHubClient(token=get_token(), should_stop=self._stop.is_set)
+            wanted = DiscoveryOptions(
+                language=opts.language, since=parse_since(opts.since),
+                until=parse_timestamp(opts.until) if opts.until else None, min_stars=opts.min_stars,
+                max_size_kb=opts.max_size_kb, limit=opts.limit)
+            # streamed windows are in the queue once walked: the next pass goes on from where this one stops
+            coverage, coverage_path = None, Path(opts.state_dir).expanduser() / DISCOVERY_COVERAGE
+            if stream and not opts.limit and wanted.since is not None:
+                coverage = Coverage.load(coverage_path, discovery_query(wanted), wanted.since)
             found = discover_github(
-                client, DiscoveryOptions(
-                    language=opts.language, since=parse_since(opts.since),
-                    until=parse_timestamp(opts.until) if opts.until else None, min_stars=opts.min_stars,
-                    max_size_kb=opts.max_size_kb, limit=opts.limit),
-                should_stop=self._stop.is_set, on_batch=on_batch if stream else None)
+                client, wanted, should_stop=self._stop.is_set, on_batch=on_batch if stream else None,
+                coverage=coverage, on_covered=lambda walked: walked.save(coverage_path))
             candidates = list(found.candidates)
             notes.extend(found.notes)
             detail = {"source": "github", "queries": found.queries, "raw": found.raw, "rejected": found.rejected,
                       "truncated": found.truncated}
+            if coverage is not None and wanted.since is not None:
+                until = wanted.until or datetime.now(timezone.utc)
+                detail["walked_hours"] = round(coverage.walked_within(wanted.since, until).total_seconds() / 3600, 1)
+                detail["window_hours"] = round((until - wanted.since).total_seconds() / 3600, 1)
         new = (queue.enqueue_many(candidates) if candidates else 0) + streamed["enqueued"]
         events.emit("discover.end", discovered=len(candidates), enqueued=new, **detail)
         self.progress("discovered %d repositories (%d new)" % (len(candidates), new))
@@ -775,24 +825,6 @@ class OnlineController:
         hb.start()
         st = threading.Thread(target=status, name="online-status", daemon=True)
         st.start()
-        if opts.satori_sync and not opts.local_only:
-            def advisories() -> None:
-                """Advisory drafts, with PySpector's CVSS vectors, for the findings synced before the sync drafted
-                them (a sync drafts its own); never holds up the pass."""
-                from pyspector.online.satori import SyncState, draft_synced_advisories
-
-                try:
-                    client = opts.satori()
-                    drafted = draft_synced_advisories(client, SyncState(run_dir.root / "satori-sync.json"),
-                                                      run_dir.root / "runs", cancelled=self._stop.is_set
-                                                      ) if client is not None else []
-                except Exception as exc:  # noqa: BLE001 - advisory drafts never fail a pass
-                    events.emit("satori.advisories", error="%s: %s" % (type(exc).__name__, exc))
-                    return
-                if drafted:
-                    events.emit("satori.advisories", drafted=len(drafted), advisories=drafted)
-
-            threading.Thread(target=advisories, name="online-advisories", daemon=True).start()
         governor: Optional[Governor] = None
         if governing:
             def report(payload: Dict[str, Any]) -> None:
@@ -842,7 +874,7 @@ class OnlineController:
                 None if self.context_hooks else GitHubClient(token=get_token(), should_stop=self._stop.is_set))
         ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget, github=github,
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
-                          verification_slots=verification_slots,
+                          verification_slots=verification_slots, reported=self._reported,
                           source_trees=self._source_trees, source_trees_lock=self._source_trees_lock,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
@@ -927,6 +959,9 @@ class OnlineController:
         elif result.outcome == "skipped":
             ok = queue.skip(row.id, owner, result.reason or "skipped", resolved_revision=result.revision or None)
             after = SKIPPED if ok else "lease-lost"
+        elif result.outcome == "failed" and result.retryable and result.retry_after_s > 0:
+            ok = queue.defer(row.id, owner, result.reason, until=queue.clock() + result.retry_after_s)
+            after = "deferred" if ok else "lease-lost"
         elif result.outcome in ("failed", "timeout"):
             status = queue.fail(row.id, owner, result.reason or result.outcome, retryable=result.retryable)
             after = status or "lease-lost"
@@ -941,10 +976,32 @@ class OnlineController:
             (" - " + result.reason) if result.reason and result.outcome != "done" else ""))
 
     # -- summary ----------------------------------------------------------------------------
+    def _install_callbacks(self, events: EventLog) -> None:
+        """Satori's security callbacks name the oracle of every sandbox of a run that synchronizes with Satori, as
+        the sync's own account (``pyspector.verify.callbacks``): payloads reference a real external host, the verifier
+        mirrors each out-of-band hit to it and the published proofs say Satori recorded it."""
+        from pyspector.online.satori import SatoriError
+        from pyspector.verify import callbacks
+
+        try:
+            token = self.options.satori().token()
+        except SatoriError as exc:
+            events.emit("satori.callbacks", enabled=False, error=str(exc)[:200])
+            return
+        if not token:
+            events.emit("satori.callbacks", enabled=False, error="the Satori CLI has no token")
+            return
+        organization = os.environ.get("SATORI_ORGANIZATION") or None
+        callbacks.install(callbacks.CallbackLeases(lambda: callbacks.register(token, organization)))
+        events.emit("satori.callbacks", enabled=True)
+
     def _finish(self, run_dir: RunDir, events: EventLog, queue: Optional[RepoQueue], plan: ResourcePlan,
                 evolution: EvolutionPlan, evolver: Optional[Evolver], status: str, error: str, wall_start: float,
                 started_at: str, resumed: bool, counts: Dict[str, int], notes: List[str],
                 publish: Optional[Dict[str, Any]] = None) -> OnlineSummary:
+        from pyspector.verify import callbacks
+
+        callbacks.install(None)
         wall_s = max(0.0, self.clock() - wall_start)
         latest = list(self._latest.values())
         metrics = compute_metrics(latest, wall_s)

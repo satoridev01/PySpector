@@ -58,7 +58,9 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
+from pyspector.verify.carriers import single_segment_path_input
 from pyspector.verify.families.base import (
     EvalContext,
     EvalOutcome,
@@ -67,6 +69,7 @@ from pyspector.verify.families.base import (
     legitimate_control,
     negative_control,
     new_plan,
+    read_project_file,
 )
 from pyspector.verify.families.command import (
     _Evaluator,
@@ -237,7 +240,7 @@ def locate_call(descriptor: FindingDescriptor, source_text: Optional[str]) -> Op
     if not source_text:
         return None
     try:
-        tree = ast.parse(source_text)
+        tree = parse_source(source_text)
     except (SyntaxError, ValueError):
         return None
     call = _find_call(tree, descriptor)
@@ -903,6 +906,11 @@ class SqlDifferentialVerifier(FamilyVerifier):
         ctl = factory.token("ctl").token
         t = Tokens(tok=tok, h2=h2, ctl=ctl)
         r = render_shape(sc, spec, t)
+        if variant == "path" and any("/" in v for v in (r.attack, r.contradiction, r.benign) if v) \
+                and single_segment_path_input(ctx.active_route, ctx.descriptor):
+            # a '/' never reaches a path parameter that matches one segment: the request answers 404 (89 findings of
+            # run43-30d in two days sent ``-1) OR 'T' = 'T' /*`` there); the shapes closing with ``--`` take the slot
+            return None
         try:
             attack = ctx.request(r.attack, variant)
             controls: List[ControlSpec] = [negative_control(ctx, r.benign, variant, name="negative")]
@@ -981,6 +989,12 @@ class SqlVerifier(SqlDifferentialVerifier):
 
     def analyze(self, ctx: PlanContext) -> SqlContext:
         return analyze_sql_context(ctx.descriptor, self.source_text(ctx))
+
+    def static_refusal(self, descriptor: FindingDescriptor, project_root: Any) -> Optional[str]:
+        """The refusal planning would reach from the statement's source (a statement built with SQLAlchemy's
+        expression API binds the request values): decided before the app is built."""
+        source = read_project_file(project_root, descriptor.sink.location.file or descriptor.file_path)
+        return analyze_sql_context(descriptor, source).refusal if source is not None else None
 
 
 VERIFIER = SqlVerifier()

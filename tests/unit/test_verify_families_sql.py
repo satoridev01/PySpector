@@ -384,6 +384,39 @@ def make_ctx(d: FindingDescriptor, source: Optional[str] = None, limit: int = 8,
                       recipe=recipe or RequestRecipe(), limit=limit, project_root=root)
 
 
+class PathAdapter(FakeAdapter):
+    def variants(self, app, route, descr):
+        return ["path"]
+
+    def build_request(self, app, route, descr, value, variant):
+        from urllib.parse import quote
+        return RequestSpec(method="GET", path="/items/" + quote(value, safe=""), encoding=variant)
+
+
+class PathRoute(FakeRoute):
+    path = "/items/{item_id}"
+
+
+def test_a_one_segment_path_parameter_gets_no_payload_with_a_slash(tmp_path):
+    # ``-1) OR 'T' = 'T' /*`` in a {item_id} segment: the '/' splits the path and the request answers 404
+    from dataclasses import replace
+    from urllib.parse import unquote
+    from pyspector.findings.model import InputSpec
+
+    d = replace(descriptor(source_name="item_id"),
+                required_inputs=[InputSpec(name="item_id", location="path", role="tainted", required=True)])
+    (tmp_path / "app.py").write_text('def h(item_id):\n    cur.execute("SELECT * FROM items WHERE id = " + item_id)\n',
+                                     encoding="utf-8")
+    ctx = PlanContext(descriptor=d, app=FakeApp(), route=PathRoute(), adapter=PathAdapter(),
+                      canary_factory=CanaryFactory(seed=7), canary_dir="/canary", oracle_url="http://oracle",
+                      recipe=RequestRecipe(), limit=8, project_root=tmp_path)
+    plans = SqlVerifier().build_plans(ctx)
+    assert plans
+    for plan in plans:
+        for spec in [plan.request] + [c.request for c in plan.controls]:
+            assert "/" not in unquote(spec.path[len("/items/"):]), spec.path
+
+
 QUOTED = (
     "def h(name):\n"
     "    cur.execute(\"SELECT id, name FROM users WHERE name = '\" + name + \"'\")\n"
@@ -715,3 +748,39 @@ def test_sql_verifier_is_auto_discovered():
         assert verifier.supports(descriptor())
     finally:
         families_base.reset_registry()
+
+
+
+# two statements of the online run: one built with SQLAlchemy's expression API (refused), one from SQL text
+EXPRESSION_API = """from sqlalchemy import select, update
+
+
+def refresh(body, db, stored):
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == stored.user_id)
+        .values(revoked=True)
+    )
+"""
+SQL_TEXT = """def search(conn, author):
+    rows = conn.execute(f"SELECT id, author, body FROM comments WHERE author = '{author}'").fetchall()
+    return rows
+"""
+
+
+def _at(path, line, expression):
+    return FindingDescriptor(
+        finding_id="pys1-%016x" % line, fingerprint="f" * 40, rule_id="SQL", family="sql-injection",
+        sink_family="db-execute", classification="causal",
+        sink=SinkInfo(call="db.execute", location=Location(file=path, line=line),
+                      argument=ArgumentInfo(index=0, expression=expression)),
+        verifier="sql", file_path=path, line_number=line, code="db.execute(")
+
+
+def test_a_statement_built_with_the_expression_api_is_refused_from_its_source_before_any_app_is_built(tmp_path):
+    (tmp_path / "auth.py").write_text(EXPRESSION_API)
+    (tmp_path / "comments.py").write_text(SQL_TEXT)
+    refused = sqlmod.VERIFIER.static_refusal(_at("auth.py", 5, "update(RefreshToken)"), tmp_path)
+    assert refused and "expression API (update(...))" in refused
+    assert sqlmod.VERIFIER.static_refusal(_at("comments.py", 2, "f'SELECT ...'"), tmp_path) is None
+    assert sqlmod.VERIFIER.static_refusal(_at("missing.py", 1, "x"), tmp_path) is None     # unreadable: no opinion

@@ -85,7 +85,8 @@ def test_verified_and_fixed_findings_validate(flask_scan):
     assert item["exploitation"]["outcome"] == "verified"
     assert item["exploitation"]["controls"] and item["exploitation"]["evidence"]["sink"]["matched_planned_sink"]
     assert item["exploitation"]["evidence"]["oracle"]["observed"] is True
-    assert item["poc"]["command"].startswith("curl ")
+    # published, the application is the reader's TARGET_HOST, as JSSpector's reproductions name it
+    assert item["poc"]["command"].startswith('TARGET_HOST="${TARGET_HOST:-127.0.0.1}"; curl ')
     assert item["fix"]["outcome"] == "proven" and len(item["fix"]["validation"]["steps"]) == 6
     assert out["verify"]["mode"] == "strict" and out["verify"]["runtime"] == "local"
     assert out["verify"]["summary"]["verified"] == 1 and out["verify"]["summary"]["fixes_proven"] == 1

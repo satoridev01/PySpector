@@ -519,7 +519,41 @@ def test_external_includes_and_unknown_views_are_skipped(tmp_path: Path):
         "app/views.py": "from django.http import HttpResponse\n\n\ndef f(request):\n    return HttpResponse('x')\n",
     })
     app = discover(root)
-    assert [r.path for r in app.routes] == ["/ok/"]
+    # Django's own login view is routed (the sandbox signs in through it); the rest stays out
+    assert [(r.path, ",".join(r.methods)) for r in app.routes if r.path != "/ok/"] == [("/login/", "GET"),
+                                                                                       ("/login/", "POST")]
+    assert [r.path for r in app.routes if r.path != "/login/"] == ["/ok/"]
+
+
+def test_the_logins_django_apps_route_from_django_and_simplejwt_are_their_login_routes(tmp_path: Path):
+    """run43-30d's Django apps had no login route the sandbox could use while their urls.py routed
+    django.contrib.auth's LoginView (two apps), included django.contrib.auth.urls (two) or routed simplejwt's
+    TokenObtainPairView (one)."""
+    from pyspector.verify.recipes_runtime import discover_auth_endpoints
+
+    root = project(tmp_path, {
+        "proj/urls.py": '''
+            from django.contrib.auth import views as auth_views
+            from django.urls import include, path
+            from rest_framework_simplejwt.views import TokenObtainPairView
+
+            urlpatterns = [
+                path("login/", auth_views.LoginView.as_view(template_name="users/login.html"), name="login"),
+                path("accounts/", include("django.contrib.auth.urls")),
+                path("api/token/", TokenObtainPairView.as_view(), name="token_obtain_pair"),
+            ]
+        ''',
+    })
+    app = discover(root)
+    assert table(app) == [
+        ("GET", "/login/", "LoginView.get", ""),
+        ("POST", "/login/", "LoginView.post", ""),
+        ("GET", "/accounts/login/", "LoginView.get", ""),
+        ("POST", "/accounts/login/", "LoginView.post", ""),
+        ("POST", "/api/token/", "TokenObtainPairView.post", ""),
+    ]
+    login, _ = discover_auth_endpoints(app)
+    assert login is not None and login.path == "/login/"
 
 
 def test_non_constant_route_is_noted_not_guessed(tmp_path: Path):
@@ -1319,8 +1353,12 @@ def test_launch_plan_runserver_with_override_and_migrate(tmp_path: Path):
     launch.validate()
     assert launch.command == ["python", "manage.py", "runserver", "--noreload", "0.0.0.0:{port}"]
     assert launch.env["DJANGO_SETTINGS_MODULE"] == SETTINGS_NAME
-    assert launch.setup_commands == [["python", "manage.py", "migrate", "--noinput", "--run-syncdb",
-                                      "--settings=" + BUILD_SETTINGS_NAME]]
+    assert launch.setup_commands[0] == ["python", "manage.py", "migrate", "--noinput", "--run-syncdb",
+                                        "--settings=" + BUILD_SETTINGS_NAME]
+    # then the sandbox's ordinary account, in the schema just created
+    assert launch.setup_commands[1][:4] == ["python", "manage.py", "shell", "--settings=" + BUILD_SETTINGS_NAME]
+    assert launch.setup_commands[1][4] == "-c" and "create_user" in launch.setup_commands[1][5]
+    assert len(launch.setup_commands) == 2
     assert sorted(launch.extra_files) == ["pyspector_build_settings.py", "pyspector_settings.py",
                                           "pyspector_support/__init__.py", "pyspector_support/apps.py"]
     assert launch.requirements_files == ["requirements.txt"] and launch.workdir == "."
@@ -1496,6 +1534,43 @@ def test_build_settings_target_the_seed_directory_and_supply_env_dummies(tmp_pat
     name, hosts = out.strip().splitlines()
     assert name == str(work / "pyspector_seed" / "default.sqlite3") and hosts == "['*']"
     assert (work / "pyspector_seed").is_dir()
+
+
+def test_mailers_keep_mail_in_memory_without_the_email_backend_django_refuses_beside_them(tmp_path: Path):
+    # as an online run's Django 6.1 project configures mail
+    settings = SETTINGS + (
+        '    MAILERS = {"default": {"BACKEND": "django.core.mail.backends.smtp.EmailBackend",\n'
+        '                           "OPTIONS": {"host": "localhost", "port": None, "use_tls": True}}}\n')
+    root = project(tmp_path / "src", {"proj/urls.py": "urlpatterns = []\n"}, settings=settings)
+    app = discover(root)
+    work = tmp_path / "work"
+    shutil.copytree(root, work)
+    materialise(app, work)
+    out = run_python(work, "import json, pyspector_settings as s; "
+                           "print(json.dumps([s.MAILERS, hasattr(s, 'EMAIL_BACKEND')]))")
+    mailers, has_email_backend = json.loads(out)
+    assert mailers == {"default": {"BACKEND": "django.core.mail.backends.locmem.EmailBackend"}}
+    assert has_email_backend is False
+
+
+def test_build_settings_migrate_a_server_database_into_the_seed_directory(tmp_path: Path):
+    # settings choosing PostgreSQL from the app's environment, as an online run's projects declare it
+    settings = SETTINGS.replace(
+        'DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": "db.sqlite3"}}',
+        'import os\n    DATABASES = {"default": {"ENGINE": "django.db.backends.postgresql", '
+        '"NAME": os.environ.get("POSTGRES_DB", ""), "HOST": os.environ.get("POSTGRES_HOST", "")}, '
+        '"files": {"ENGINE": "django.db.backends.sqlite3", "NAME": "files.sqlite3"}}')
+    root = project(tmp_path / "src", {"proj/urls.py": "urlpatterns = []\n"}, settings=settings)
+    app = discover(root)
+    work = tmp_path / "work"
+    shutil.copytree(root, work)
+    materialise(app, work)
+    out = run_python(work, "import json, pyspector_build_settings as b; print(json.dumps(b.DATABASES))",
+                     env={"POSTGRES_DB": "rowset", "POSTGRES_HOST": "db"})
+    databases = json.loads(out)
+    seed = work / "pyspector_seed"
+    assert databases["default"] == {"ENGINE": "django.db.backends.sqlite3", "NAME": str(seed / "default.sqlite3")}
+    assert databases["files"]["NAME"] == str(seed / "files.sqlite3")
 
 
 def test_launch_spec_runs_in_the_local_sandbox_with_csrf_disabled(tmp_path: Path, monkeypatch):

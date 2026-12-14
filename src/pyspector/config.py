@@ -27,6 +27,9 @@ DEFAULT_CONFIG = {
         ".venv", "venv", ".git", "__pycache__", "build", "dist", "*.egg-info",
         # Dependency / vendored directories
         "node_modules", "bower_components", "vendor",
+        # the installed packages of a virtualenv committed under any name (.venv312, myenv, agent_env: 336 findings
+        # of a day in run43-30d were third-party code there)
+        "site-packages",
         # Add test fixture exclusions
         "*/tests/fixtures/*",
         "*/test/fixtures/*",

@@ -44,6 +44,8 @@ START_ERROR_REASONS = (
 
 
 DOCKERENV_PATH = "/.dockerenv"
+#: The variable that gives the app under test (and every process it starts) the canary directory, as the app sees it.
+CANARY_DIR_ENV = "PYSPECTOR_CANARY_DIR"
 
 
 def require_disposable() -> bool:
@@ -131,8 +133,8 @@ class HttpResult:
         )
 
 
-#: System packages a launch may ask the image to install (apt, at build time): a fixed allowlist, so repository data
-#: never names what is installed.
+#: System packages a start remedy may add to the image on its own (apt, at build time): a fixed allowlist.  The packages
+#: the project's own container definition installs are taken as it declares them (``LaunchSpec.base_packages``).
 ALLOWED_SYSTEM_PACKAGES = frozenset({
     "build-essential",
     "libpq-dev",                          # pg_config: psycopg2 built from source
@@ -140,7 +142,16 @@ ALLOWED_SYSTEM_PACKAGES = frozenset({
     "default-libmysqlclient-dev", "pkg-config",   # mysql_config: mysqlclient built from source
     "libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1",   # shared libraries cv2 loads
     "libldap-dev", "libsasl2-dev",        # python-ldap built from source
+    # runtime libraries binary wheels link against (verify.start_remedies._RUNTIME_LIBRARIES)
+    "libmariadb3", "libgomp1", "libodbc2", "libexpat1", "libcairo2", "libtk8.6", "libpulse0", "libegl1",
+    "libportaudio2",                      # PortAudio, which sounddevice loads at import
+    "libpango-1.0-0", "libpangoft2-1.0-0",    # Pango and GObject, which WeasyPrint loads at import
+    "git",                                # pip installing a requirement the project declares as a git+ URL
 })
+#: A system package name as apt and apk spell one; nothing else reaches an install command.
+SYSTEM_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]*$")
+#: The package tools a declared container definition installs with, as the sandbox runs them.
+PACKAGE_TOOLS = ("apk", "apt-get")
 
 
 @dataclass
@@ -163,6 +174,10 @@ class LaunchSpec:
     * ``base_image`` / ``python_version``: the runtime the project declares (see
       :mod:`pyspector.verify.adapters.environment`); ``runtime_alternatives`` are its other declared
       runtimes, tried in order when the dependencies do not install on this one.
+    * ``base_packages`` / ``base_package_tool``: the system packages the declared image's own definition
+      installs, and the tool it installs them with (``apk`` or ``apt-get``); installed first.
+    * ``setup_env``: settings the ``setup_commands`` need besides the app's own ``env`` (see
+      :func:`pyspector.verify.services.setup_environment`): what a start remedy set for them.
     """
 
     command: List[str] = field(default_factory=list)
@@ -183,7 +198,10 @@ class LaunchSpec:
     scratch_dirs: List[str] = field(default_factory=list)      # absolute dirs outside /app the app writes (tmpfs)
     base_image: Optional[str] = None                           # the declared runtime image (adapters.environment)
     runtime_source: str = ""                                   # where it was declared ("path:line" or "default")
-    runtime_alternatives: List[Dict[str, str]] = field(default_factory=list)   # other declared runtimes, in order
+    runtime_alternatives: List[Dict[str, Any]] = field(default_factory=list)   # other declared runtimes, in order
+    base_packages: List[str] = field(default_factory=list)     # what the declared image's definition installs
+    base_package_tool: str = ""                                # and with which tool (PACKAGE_TOOLS)
+    setup_env: Dict[str, str] = field(default_factory=dict)    # settings setup_commands need too (see above)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -202,7 +220,7 @@ class LaunchSpec:
         for rel in [self.workdir] + list(self.requirements_files) + list(self.extra_files) + list(self.writable_dirs) \
                 + list(self.seeded_dirs):
             safe_relative(rel)
-        for key, value in self.env.items():
+        for key, value in list(self.env.items()) + list(self.setup_env.items()):
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)) or "\x00" in str(value):
                 raise ValueError("invalid environment variable %r" % (key,))
         for path in self.scratch_dirs:
@@ -210,17 +228,35 @@ class LaunchSpec:
         unknown = [p for p in self.system_packages if p not in ALLOWED_SYSTEM_PACKAGES]
         if unknown:
             raise ValueError("system packages outside the allowlist: %s" % ", ".join(map(repr, unknown)))
+        if self.base_packages and self.base_package_tool not in PACKAGE_TOOLS:
+            raise ValueError("unknown package tool %r" % (self.base_package_tool,))
+        malformed = [p for p in self.base_packages if not SYSTEM_PACKAGE_NAME.match(str(p))]
+        if malformed:
+            raise ValueError("malformed system package names: %s" % ", ".join(map(repr, malformed)))
 
 
 #: System locations a scratch directory may never cover (they hold the interpreter, the project or the sandbox).
 _SYSTEM_ROOTS = frozenset({"", "app", "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "root",
                            "run", "sbin", "sys", "usr", "var", "oracle", "state", "canary", "pyspector", "tmp"})
 _SCRATCH = re.compile(r"^(?:/[A-Za-z0-9_.@+-]+){1,4}$")
+#: System directories whose subdirectories belong to the applications that create them (``/var/lib/<app>``,
+#: ``/var/log/<app>``): an app's own one may be a scratch directory, never the system directory itself.
+_APP_SUBDIR_PARENTS = frozenset({("var", "lib"), ("var", "log")})
+#: What breaks Docker's mount arguments: ``:`` ends a ``--tmpfs`` path, ``,`` and ``"`` are ``--mount`` syntax.
+_UNMOUNTABLE = re.compile(r'[:,"\x00-\x1f\x7f]')
+
+
+def mountable(rel: str) -> bool:
+    """Whether a normalised project-relative directory can be named in Docker's ``--tmpfs`` and ``--mount``
+    arguments: any name the project uses (``cleaned data``, ``exit-exam-trainer (1)/uploads``, non-ASCII letters),
+    but none with ``:``, ``,``, ``"`` or a control character."""
+    return bool(rel) and not _UNMOUNTABLE.search(rel)
 
 
 def safe_scratch_dir(path: str) -> str:
     """``path`` normalised if it is an absolute directory outside the system and sandbox locations (``/data``,
-    ``/srv/app/uploads``, ``/var/lib/app`` is refused as under ``/var``); raises :class:`ValueError` otherwise."""
+    ``/srv/app/uploads``, an app's own ``/var/lib/<app>`` or ``/var/log/<app>``; ``/var/lib`` itself is refused);
+    raises :class:`ValueError` otherwise."""
     import posixpath
 
     if not isinstance(path, str) or not path.startswith("/"):
@@ -228,7 +264,8 @@ def safe_scratch_dir(path: str) -> str:
     norm = posixpath.normpath(path)
     if not _SCRATCH.match(norm) or ".." in norm.split("/"):
         raise ValueError("invalid scratch directory %r" % (path,))
-    if norm.split("/")[1] in _SYSTEM_ROOTS:
+    parts = norm.split("/")[1:]
+    if parts[0] in _SYSTEM_ROOTS and not (len(parts) >= 3 and tuple(parts[:2]) in _APP_SUBDIR_PARENTS):
         raise ValueError("scratch directory under a system location: %r" % (path,))
     return norm
 
@@ -337,6 +374,10 @@ def remap_probe_env(probe_env: Optional[Dict[str, str]], probe_dir: Optional[Pat
 class RunningApp(ABC):
     """A started application plus its oracle service.  All paths given to ``file_exists`` /
     ``read_file`` are as the *app* sees them (relative paths are relative to the project root)."""
+
+    #: The sandbox account this instance signed in, ``(session, the requests that minted it)`` (the engine's
+    #: ``_run_plan``): later plans send their requests with it rather than registering and logging in again.
+    sandbox_sign_in: Any = None
 
     @property
     @abstractmethod

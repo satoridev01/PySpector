@@ -27,6 +27,13 @@ pub struct Access {
     pub is_call: bool,
 }
 
+/// String methods applied to a value after it is read (`request.headers.get("Authorization", "").replace("Bearer ", "")`):
+/// their argument is not the key the request is read with.
+const VALUE_TRANSFORMS: &[&str] = &[
+    "replace", "strip", "lstrip", "rstrip", "split", "rsplit", "lower", "upper", "casefold", "title",
+    "removeprefix", "removesuffix", "encode", "decode", "partition", "rpartition", "splitlines",
+];
+
 pub fn access_of(expr: &AstNode) -> Access {
     let mut node = expr;
     while matches!(node.node_type.as_str(), "Await" | "Starred") {
@@ -40,12 +47,22 @@ pub fn access_of(expr: &AstNode) -> Access {
     let mut comps: Vec<String> = Vec::new();
     let mut cur = node;
     let mut first = true;
+    // the key comes from the outermost access that reads the request, past the transforms of the value it read
+    // (string methods, numeric indexes of their result)
+    let mut keyed = false;
     loop {
         match cur.node_type.as_str() {
             "Call" => {
+                let transform = child(cur, "func")
+                    .filter(|f| f.node_type == "Attribute")
+                    .and_then(|f| fstr(f, "attr"))
+                    .map_or(false, |a| VALUE_TRANSFORMS.contains(&a));
                 if first {
                     is_call = true;
+                }
+                if !keyed && !transform {
                     key = children(cur, "args").first().and_then(|a| const_str(a).map(|s| s.to_string()));
+                    keyed = true;
                 }
                 match child(cur, "func") {
                     Some(f) => cur = f,
@@ -53,8 +70,11 @@ pub fn access_of(expr: &AstNode) -> Access {
                 }
             }
             "Subscript" => {
-                if first {
-                    key = child(cur, "slice").and_then(|s| const_str(s).map(|s| s.to_string()));
+                let slice = child(cur, "slice");
+                let numeric = slice.map_or(false, |s| s.node_type == "Constant" && const_str(s).is_none());
+                if !keyed && !numeric {
+                    key = slice.and_then(|s| const_str(s).map(|s| s.to_string()));
+                    keyed = true;
                 }
                 match child(cur, "value") {
                     Some(v) => cur = v,
@@ -266,6 +286,18 @@ mod tests {
         assert_eq!(c.kind, "http-path");
         let c = classify(&call(dotted(&["request", "get"]), vec![constant("cmd")]), &no_alias);
         assert_eq!(c.kind, "http-any");
+    }
+
+    #[test]
+    fn the_key_is_the_one_the_request_is_read_with_not_a_transform_of_the_value() {
+        // request.headers.get("Authorization", "").replace("Bearer ", "")
+        let read = call(dotted(&["request", "headers", "get"]), vec![constant("Authorization"), constant("")]);
+        let c = classify(&call(attr(read, "replace"), vec![constant("Bearer "), constant("")]), &no_alias);
+        assert_eq!((c.kind, c.name.as_deref()), ("http-header", Some("Authorization")));
+        // request.form.get("email").lower()
+        let read = call(dotted(&["request", "form", "get"]), vec![constant("email")]);
+        let c = classify(&call(attr(read, "lower"), vec![]), &no_alias);
+        assert_eq!((c.kind, c.name.as_deref()), ("http-form", Some("email")));
     }
 
     #[test]

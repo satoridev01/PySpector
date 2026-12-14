@@ -25,6 +25,14 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from pyspector.fix.operators.base import FixOperator
 
+#: Causal families no deterministic operator rewrites: their fixes come from the AI lane alone (the engine answers
+#: ``NoSafeFix`` and the lane proposes a fix that the same proof checks).  A regular expression's catastrophic
+#: backtracking has no general rewrite that keeps what the pattern accepts; a query field's type (a string, an
+#: ``ObjectId``, a number) is the application's to state before it reaches a NoSQL filter; a JWT's key and algorithm
+#: are the application's configuration, which no operator can know; an archive's safe extraction depends on the
+#: Python version (tarfile's filter argument) and on what the application keeps of each member.
+AI_FIX_FAMILIES = ("redos", "nosql-injection", "jwt-forgery", "zip-slip")
+
 
 class RegistryError(Exception):
     """The registry is inconsistent (duplicate id, bad operator module...)."""

@@ -41,6 +41,7 @@ from pyspector.verify.oracle import client as oracle_client
 from pyspector.verify.oracle.server import OracleServer
 from pyspector.verify.sandbox import base as _base
 from pyspector.verify.sandbox.base import (
+    CANARY_DIR_ENV,
     HttpResult,
     LaunchSpec,
     PreparedApp,
@@ -183,6 +184,14 @@ def _kill_group(proc: "subprocess.Popen[bytes]", grace_s: float = 3.0) -> None:
         pass
 
 
+def host_python() -> str:
+    """The Python interpreter that runs a project's code on this host: this interpreter, or, in the standalone
+    binary (whose ``sys.executable`` is the binary itself, so ``-m venv`` would run PySpector), the system's."""
+    if not getattr(sys, "frozen", False) and sys.executable:
+        return sys.executable
+    return shutil.which("python3") or shutil.which("python") or "python3"
+
+
 class LocalSandbox(Sandbox):
     kind = "local"
 
@@ -198,7 +207,7 @@ class LocalSandbox(Sandbox):
         """``python``: interpreter for the app (default: this interpreter; with ``install_deps`` it
         creates the venv).  ``install_env``: extra variables for dependency installs only (e.g.
         ``PIP_INDEX_URL``/proxy settings) - the host env is otherwise never forwarded."""
-        self.python = python or sys.executable
+        self.python = python or host_python()
         self.install_deps = install_deps
         self.allow_unsafe = allow_unsafe
         self.work_root = work_root
@@ -291,8 +300,10 @@ class LocalPreparedApp(PreparedApp):
                 return [str(candidate)] + argv[1:]
         return list(argv)
 
-    def _run_build_step(self, argv: List[str], reason: str, what: str) -> None:
-        env = self._env(extra={"PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1", **self.sandbox.install_env})
+    def _run_build_step(self, argv: List[str], reason: str, what: str,
+                        settings: Optional[Dict[str, str]] = None) -> None:
+        env = self._env(extra={"PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1", **self.sandbox.install_env,
+                               **(settings or {})})
         try:
             proc = subprocess.run(self._resolve_argv(argv), cwd=str(self.workdir), env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -341,8 +352,10 @@ class LocalPreparedApp(PreparedApp):
                                          "dependency-install-failed", "pip install -r %s" % req)
                 for argv in self.launch.install_commands:
                     self._run_build_step(argv, "dependency-install-failed", " ".join(argv))
+        from pyspector.verify.services import setup_environment
+
         for argv in self.launch.setup_commands:
-            self._run_build_step(argv, "build-failed", " ".join(argv))
+            self._run_build_step(argv, "build-failed", " ".join(argv), settings=setup_environment(self.launch))
         self.timing["build_s"] = round(time.monotonic() - started, 4)
 
     def environment(self) -> Dict[str, str]:
@@ -426,7 +439,7 @@ class LocalRunningApp(RunningApp):
         extra.update(probe_env)
         extra.setdefault("PYSPECTOR_RUN_ID", p.run_id)
         extra["PYSPECTOR_ORACLE_URL"] = self.oracle.base_url
-        extra["PYSPECTOR_CANARY_DIR"] = self.canary_dir
+        extra[CANARY_DIR_ENV] = self.canary_dir
         extra["PYSPECTOR_BIND_HOST"] = "127.0.0.1"      # the exploited app must never listen on the LAN
         if p.probe_dir is not None or probe_env:
             extra["PYSPECTOR_PROBE_OUT"] = str(self._probe_out)

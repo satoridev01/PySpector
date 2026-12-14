@@ -97,6 +97,32 @@ def test_source_outside_the_checkout_is_never_read(checkout, tmp_path):
     assert {"path": "../secret.py", "reason": "outside the checkout"} in bundle.evidence["source_context_omissions"]
 
 
+def test_a_large_file_is_staged_around_each_place_the_finding_and_its_fix_touch():
+    """The sink at line 112 and the route at 6316 of a 6,000-line file made one excerpt of the whole file, over
+    budget, so the reviewer got none of it and held the fix as unverifiable."""
+    import tempfile
+
+    root = Path(tempfile.mkdtemp())
+    lines = ["x_%05d = %d  # filler line to make the file large enough" % (n, n) for n in range(1, 7001)]
+    lines[111] = "    return requests.get(url)  # the sink"
+    lines[3999] = "def _allowed(url):  # the code the fix changes"
+    lines[6315] = '@app.post("/api/wizard/inference/test")'
+    (root / "dev-api.py").write_text("\n".join(lines) + "\n")
+    diff = ("--- a/dev-api.py\n+++ b/dev-api.py\n@@ -4000,2 +4000,3 @@\n def _allowed(url):  # the code the fix changes\n"
+            "+    return False\n x_04001 = 4001\n")
+    found = {"file_path": "dev-api.py", "line_number": 112,
+             "sink": {"location": {"file": "dev-api.py", "line": 112}},
+             "source": {"location": {"file": "dev-api.py", "line": 6316}},
+             "fix": {"file": "dev-api.py", "diff": diff}}
+    contexts, omissions = PR.source_contexts(root, found)
+    assert omissions == []
+    spans = [(c["first_line"], c["last_line"]) for c in contexts]
+    assert spans == [(1, 232), (3880, 4121), (6196, 6436)]
+    assert "the sink" in contexts[0]["content"] and "the code the fix changes" in contexts[1]["content"]
+    assert contexts[2]["content"].startswith("x_06196") and "/api/wizard/inference/test" in contexts[2]["content"]
+    assert [c["lines"] for c in contexts] == [[112], [4000, 4001], [6316]] and not any(c["complete"] for c in contexts)
+
+
 def test_staging_refuses_incomplete_identity(checkout):
     with pytest.raises(ValueError, match="fingerprint"):
         prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding={"rule_id": "x"})
@@ -397,9 +423,17 @@ def test_peer_review_fix_retries_are_bounded(tmp_path_factory, monkeypatch):
     ctx = make_ctx(plain, pipeline=verified_pipeline(), peer_reviewer=reviewer, fix_advisor=object())
     result = process_repo(row(), ctx)
 
-    assert result.peer_review == {"retry_fix": 1}
     assert len(reviews) == 4 and len(retries) == 3
-    assert json.loads((ctx.run_dir.repo_dir("local/app-1") / "approved.json").read_text())["findings"] == []
+    # no replacement was accepted: the confirmed exploit is published without a fix, never the rejected diff
+    assert result.peer_review == {"publish_unfixed": 1}
+    approved = json.loads((ctx.run_dir.repo_dir("local/app-1") / "approved.json").read_text())["findings"]
+    assert len(approved) == 1
+    review = approved[0]["peer_review"]
+    assert (review["decision"], review["reviewer_decision"]) == ("publish_unfixed", "retry_fix")
+    assert "after 3 retries" in review["controller_decision"]
+    assert approved[0]["fix"]["outcome"] == "unproven" and "diff" not in approved[0]["fix"]
+    from pyspector.online.satori import approved_findings
+    assert len(approved_findings(approved)) == 1                         # what the Satori sync accepts
 
 
 def test_rejected_fix_can_teach_the_reviewed_exploit_but_never_the_fix(tmp_path_factory):
@@ -423,7 +457,7 @@ def test_rejected_fix_can_teach_the_reviewed_exploit_but_never_the_fix(tmp_path_
     ctx.evolution = EvolutionPlan(True, "", corpus, corpus)
     result = process_repo(row(), ctx)
 
-    assert result.peer_review == {"retry_fix": 1}
+    assert result.peer_review == {"publish_unfixed": 1}                 # no fix lane to retry: published unfixed
     assert result.evolution["candidates"] == 1 and result.evolution["staged"] == 1
     recipes = corpus_mod.load_corpus(corpus).all()
     assert len(recipes) == 1 and recipes[0].kind == "exploit"
@@ -510,3 +544,32 @@ def test_concurrent_workers_with_their_own_stores_do_not_lose_precedents(tmp_pat
         thread.join()
     stored = json.loads(path.read_text())
     assert len(stored) == 40 and not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_repository_processed_again_is_reviewed_over_its_interrupted_attempts_bundles(checkout, tmp_path):
+    # a hot swap stopped a repository after its first review; processed again, its review failed with
+    # "cannot stage the evidence: [Errno 17] File exists: .../peer-reviews/4-283152fd6384b28b"
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from pyspector.online.pipeline import _peer_review
+    from pyspector.online.report import RepoResult
+
+    def reviewer(bundle):
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 2.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    repo_dir = tmp_path / "repo"
+    stale = repo_dir / "peer-reviews" / "1-fp-1"
+    stale.mkdir(parents=True)
+    (stale / "prompt.md").write_text("the interrupted attempt's prompt\n")
+    (repo_dir / "peer-reviews" / "fix-retry-1" / "1-fp-1").mkdir(parents=True)
+    report = repo_dir / "report.json"
+    report.write_text(json.dumps({"issues": [finding(checkout)]}))
+    ctx = SimpleNamespace(options=SimpleNamespace(reviewer=lambda: reviewer, peer_review_config=PeerReviewConfig),
+                          run_dir=SimpleNamespace(root=tmp_path), cancelled=threading.Event().is_set)
+    result = RepoResult(repo="o/r", revision=REV, verified=1)
+    reviewed = _peer_review(ctx, repo_dir, checkout, "o/r", result, report)
+    assert result.peer_review == {"publish_fixed": 1} and reviewed is not None and len(reviewed[1]) == 1
+    assert (stale / "evidence.json").is_file() and not (repo_dir / "peer-reviews" / "fix-retry-1").exists()

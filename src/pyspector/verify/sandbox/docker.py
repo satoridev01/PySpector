@@ -38,8 +38,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.telemetry import EventLog, NullEventLog
+from pyspector.verify import callbacks
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import (
+    CANARY_DIR_ENV,
+    mountable,
     safe_scratch_dir,
     HttpResult,
     LaunchSpec,
@@ -74,6 +77,7 @@ from pyspector.verify.sandbox.image import (
     base_image_digest,
     remove_probe_image,
     seeded_dirs,
+    write_launch_files,
 )
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.network import (
@@ -99,7 +103,6 @@ MAX_READ_BYTES = 4 * 1024 * 1024
 _LOG_OPTS = ["--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1"]
 
 
-_MOUNTABLE = re.compile(r"^(?:\.|[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)$")
 
 
 def _tmpfs(path: str, size_mb: int, *, owned: bool, mode: str = "1777") -> List[str]:
@@ -113,11 +116,14 @@ def _tmpfs(path: str, size_mb: int, *, owned: bool, mode: str = "1777") -> List[
 # Pure argv builders (unit-tested with a mocked docker runner)
 # --------------------------------------------------------------------------------------------
 
-def oracle_run_args(run_id: str, network: str, image: str) -> List[str]:
+def oracle_run_args(run_id: str, network: str, image: str, callback_host: Optional[str] = None) -> List[str]:
+    """``docker run`` of the oracle container: ``oracle`` on the run's network, and the registered Satori callback
+    host too when there is one (``pyspector.verify.callbacks``), so payloads can name that public host."""
+    aliases = ["--network-alias", "oracle"] + (["--network-alias", callback_host] if callback_host else [])
     return (
         ["run", "-d", "--name", resource_name("oracle", run_id)]
         + label_args("oracle", run_id)
-        + ["--network", network, "--network-alias", "oracle", "--read-only"]
+        + ["--network", network] + aliases + ["--read-only"]
         + _tmpfs("/state", 64, owned=True)
         + _tmpfs("/tmp", 16, owned=False)
         + ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -130,8 +136,20 @@ def oracle_run_args(run_id: str, network: str, image: str) -> List[str]:
 
 
 SERVICE_REPO = "pyspector-svc"
-#: Linux capabilities the official database entrypoints need (chown the data dir, drop to their own user).
-_SERVICE_CAPS = ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")
+#: Postgres in the sandbox also speaks TLS, with a self-signed certificate baked into its image: an app that connects
+#: with ``sslmode=require`` (the settings of a hosted database) is refused otherwise - "server does not support SSL,
+#: but SSL was required" (46 repositories of run43-30d).  Plain connections are unaffected.
+POSTGRES_TLS_DIR = "/etc/pyspector-ssl"
+POSTGRES_TLS_BUILD = ("(command -v openssl >/dev/null || apk add --no-cache openssl >/dev/null) && mkdir -p %(d)s && "
+                      "openssl req -new -x509 -days 3650 -nodes -subj /CN=postgres -keyout %(d)s/server.key "
+                      "-out %(d)s/server.crt 2>/dev/null && chown -R postgres:postgres %(d)s && "
+                      "chmod 600 %(d)s/server.key" % {"d": POSTGRES_TLS_DIR})
+POSTGRES_TLS_COMMAND = ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=%s/server.crt" % POSTGRES_TLS_DIR,
+                        "-c", "ssl_key_file=%s/server.key" % POSTGRES_TLS_DIR]
+#: Linux capabilities the official database entrypoints need (chown the data dir, drop to their own user).  redis 8
+#: drops to its user with ``setpriv --bounding-set=-all``, which needs SETPCAP (one of Docker's default
+#: capabilities); the server then runs with no effective capability at all.
+_SERVICE_CAPS = ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "SETPCAP")
 _WAIT_TCP = ("import socket, sys, time\n"
              "host, port, deadline = sys.argv[1], int(sys.argv[2]), time.time() + float(sys.argv[3])\n"
              "while time.time() < deadline:\n"
@@ -162,7 +180,7 @@ def service_run_args(run_id: str, network: str, image: str, spec: Any, index: in
              "--memory-swap", "768m", "--cpus", "1"] + _LOG_OPTS
     for key in sorted(spec.env):
         args += ["-e", "%s=%s" % (key, spec.env[key])]
-    return args + [image]
+    return args + [image] + (list(POSTGRES_TLS_COMMAND) if getattr(spec, "kind", "") == "postgres" else [])
 
 
 def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], have_probe: bool) -> Dict[str, str]:
@@ -181,7 +199,7 @@ def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], 
         "PORT": str(launch.port),
         "PYSPECTOR_RUN_ID": run_id,
         "PYSPECTOR_ORACLE_URL": "http://oracle:%d" % ORACLE_PORT,
-        "PYSPECTOR_CANARY_DIR": CANARY_DIR,
+        CANARY_DIR_ENV: CANARY_DIR,
     }
     for key, value in launch.env.items():
         value = str(value).replace("{port}", str(launch.port))
@@ -197,6 +215,33 @@ def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], 
         env["PYSPECTOR_PROBE_URL"] = "http://oracle:%d/probe" % ORACLE_PORT
         env["PYSPECTOR_PROBE_ROOT"] = "/app"                     # project root as the app sees it
     return env
+
+
+def lift_unshipped_writable_dirs(launch: LaunchSpec, project_root: Path) -> LaunchSpec:
+    """``launch`` with each writable directory whose ancestor the project does not ship mounted at that top-most
+    unshipped ancestor (``data/images`` without ``data/``: ``data``).  Docker creates a mount point's missing
+    parents as root, so the app could create nothing beside it (one app, its whole tree writable, stopped on
+    ``PermissionError: [Errno 13] Permission denied: 'data/snapshots'``); an unshipped ancestor hides nothing."""
+    lifted: List[str] = []
+    for entry in launch.writable_dirs:
+        try:
+            rel = safe_relative(entry)
+        except ValueError:
+            continue
+        parts = [p for p in rel.split("/") if p]
+        top = rel
+        for depth in range(1, len(parts)):
+            ancestor = "/".join(parts[:depth])
+            if not (Path(project_root) / ancestor).exists():
+                top = ancestor
+                break
+        if top not in lifted:
+            lifted.append(top)
+    final = [d for d in lifted if not any(d != other and d.startswith(other + "/") for other in lifted)]
+    if final == list(launch.writable_dirs):
+        return launch
+    from dataclasses import replace as _replace
+    return _replace(launch, writable_dirs=final)
 
 
 def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env: Dict[str, str],
@@ -216,7 +261,7 @@ def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env:
         args += ["--mount", "type=volume,dst=/app" + ("" if rel == "." else "/" + rel)]
     for d in launch.writable_dirs:
         rel = safe_relative(d)
-        if not _MOUNTABLE.match(rel):          # ':' or ',' would break --tmpfs; never mount a malformed name
+        if not mountable(rel):                 # ':' would end the --tmpfs path; never mount a malformed name
             continue
         args += _tmpfs("/app/" + rel if rel != "." else "/app", 64, owned=True, mode="0777")
     for path in launch.scratch_dirs:
@@ -268,6 +313,7 @@ class DockerSandbox(Sandbox):
     ) -> "DockerPreparedApp":
         limits = limits or ResourceLimits()
         events = events or NullEventLog()
+        launch = lift_unshipped_writable_dirs(launch, Path(project_root))
         launch.validate()
         if not docker_available(self.cli, cancelled=cancelled):
             raise StartError("docker-unavailable", "no Docker daemon reachable")
@@ -316,10 +362,7 @@ class DockerPreparedApp(PreparedApp):
         started = time.monotonic()
         with self.events.phase("sandbox.copy", run=self.run_id):
             self.manifest = safe_copy_project(self._project_root, context / "app", max_mb=self.limits.max_copy_mb)
-        for rel, content in self.launch.extra_files.items():
-            target = context / "app" / safe_relative(rel)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+        write_launch_files(context / "app", self.launch)
         runtime = self.probe_dir / "pyspector_probe.py" if self.probe_dir is not None else None
         if self.launch.setup_commands and runtime is not None and runtime.is_file():
             (context / BUILD_PROBE_CONTEXT).mkdir(parents=True, exist_ok=True)
@@ -339,7 +382,8 @@ class DockerPreparedApp(PreparedApp):
 
     def _service_image(self, index: int, spec: Any) -> str:
         """The image to run for a backing service: the official image (pulled now, while the build has network
-        access), or a derived one that bakes the project's init scripts in (no host mount)."""
+        access), or a derived one that bakes the project's init scripts in (no host mount) and, for Postgres, a
+        self-signed TLS certificate."""
         with image_lock(spec.image, cancelled=self.cancelled):
             if not image_exists(self.cli, spec.image, self.cancelled):
                 with build_slot(events=self.events, kind="service-pull", cancelled=self.cancelled):
@@ -348,12 +392,16 @@ class DockerPreparedApp(PreparedApp):
                 if res.returncode != 0:
                     raise StartError("start-failed", "cannot pull service image %s: %s" % (
                         spec.image, res.err.strip()[-300:]))
-        if not spec.files:
+        tls = getattr(spec, "kind", "") == "postgres"
+        if not spec.files and not tls:
             return spec.image
         context = self.work / ("svc%d" % index)
         context.mkdir(parents=True, exist_ok=True)
         lines = ["FROM %s" % spec.image]
         digest = hashlib.sha256(spec.image.encode("utf-8"))
+        if tls:
+            lines += ["USER root", "RUN " + POSTGRES_TLS_BUILD]
+            digest.update(b"\0tls\0" + POSTGRES_TLS_BUILD.encode("utf-8"))
         for n, (dest, rel) in enumerate(sorted(spec.files.items())):
             source = self._project_root / safe_relative(rel)
             if not source.is_file():
@@ -362,6 +410,17 @@ class DockerPreparedApp(PreparedApp):
             (context / ("f%d" % n)).write_bytes(data)
             digest.update(dest.encode("utf-8") + b"\0" + data)
             lines.append("COPY f%d %s" % (n, json.dumps(dest)))
+        if tls:
+            # the roles and databases the app's own settings name (verify.services.postgres_objects_for_failure),
+            # after the project's own init scripts
+            from pyspector.verify.services import postgres_init_sql
+
+            init_sql = postgres_init_sql(spec) if (getattr(spec, "roles", None) or getattr(spec, "databases", None)) \
+                else ""
+            if init_sql:
+                (context / "pyspector-objects.sql").write_text(init_sql, encoding="utf-8")
+                digest.update(b"\0objects\0" + init_sql.encode("utf-8"))
+                lines.append('COPY pyspector-objects.sql "/docker-entrypoint-initdb.d/zz-pyspector-objects.sql"')
         (context / "Dockerfile").write_text("\n".join(lines) + "\n", encoding="utf-8")
         tag = "%s:%s" % (SERVICE_REPO, digest.hexdigest()[:20])
         with image_lock(tag, cancelled=self.cancelled):
@@ -431,6 +490,7 @@ class DockerRunningApp(RunningApp):
         self._browser: Any = None
         self._stopped = False
         self._created_network = False
+        self.callback_host: Optional[str] = None     # the oracle's public name (a registered Satori callback)
 
     def _check_cancelled(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -448,7 +508,9 @@ class DockerRunningApp(RunningApp):
 
     @property
     def oracle_url(self) -> str:
-        return "http://oracle:%d" % ORACLE_PORT
+        """The oracle as payloads name it: the registered Satori callback host when the sandbox has one (the oracle
+        answers under that name inside the isolated network), else its private name."""
+        return "http://%s:%d" % (self.callback_host or "oracle", ORACLE_PORT)
 
     @property
     def canary_dir(self) -> str:
@@ -461,7 +523,10 @@ class DockerRunningApp(RunningApp):
             self._check_cancelled()
             create_internal_network(self.cli, self.run_id, self.cancelled)
             self._created_network = True
-            self._run(oracle_run_args(self.run_id, self.network, oracle_image), timeout=120)
+            self.callback_host = callbacks.current_host()
+            if self.callback_host:
+                self.events.emit("sandbox.oracle.callback", run=self.run_id, host=self.callback_host)
+            self._run(oracle_run_args(self.run_id, self.network, oracle_image, self.callback_host), timeout=120)
             self._wait_oracle()
             self._start_services(service_images)
             env = app_environment(self.launch, self.run_id, probe_env, probe_image is not None)

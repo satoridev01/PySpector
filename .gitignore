@@ -83,3 +83,6 @@ Cargo.lock
 
 # private online run state (cloned repositories, per-repo results, outcomes)
 runs/
+
+# the benchmark of real findings names third-party repositories: private, never committed
+/corpus/regressions/satori/

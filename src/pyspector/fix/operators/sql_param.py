@@ -857,7 +857,8 @@ def _is_pure(expr: cst.BaseExpression) -> bool:
 # --------------------------------------------------------------------------------------------
 
 def _unguarded_interpolations(parsed: cstutil.ParsedSource) -> int:
-    """Interpolations left in SQL builds: ``execute``/``executemany`` first arguments and ``name = <sql build>``."""
+    """Interpolations left in executed SQL builds: ``execute``/``executemany`` first arguments and
+    ``name = <sql build>`` where ``name`` is such an argument."""
     total = 0
 
     def count(expr: cst.BaseExpression) -> int:
@@ -873,14 +874,20 @@ def _unguarded_interpolations(parsed: cstutil.ParsedSource) -> int:
             n += 1
         return n
 
+    executed: Set[str] = set()                  # names passed as the statement: their SQL builds are executed
     for call, _ in parsed.calls():
         if isinstance(call.func, cst.Attribute) and call.func.attr.value in SQL_METHODS and call.args \
                 and not call.args[0].star:
             total += count(call.args[0].value)
+            if isinstance(call.args[0].value, cst.Name):
+                executed.add(call.args[0].value.value)
 
     class _A(cst.CSTVisitor):
         def visit_Assign(self, node: cst.Assign) -> None:
             nonlocal total
+            targets = {t.target.value for t in node.targets if isinstance(t.target, cst.Name)}
+            if not targets & executed:
+                return                          # a text that is shown or logged, not executed
             first = None
             try:
                 build = cstutil.analyze_string_build(node.value, parsed.imported_name)
@@ -961,9 +968,15 @@ class ParameterizedSqlOperator(FixOperator):
 
         sql_expr = sql_arg.value
         assign: Optional[cst.Assign] = None
+        bound_at_call = False
         if isinstance(sql_expr, cst.Name):
-            assign = self._preceding_assignment(ctx, call, sql_expr)
-            build_expr = assign.value
+            try:
+                assign = self._preceding_assignment(ctx, call, sql_expr)
+                build_expr = assign.value
+            except NoSafeFix as refusal:
+                # built earlier in the function, or also shown or logged: bind its values at the call itself
+                build_expr = self._definition_bound_at_call(ctx, call, sql_expr, refusal)
+                bound_at_call = True
         else:
             build_expr = sql_expr
 
@@ -976,7 +989,7 @@ class ParameterizedSqlOperator(FixOperator):
             info={
                 "parsed": parsed, "call": call, "method": method, "sql_pos": sql_pos,
                 "params": params_found, "build_expr": build_expr, "assign": assign,
-                "style": style, "style_reason": why,
+                "bound_at_call": bound_at_call, "style": style, "style_reason": why,
             },
         )
 
@@ -1023,6 +1036,58 @@ class ParameterizedSqlOperator(FixOperator):
                 # the Name case: the argument span of the descriptor may be the variable's definition
                 if not isinstance(sql_arg.value, cst.Name):
                     raise NoSafeFix("the dangerous argument is not the SQL expression", self.id)
+
+    def _definition_bound_at_call(self, ctx: MatchContext, call: cst.Call, name_node: cst.Name,
+                                  refusal: NoSafeFix) -> cst.BaseExpression:
+        """The statement the only assignment of ``name_node`` in the function builds, to be bound at the call itself:
+        the variable keeps its text for its other uses (shown in a page, logged) and is no longer executed.
+
+        ``refusal`` stands unless that assignment runs before the call on every path (in the call's block or in one
+        that contains it), builds the statement from plain names (no call to evaluate twice), and none of those
+        names is bound again after it, so reading them at the call gives the values the statement was built with."""
+        parsed = ctx.parsed
+        resolver = _DriverResolver(parsed)
+        scope = resolver.enclosing(call)
+        bindings = cstutil._assignments_at(parsed, call, name_node.value)
+        target = getattr(bindings[0], "node", None) if len(bindings) == 1 else None
+        holder = parsed.parent_of(target) if target is not None else None
+        assign = parsed.parent_of(holder) if isinstance(holder, cst.AssignTarget) else None
+        if not (isinstance(assign, cst.Assign) and len(assign.targets) == 1
+                and resolver.enclosing(assign) is scope):
+            raise refusal
+        stmt = parsed.parent_of(assign)
+        block = parsed.parent_of(stmt) if isinstance(stmt, cst.SimpleStatementLine) else None
+        siblings = list(getattr(block, "body", []) or [])
+        node: Optional[cst.CSTNode] = call
+        while node is not None and parsed.parent_of(node) is not block:
+            node = parsed.parent_of(node)
+        if node is None or stmt not in siblings or node not in siblings or \
+                siblings.index(stmt) >= siblings.index(node):
+            raise refusal
+        value = assign.value
+        reads: List[str] = []
+
+        class _Reads(cst.CSTVisitor):
+            calls = 0
+
+            def visit_Call(self, node: cst.Call) -> None:
+                _Reads.calls += 1
+
+            def visit_Name(self, node: cst.Name) -> None:
+                parent = parsed.parent_of(node)
+                if not (isinstance(parent, cst.Attribute) and parent.attr is node):
+                    reads.append(node.value)
+
+        value.visit(_Reads())
+        if _Reads.calls:
+            raise refusal
+        built = parsed.span(assign).line
+        for read in set(reads):
+            for binding in cstutil._assignments_at(parsed, call, read):
+                where = getattr(binding, "node", None)
+                if isinstance(where, cst.CSTNode) and parsed.span(where).line > built:
+                    raise refusal
+        return value
 
     def _preceding_assignment(self, ctx: MatchContext, call: cst.Call, name_node: cst.Name) -> cst.Assign:
         parsed = ctx.parsed
@@ -1119,6 +1184,8 @@ class ParameterizedSqlOperator(FixOperator):
                 args = self._append_arg(call, args, cst.Arg(value=container))
 
         if assign is None:
+            if info.get("bound_at_call") and getattr(new_sql, "lpar", None):
+                new_sql = new_sql.with_changes(lpar=[], rpar=[])     # the assignment's parentheses, not the call's
             args[sql_pos] = args[sql_pos].with_changes(value=new_sql)
         else:
             pairs.append((assign.value, new_sql))
@@ -1135,6 +1202,9 @@ class ParameterizedSqlOperator(FixOperator):
         if plan.new_params:
             notes.append("%d interpolated value(s) are now bound parameters (%s placeholders)"
                          % (len(plan.new_params), _PLACEHOLDER[style]))
+        if info.get("bound_at_call"):
+            notes.append("the statement is bound at the call; the variable keeps its text for its other uses and is "
+                         "no longer executed")
         if style == "format" and not existing:
             notes.append("literal '%' characters of the statement are doubled for the driver")
         return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)

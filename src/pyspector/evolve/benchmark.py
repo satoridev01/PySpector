@@ -831,7 +831,7 @@ CATALOG: Tuple[Tuple[Any, ...], ...] = (
     ("fastapi/cmd_factory", "command-injection", "cmd-query-factory", "positive", _e(2, 2, 2), "query-field", "concat", "http-query", "", "control: application factory, two routes"),
     ("django/cmd_single_file", "command-injection", "cmd-query-single", "positive", _e(2, 1, 1), "query-field", "concat", "http-query", "", "control: single-file project"),
     ("flask/fix_eval_literal", "code-injection", "eval-wrapped", "positive", _e(1, 1, 1), "query-field", "wrapper-call", "http-query", "", "control: eval of a literal fallback"),
-    ("flask/fix_eval_calc", "code-injection", "eval-calculator", "positive", _e(1, 1, 0), "query-field", "direct", "http-query", "", "control: calculator (no data parser fits)"),
+    ("flask/fix_eval_calc", "code-injection", "eval-calculator", "positive", _e(1, 1, 1), "query-field", "direct", "http-query", "", "control: calculator (its documented fallback 1+1 is arithmetic: the arithmetic-only evaluator keeps it)"),
     ("flask/attr_setattr_mass", "dynamic-attribute", "attr-setattr", "positive", _e(1, 1, 1), "form-field", "direct", "http-form", "", "control: mass assignment"),
     ("flask/fix_attr_getattr", "dynamic-attribute", "attr-getattr-class", "positive", _e(1, 1, 1), "query-field", "direct", "http-query", "", "control: getattr over a plain class"),
     ("flask/deser_yaml", "deserialization", "deser-yaml", "positive", _e(1, 1, 1), "raw-body", "direct", "http-body", "", "control: unsafe YAML load"),

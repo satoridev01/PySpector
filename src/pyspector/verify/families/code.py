@@ -54,6 +54,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from pyspector._ast_encode import parse_source as _parse_python
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
     EvalContext,
@@ -86,7 +87,7 @@ def parse_source(text: Optional[str]) -> Optional[ast.AST]:
     if not text:
         return None
     try:
-        return ast.parse(text)
+        return _parse_python(text)
     except (SyntaxError, ValueError):
         return None
 

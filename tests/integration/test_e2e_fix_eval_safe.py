@@ -5,7 +5,7 @@ included) with the engine's replay as the ``ExploitRunner``.
 
 * ``fix_eval_literal`` ``eval(request.args.get("n", "2"))``          -> ``_safe_literal_eval``  -> ``proven``
 * ``fix_eval_int``     ``int(eval(request.args["n"]))``              -> ``int(...)``            -> ``proven``
-* ``fix_eval_calc``    calculator (fallback ``"1+1"``)               -> contract unknowable     -> ``no-safe-fix``
+* ``fix_eval_calc``    calculator (fallback ``"1+1"``)               -> ``_safe_arithmetic``    -> ``proven``
 * ``fix_eval_expr``    looks like literal parsing, project checks use expressions -> tests break -> ``regressed``
 
 Loopback only; no external network.  Helpers are shared with ``test_e2e_fix_template.py``.
@@ -17,7 +17,6 @@ import pytest
 pytest.importorskip("flask")
 
 from pyspector.fix.engine import FixEngine, FixProposal
-from pyspector.fix.operators.base import NoSafeFix
 from test_e2e_fix_template import (  # noqa: F401  (shared harness; the autouse fixture must exist in this module)
     ReplayRunner,
     _disposable,
@@ -44,6 +43,14 @@ def test_literal_values_are_accepted():
 
 INT_TESTS = '''def test_double():
     assert app.test_client().get("/double?n=21").get_data(as_text=True) == "double: 42"
+'''
+
+CALC_TESTS = '''def test_default_sum():
+    assert app.test_client().get("/calc").get_data(as_text=True) == "result: 2"
+
+
+def test_arithmetic():
+    assert app.test_client().get("/calc?expr=6*7").get_data(as_text=True) == "result: 42"
 '''
 
 EXPR_TESTS = '''def test_expressions_are_a_feature():
@@ -119,18 +126,19 @@ def test_int_wrapper_is_unwrapped_and_proven(tmp_path_factory):
 
 
 # --------------------------------------------------------------------------------------------
-# calculator: verified, but no parser preserves it
+# calculator: no data parser preserves it; its documented use is arithmetic, which the arithmetic-only evaluator keeps
 # --------------------------------------------------------------------------------------------
 
-def test_calculator_is_verified_and_reported_as_no_safe_fix(tmp_path_factory):
+def test_calculator_is_fixed_with_the_arithmetic_evaluator_its_documented_use_needs(tmp_path_factory):
     root = copy_fixture(tmp_path_factory, "fix_eval_calc")
+    write_project_tests(root, CALC_TESTS)
     descriptor = descriptor_for(root, "code")
-    _engine, verification = verify(root, descriptor)
-    result = FixEngine().propose(root, descriptor, verification)
-    assert isinstance(result, NoSafeFix)
-    assert "relies on expression evaluation" in result.reason
-    fix = FixEngine.no_safe_fix_result(descriptor, result)
-    assert fix.outcome == "no-safe-fix" and fix.proof_errors()
+    engine, verification = verify(root, descriptor)
+    proposal = FixEngine().propose(root, descriptor, verification)
+    assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
+    assert "_safe_arithmetic" in proposal.diff
+    result = prove(root, descriptor, engine, verification, proposal, tmp_path_factory.mktemp("work_calc"))
+    assert_proven(result, OPERATOR)
 
 
 # --------------------------------------------------------------------------------------------

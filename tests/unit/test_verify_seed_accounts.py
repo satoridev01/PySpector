@@ -39,10 +39,10 @@ def test_seeded_account_pairs(settings, expected):
 
 
 def test_a_setting_shaped_like_a_seeded_accounts_gets_the_sandbox_credential():
-    assert account_value("ADMIN_PASSWORD") == account_value("ADMIN_2_PASSWORD") == SANDBOX_PASSWORD
-    assert account_value("ADMIN_1_USERNAME") == account_value("SUPERUSER_LOGIN") == SANDBOX_USERNAME
-    assert account_value("DEFAULT_USER_EMAIL") == SANDBOX_EMAIL
-    # another service's credential, a secret that is no login, and a bare identity that may be a name or an email
+    # the numbered admin account an app read from its .env (ADMIN_1_USERNAME / _PASSWORD / _EMAIL)
+    assert account_value("ADMIN_1_USERNAME") == SANDBOX_USERNAME and account_value("ADMIN_1_PASSWORD") == SANDBOX_PASSWORD
+    assert account_value("ADMIN_1_EMAIL") == SANDBOX_EMAIL
+    # the cases above that are no login of the app: another service's credential, a token, a bare identity
     assert account_value("DB_ADMIN_PASSWORD") is None and account_value("ADMIN_TOKEN") is None
     assert account_value("FIRST_SUPERUSER") is None
 

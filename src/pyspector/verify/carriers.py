@@ -92,4 +92,19 @@ def carrier_refusal(route: Any, descriptor: Any) -> Optional[str]:
     return "the tainted input cannot carry a payload: " + "; ".join(reasons)
 
 
-__all__ = ["carrier_refusal", "scalar_type"]
+def single_segment_path_input(route: Any, descriptor: Any) -> bool:
+    """Whether a tainted input of ``descriptor`` reaches the handler through a path parameter of ``route`` that matches
+    one segment: a payload for it must not contain ``/``, which never matches it (the request answers 404)."""
+    path = getattr(route, "path", "") or ""
+    for spec in getattr(descriptor, "required_inputs", []) or []:
+        if getattr(spec, "role", "") != "tainted":
+            continue
+        param = route.input(spec.name, spec.location) if hasattr(route, "input") else None
+        location = (param.location if param is not None else spec.location) or ""
+        converter = _path_token(path, spec.name) if location == "path" else None
+        if converter is not None and _segment_only(converter):
+            return True
+    return False
+
+
+__all__ = ["carrier_refusal", "scalar_type", "single_segment_path_input"]

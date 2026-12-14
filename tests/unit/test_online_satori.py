@@ -13,10 +13,9 @@ import pytest
 from cvss import CVSS4
 
 from pyspector.online.satori import (
-    ADVISORY_FORMAT, SatoriClient, SatoriError, SyncState, approved_findings, build_label, draft_synced_advisories,
-    playbook_commands, satori_error, sync_key, sync_report, synchronize,
+    SatoriClient, SatoriError, SyncState, approved_findings, build_label, playbook_commands, satori_error, sync_key,
+    sync_report, synchronize,
 )
-from pyspector.satori_format import PROOF_HEADING
 
 REV = "a" * 40
 REPO = "owner/app"
@@ -53,7 +52,7 @@ class FakeSatori:
                     {"status_code": self.refuse_local, "detail": "PRO plan or better is required"}), "")
             stage = Path(args[1])
             yml = (stage / ".satori.yml").read_text()
-            assert "video: https://youtu.be/FOX1lDDR_ro" in yml
+            assert "video: https://youtu.be/lF5hEvF4w_I" in yml
             # the tool's own name, and which PySpector build produced the evidence (when it can tell)
             label = build_label()
             assert "  name: PySpector\n" in yml and "peer-reviewed by PySpector" in yml
@@ -179,93 +178,16 @@ def test_one_private_execution_is_created_confirmed_as_tp_and_never_duplicated(s
     assert again.success and again.duplicate and len(fake.reports) == 1
 
 
-def test_every_synced_issue_reaches_satori_with_its_advisory_draft_and_the_cvss_of_its_finding(state):
+def test_a_sync_creates_no_advisory_and_hands_satori_each_findings_cvss(state):
+    # as JSSpector's: an issue has no advisory until someone creates it; Satori keeps the finding's rating on the issue
+    # and fills the advisory with it then
     fake = FakeSatori()
     out = sync(fake, state, finding(), finding("fp-2", "publish_unfixed", line=9))
-    rated = {(f["file"], f["line"]): f["cvss_vector"] for f in fake.staged["report"]["findings"]}
-    assert out.success and len(out.advisories) == 2 and not out.advisory_errors
-    for issue in fake.issues["rep-1"]:
-        advisory = fake.advisories[issue["id"]]
-        vector = rated[(issue["snapshot"]["filePath"], issue["snapshot"]["lineNumber"])]
-        # Satori publishes an advisory only with a CVSS 4.0 vector and the severity it derives
-        assert advisory["cvss_vector"] == vector and advisory["severity"] == CVSS4(vector).severity.upper()
-        # the advisory reads as the issue: the proof and the fix, not Satori's generic text, and still the link
-        assert advisory["description"].startswith("### Summary") and PROOF_HEADING in advisory["description"]
-        assert "### Analysis:" not in advisory["description"]
-        assert advisory["description"].rstrip().endswith("Satori finding: https://dashboard.example/reports/r/"
-                                                         "issue/%s" % issue["id"])
-    assert json.loads(state.path.read_text())["synced"][out.key]["advisories_format"] == ADVISORY_FORMAT
-
-
-def test_a_description_a_person_wrote_is_kept_and_only_the_vector_is_set(state):
-    fake = FakeSatori()
-    fake.advisories["rep-1-i0"] = {"id": "adv-h", "finding_id": "rep-1-i0", "kind": "SECURITY_ADVISORY",
-                                   "external_id": None, "cvss_vector": None, "severity": "HIGH",
-                                   "description": "Written by the reporter."}
-    out = sync(fake, state, finding())
-    advisory = fake.advisories["rep-1-i0"]
-    assert out.success and advisory["description"] == "Written by the reporter." and advisory["cvss_vector"]
-    assert out.advisories[0]["body"] == "kept"
-
-
-def test_an_advisory_already_published_or_already_rated_is_left_as_it_is(state):
-    fake = FakeSatori()
-    own = "CVSS:4.0/AV:N/AC:H/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N"
-    fake.advisories["rep-1-i0"] = {"id": "adv-p", "finding_id": "rep-1-i0", "kind": "SECURITY_ADVISORY",
-                                   "external_id": "GHSA-1", "cvss_vector": None, "severity": "HIGH"}
-    fake.advisories["rep-1-i1"] = {"id": "adv-r", "finding_id": "rep-1-i1", "kind": "SECURITY_ADVISORY",
-                                   "external_id": None, "cvss_vector": own, "severity": "LOW"}
-    out = sync(fake, state, finding(), finding("fp-2", line=9))
-    assert out.success and out.advisories == [] and not out.advisory_errors
-    assert not [c for c in fake.calls if "edit" in c] and fake.advisories["rep-1-i1"]["cvss_vector"] == own
-
-
-def test_a_draft_satori_refuses_leaves_the_sync_done_and_the_drafts_pending(state):
-    out = sync(FakeSatori(refuse_advisory=409), state, finding())
-    assert out.success and out.advisories == [] and len(out.advisory_errors) == 1
+    assert out.success and fake.advisories == {}
+    assert not [c for c in fake.calls if "advisory" in c]
+    for staged in fake.staged["report"]["findings"]:
+        assert CVSS4(staged["cvss_vector"]).severity.upper() == staged["severity"].upper()
     assert "advisories_format" not in json.loads(state.path.read_text())["synced"][out.key]
-
-
-def test_findings_synced_before_the_drafts_existed_get_them_from_their_report(tmp_path):
-    repo_dir = tmp_path / "runs" / "owner__app"
-    repo_dir.mkdir(parents=True)
-    (repo_dir / "report.json").write_text(json.dumps(document(finding(root=str(repo_dir / "checkout")))))
-    state = SyncState(tmp_path / "satori-sync.json")
-    state.update(lambda d: d["synced"].update({"k1": {"repository": REPO, "execution_id": "rep-9",
-                                                      "fingerprints": ["fp-1"], "confirmed_status": "TP"}}))
-    fake = FakeSatori()
-    fake.reports.append({"id": "rep-9", "tags": {}, "polls": 0})
-    fake.issues["rep-9"] = [{"id": "old-1", "source": "TOOL", "repository": REPO, "status": "TP",
-                             "snapshot": {"filePath": "app.py", "lineNumber": 5}}]
-    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
-    drafted = draft_synced_advisories(client, state, tmp_path / "runs")
-    assert [d["issue"] for d in drafted] == ["old-1"]
-    assert fake.advisories["old-1"]["cvss_vector"] == drafted[0]["vector"]
-    assert fake.advisories["old-1"]["description"].startswith("### Summary")
-    assert json.loads(state.path.read_text())["synced"]["k1"]["advisories_format"] == ADVISORY_FORMAT
-    assert draft_synced_advisories(client, state, tmp_path / "runs") == []         # an execution is drafted once
-
-
-def test_drafts_written_in_an_older_layout_are_rewritten_once(tmp_path):
-    repo_dir = tmp_path / "runs" / "owner__app"
-    repo_dir.mkdir(parents=True)
-    (repo_dir / "report.json").write_text(json.dumps(document(finding(root=str(repo_dir / "checkout")))))
-    state = SyncState(tmp_path / "satori-sync.json")
-    state.update(lambda d: d["synced"].update({"k1": {"repository": REPO, "execution_id": "rep-9", "fingerprints":
-                                                      ["fp-1"], "confirmed_status": "TP", "advisories_drafted": True}}))
-    fake = FakeSatori()
-    fake.reports.append({"id": "rep-9", "tags": {}, "polls": 0})
-    fake.issues["rep-9"] = [{"id": "old-1", "source": "TOOL", "repository": REPO, "status": "TP",
-                             "snapshot": {"filePath": "app.py", "lineNumber": 5}}]
-    rated = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N"
-    fake.advisories["old-1"] = {"id": "adv-o", "finding_id": "old-1", "kind": "SECURITY_ADVISORY",
-                                "external_id": None, "cvss_vector": rated, "severity": "MEDIUM",
-                                "description": "### Affected:\n\n- File: app.py (line 5)\n\n### Analysis:\n\nx"}
-    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
-    drafted = draft_synced_advisories(client, state, tmp_path / "runs")
-    assert [d["body"] for d in drafted] == ["rewritten"] and fake.advisories["old-1"]["cvss_vector"] == rated
-    assert fake.advisories["old-1"]["description"].startswith("### Summary")
-    assert draft_synced_advisories(client, state, tmp_path / "runs") == []
 
 
 def test_every_writer_of_a_state_file_takes_the_same_lock(tmp_path):
@@ -391,3 +313,25 @@ def test_process_repo_syncs_the_peer_approved_findings(tmp_path_factory):
     assert fake.staged["args"][fake.staged["args"].index("--repo") + 1] == "local/app-1"
     assert fake.commands[0] == "git fetch --quiet --depth 1 origin %s" % ("a" * 40)     # the reviewed revision
     assert (plain / "state" / "satori-sync.json").is_file()
+
+
+def test_the_api_token_is_the_one_the_cli_holds_under_the_profile():
+    """Satori's security callbacks act as the account the synchronization uses."""
+    import subprocess as _subprocess
+
+    calls = []
+
+    def runner(argv, env, timeout):
+        calls.append((argv, env.get("SATORI_PROFILE")))
+        return _subprocess.CompletedProcess(argv, 0, stdout="Satori CLI 0.1.0 - Started on 2026-12-12 01:32:08\n"
+                                                           "\x1b[1mabcdefghijklmnop0123456789\x1b[0m\n", stderr="")
+
+    client = SatoriClient(runner=runner, profile="research", env={"PATH": "/bin"})
+    assert client.token() == "abcdefghijklmnop0123456789"
+    assert calls == [(["satori-v2", "config", "token"], "research")]
+    assert SatoriClient(runner=runner, env={"SATORI_TOKEN": " from-env-token-123456 "}).token() == "from-env-token-123456"
+
+    def unauthenticated(argv, env, timeout):
+        return _subprocess.CompletedProcess(argv, 0, stdout="Satori CLI 0.1.0\nNo token configured\n", stderr="")
+
+    assert SatoriClient(runner=unauthenticated, env={"PATH": "/bin"}).token() == ""

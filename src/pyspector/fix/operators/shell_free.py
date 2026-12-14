@@ -43,7 +43,7 @@ Behavioural notes (also reported in ``Edit.notes``)
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import libcst as cst
 
@@ -110,6 +110,82 @@ def _risky_calls(parsed: cstutil.ParsedSource) -> int:
     return count
 
 
+class _Contains(cst.CSTVisitor):
+    def __init__(self, target: cst.CSTNode) -> None:
+        self.target = target
+        self.found = False
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        if node is self.target:
+            self.found = True
+        return not self.found
+
+
+class _EnclosingTry(cst.CSTVisitor):
+    """The innermost ``try`` whose body holds ``target``."""
+
+    def __init__(self, target: cst.CSTNode) -> None:
+        self.target = target
+        self.stack: List[cst.Try] = []
+        self.found: Optional[cst.Try] = None
+
+    def visit_Try(self, node: cst.Try) -> None:
+        self.stack.append(node)
+
+    def leave_Try(self, original_node: cst.Try) -> None:
+        self.stack.pop()
+
+    def on_visit(self, node: cst.CSTNode) -> bool:
+        if node is self.target:
+            for candidate in reversed(self.stack):
+                inside = _Contains(self.target)
+                candidate.body.visit(inside)
+                if inside.found:
+                    self.found = candidate
+                    break
+            return False
+        return super().on_visit(node)
+
+
+def _caught(expr: Optional[cst.BaseExpression]) -> Set[str]:
+    if expr is None:
+        return {"BaseException"}
+    items = [e.value for e in expr.elements] if isinstance(expr, cst.Tuple) else [expr]
+    return {cstutil.dotted_name(item) or "" for item in items}
+
+
+def _error_path(module: cst.Module, call: cst.CSTNode,
+                sp_name: Optional[str]) -> List[Tuple[cst.CSTNode, cst.CSTNode]]:
+    """The handler of the ``try`` the call runs in that catches the process's errors (``OSError``,
+    ``subprocess.SubprocessError``) but not ``ValueError``, with ``ValueError`` added: a refused leading dash then
+    answers through the route's own error path instead of a 500 (the observed handler: ``except (OSError,
+    subprocess.SubprocessError) as error: return {"error": str(error)}``).  ``[]`` when there is no such handler, or
+    one of the try's handlers already catches it."""
+    finder = _EnclosingTry(call)
+    module.visit(finder)
+    node = finder.found
+    if node is None:
+        return []
+    process_errors = {"OSError", "SubprocessError", "subprocess.SubprocessError"}
+    if sp_name:
+        process_errors.add("%s.SubprocessError" % sp_name)
+    if any(_caught(h.type) & {"ValueError", "Exception", "BaseException"} for h in node.handlers):
+        return []
+    for handler in node.handlers:
+        if not _caught(handler.type) & process_errors:
+            continue
+        kind = handler.type
+        if isinstance(kind, cst.Tuple):
+            elements = list(kind.elements)
+            elements[-1] = elements[-1].with_changes(comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" ")))
+            new_type: cst.BaseExpression = kind.with_changes(elements=elements + [cst.Element(cst.Name("ValueError"))])
+        else:
+            new_type = cst.Tuple(elements=[cst.Element(kind, comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" "))),
+                                           cst.Element(cst.Name("ValueError"))])
+        return [(handler, handler.with_changes(type=new_type))]
+    return []
+
+
 class ShellFreeOperator(FixOperator):
     id = OPERATOR_ID
     families = ("command-injection",)
@@ -160,20 +236,28 @@ class ShellFreeOperator(FixOperator):
         expr = cmd_arg.value
 
         classified = classify_argument(expr)
-        if classified.kind == "structured":
+        definitions: List[Tuple[cst.Assign, str, ShellContract]] = []
+        if classified.kind == "opaque" and isinstance(expr, cst.Name):
+            # a command variable: each of its assignments becomes the argument list
+            definitions = self._command_definitions(parsed, call, expr, classified.reason)
+        elif classified.kind == "structured":
             raise NoSafeFix("the command is already an argument list (%s)" % classified.reason, self.id)
-        if classified.kind == "constant":
+        elif classified.kind == "constant":
             raise NoSafeFix("the command is a constant string with no interpolation: nothing to fix", self.id)
-        if classified.kind == "unsupported":
+        elif classified.kind == "unsupported":
             raise NoSafeFix("the command cannot be decomposed safely: %s" % classified.reason, self.id)
-        if classified.kind == "opaque":
+        elif classified.kind == "opaque":
             raise NoSafeFix("the command is not statically reconstructible (%s)" % classified.reason, self.id)
-        if cstutil.comments_in(expr):
-            raise NoSafeFix("comments inside the command expression would be lost", self.id)
-        try:
-            build, contract = contract_from_expression(expr, parsed.imported_name)
-        except ContractRefusal as exc:
-            raise NoSafeFix(exc.reason, self.id)
+        if definitions:
+            build_quote, contract = definitions[0][1], definitions[0][2]
+        else:
+            if cstutil.comments_in(expr):
+                raise NoSafeFix("comments inside the command expression would be lost", self.id)
+            try:
+                build, contract = contract_from_expression(expr, parsed.imported_name)
+            except ContractRefusal as exc:
+                raise NoSafeFix(exc.reason, self.id)
+            build_quote = build.quote
 
         if kind == "os.popen" and self._close_status_used(parsed, call):
             raise NoSafeFix("the exit status returned by os.popen(...).close() is used", self.id)
@@ -192,7 +276,7 @@ class ShellFreeOperator(FixOperator):
             operator=self.id,
             file=ctx.file,
             node=call,
-            description="%s with %s command -> argument vector" % (kind, build.kind),
+            description="%s with a built command -> argument vector" % kind,
             info={
                 "parsed": parsed,
                 "kind": kind,
@@ -200,12 +284,67 @@ class ShellFreeOperator(FixOperator):
                 "command_pos": command[0],
                 "shell_pos": shell_pos,
                 "contract": contract,
-                "build_quote": build.quote,
+                "build_quote": build_quote,
+                "definitions": definitions,
                 "import_plan": import_plan,
             },
         )
 
     # ---------------------------------------------------------------------------------------
+    @staticmethod
+    def _function_of(parsed: cstutil.ParsedSource, node: cst.CSTNode) -> cst.CSTNode:
+        cur: Optional[cst.CSTNode] = node
+        while cur is not None and not isinstance(cur, cst.FunctionDef):
+            cur = parsed.parent_of(cur)
+        return cur if cur is not None else parsed.module
+
+    def _command_definitions(self, parsed: cstutil.ParsedSource, call: cst.Call, name_node: cst.Name,
+                             reason: str) -> List[Tuple[cst.Assign, str, ShellContract]]:
+        """``(assignment, quote, contract)`` of every assignment of the command variable ``name_node`` (one per
+        branch: ``command = f"nslookup {domain}"`` / ``command = f"dig {domain}"``), each to become the argument
+        list.  Refused unless every assignment of the variable in the function precedes the call and builds a
+        command the argv conversion understands, and the variable serves the call only: anything else reading it
+        expects the string."""
+        name = name_node.value
+        refusal = NoSafeFix("the command is not statically reconstructible (%s)" % reason, self.id)
+        scope = self._function_of(parsed, call)
+        call_line = parsed.span(call).line
+        definitions: List[Tuple[cst.Assign, str, ShellContract]] = []
+        for binding in cstutil._assignments_at(parsed, call, name):
+            target = getattr(binding, "node", None)
+            holder = parsed.parent_of(target) if isinstance(target, cst.CSTNode) else None
+            assign = parsed.parent_of(holder) if isinstance(holder, cst.AssignTarget) else None
+            if not (isinstance(assign, cst.Assign) and len(assign.targets) == 1
+                    and self._function_of(parsed, assign) is scope and parsed.span(assign).line < call_line):
+                raise refusal
+            value = assign.value
+            if classify_argument(value).kind != "string-built" or cstutil.comments_in(value):
+                raise refusal
+            try:
+                build, contract = contract_from_expression(value, parsed.imported_name)
+            except ContractRefusal as exc:
+                raise NoSafeFix(exc.reason, self.id)
+            definitions.append((assign, build.quote, contract))
+        if not definitions:
+            raise refusal
+        reads = 0
+
+        class _Reads(cst.CSTVisitor):
+            def visit_Name(self, node: cst.Name) -> None:
+                nonlocal reads
+                parent = parsed.parent_of(node)
+                if node.value != name or isinstance(parent, cst.AssignTarget) or (
+                        isinstance(parent, cst.Attribute) and parent.attr is node) or (
+                        isinstance(parent, cst.Arg) and parent.keyword is node):
+                    return
+                reads += 1
+
+        scope.visit(_Reads())
+        if reads != 1:
+            raise NoSafeFix("the command variable %r is used elsewhere: as an argument list it would change that "
+                            "code" % name, self.id)
+        return definitions
+
     @staticmethod
     def _close_status_used(parsed: cstutil.ParsedSource, call: cst.Call) -> bool:
         """``os.popen(...).close()`` whose return value (the exit status) is consumed."""
@@ -303,10 +442,23 @@ class ShellFreeOperator(FixOperator):
         guard = bool(params["reject_leading_dash"])
         sp_name = plan.local_name if plan is not None else None
 
-        elements, used_guard = self._elements(parsed, contract, quote, guard)
-        argv = cst.List(elements=[cst.Element(value=e) for e in elements])
+        definitions: List[Tuple[cst.Assign, str, ShellContract]] = info.get("definitions") or []
+        rewrites: List[Tuple[cst.CSTNode, cst.CSTNode]] = []
         cmd_pos: int = info["command_pos"]
         notes: List[str] = []
+        argv: cst.BaseExpression
+        if definitions:
+            used_guard = False
+            for assign, definition_quote, definition in definitions:
+                elements, guarded = self._elements(parsed, definition, definition_quote, guard)
+                used_guard = used_guard or guarded
+                rewrites.append((assign.value, cst.List(elements=[cst.Element(value=e) for e in elements])))
+            argv = call.args[cmd_pos].value          # the variable, now holding the argument list
+            notes.append("the command variable holds an argument list in each of its %d assignment(s)"
+                         % len(definitions))
+        else:
+            elements, used_guard = self._elements(parsed, contract, quote, guard)
+            argv = cst.List(elements=[cst.Element(value=e) for e in elements])
 
         system_helper = False
         if kind == "os.system":
@@ -343,7 +495,10 @@ class ShellFreeOperator(FixOperator):
         if kind != "os.system":
             notes.append("a missing program raises FileNotFoundError instead of the shell's exit status 127")
 
-        module = cstutil.replace_node(parsed.module, call, new_call)
+        handler = _error_path(parsed.module, call, sp_name) if used_guard else []
+        if handler:
+            notes.append("a refused leading dash (ValueError) takes the route's own error path for the process")
+        module = cstutil.replace_nodes(parsed.module, rewrites + [(call, new_call)] + handler)
         if plan is not None and plan.needs_insert:
             module = cstutil.add_module_import(module, "subprocess")
         if system_helper:

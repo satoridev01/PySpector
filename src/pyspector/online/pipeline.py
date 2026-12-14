@@ -1,9 +1,12 @@
-"""Per-repository pipeline of ``pyspector online``: clone -> scan -> verify -> fix -> evidence -> learn.
+"""Per-repository pipeline of ``pyspector online``: clone -> contacts -> scan -> verify -> fix -> evidence -> learn.
 
 ``process_repo(repo, ctx)`` turns one queue row into a :class:`~pyspector.online.report.RepoResult`:
 
 1. **clone** the pinned commit (``github.clone_repo``: hardened, shallow, size-checked; a local path only
    when ``--local-only`` allows it) into ``runs/<owner>__<repo>/checkout``;
+   **contacts**: unless ``--analyze-uncontactable``, a GitHub repository whose maintainers publish no channel (an
+   email, a LinkedIn profile, private vulnerability reporting: ``online.contacts``) is skipped before the scan, and
+   one whose channels GitHub did not answer for is retried later;
 2. **scan** with the same code path as ``pyspector scan`` (:func:`scan_repository` calls
    ``get_python_file_asts`` + ``run_scan`` exactly like ``cli._execute_scan``: same config, recipe-extended
    rules, baseline and severity filtering);
@@ -144,6 +147,8 @@ class OnlineOptions:
     verify_all_families: bool = False           # False: low-value families are recorded, not exploited
     verify_heavy_ml: bool = False               # False: projects with heavy ML dependencies are recorded, not built
     verify_intentionally_vulnerable: bool = False  # False: training apps/CTFs (SECURITY.md, README...) are recorded only
+    analyze_uncontactable: bool = False         # False: repositories nobody can be told about are skipped (contacts)
+    analyze_reported: bool = False              # False: repositories Satori already holds are skipped (--satori-sync)
     satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
     satori_cli: str = "satori-v2"
@@ -1068,6 +1073,7 @@ class RepoContext:
     verification_slots: Optional[JobSlots] = None  # shared gate: scans must not flood Docker builds
     source_trees: Optional[Dict[str, str]] = None   # exact Python/manifests seen in this pass -> first repository
     source_trees_lock: Optional[threading.Lock] = None
+    reported: Optional[Any] = None         # online.satori.ReportedRepositories: not analyzed again
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
@@ -1221,6 +1227,16 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
         if f.recipe is not None:
             kinds["fix"] += 1
     result.recipes_consulted = dict(sorted(kinds.items()))
+    wins: Counter = Counter()
+    helped = ("enabled", "accelerated")
+    for v in pr.verification.values():
+        if v.outcome == "verified" and v.is_verified() and any(
+                a.kind == "exploit" and a.role in helped for a in v.recipes):
+            wins["exploit"] += 1
+    for f in pr.fixes.values():
+        if f.recipe is not None and f.is_proven() and getattr(f.recipe, "role", "accelerated") in helped:
+            wins["fix"] += 1
+    result.recipe_wins = dict(sorted(wins.items()))
 
 
 def _dominant_framework(pr: Any) -> Optional[str]:
@@ -1253,6 +1269,11 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         for leftover in (checkout, work):
             shutil.rmtree(str(leftover), ignore_errors=True)
         check()
+        # ---- already reported ---------------------------------------------------------------
+        if ctx.reported is not None and ctx.reported.contains(name):
+            result.outcome, result.retryable = "skipped", False
+            result.reason = "already in Satori: an issue or advisory names this repository"
+            return result
         # ---- clone --------------------------------------------------------------------------
         t0 = time.monotonic()
         try:
@@ -1275,6 +1296,19 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.outcome, result.retryable = "skipped", False
             result.reason = "exact source tree already processed as %s" % duplicate
             return result
+        # ---- contacts -----------------------------------------------------------------------
+        gate_contacts = None
+        if not opts.analyze_uncontactable and ctx.github is not None and _GITHUB_NAME.match(name):
+            ctx.phase = "contacts"
+            with rlog.phase("contact_check") as extra:
+                gate_contacts, uncontactable = _contact_skip(ctx, checkout, name)
+                extra["skip"] = uncontactable[0] if uncontactable else None
+            if uncontactable is not None:
+                result.outcome, result.retryable, result.reason = uncontactable
+                if result.outcome == "failed" and gate_contacts is not None:
+                    result.retry_after_s = gate_contacts.retry_after
+                return result
+            check()
         # ---- scan ---------------------------------------------------------------------------
         t0 = time.monotonic()
         try:
@@ -1308,12 +1342,26 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.reason = "heavy ML dependencies (%s): not verified in this run" % ", ".join(heavy[:3])
             return result
         # an operator who names such a project (a demo, a benchmark) opts in with --verify-intentionally-vulnerable
-        deliberate = None if opts.verify_intentionally_vulnerable else intentionally_vulnerable(checkout)
+        deliberate = None if opts.verify_intentionally_vulnerable else intentionally_vulnerable(checkout, name)
         if deliberate:
             # a training app, CTF or vulnerable-by-design demo: its findings are the point, nobody is to be warned
             result.outcome, result.retryable = "done", False
             result.reason = "intentionally vulnerable project (%s): not verified" % deliberate
             return result
+        if not opts.verify_intentionally_vulnerable:
+            # findings in a project's own vulnerable fixtures, benchmarks or vulnerable-by-name routes: not verified
+            marked = 0
+            for descriptor in descriptors:
+                why = deliberate_code(descriptor, checkout) if getattr(descriptor, "classification", "") == "causal" \
+                    else None
+                if why:
+                    descriptor.classification, descriptor.classification_reason = "static-only", (
+                        "deliberately vulnerable code: %s" % why)
+                    marked += 1
+            if marked and not any(getattr(d, "classification", "") == "causal" for d in descriptors):
+                result.outcome, result.retryable = "done", False
+                result.reason = "every causal finding is in deliberately vulnerable code (%d): not verified" % marked
+                return result
         acquired_verification_slot = False
         if ctx.verification_slots is not None:
             ctx.phase = "waiting for verification"
@@ -1333,11 +1381,11 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         result.shape = anonymize.repository_shape(result.framework, facts)
         report_path = _write_evidence(repo_dir, checkout, scanned, descriptors, pr)
         result.result_path = str(report_path)
-        if result.verified and _verified_severe(report_path):
+        if result.verified:
             check()
             ctx.phase = "contacts"
             with rlog.phase("contacts") as extra:
-                _record_contacts(ctx, repo_dir, checkout, name, result)
+                _record_contacts(ctx, repo_dir, checkout, name, result, known=gate_contacts)
                 extra["reachable"] = bool(result.contacts.get("reachable"))
         review_feedback: Optional[Dict[str, Mapping[str, Any]]] = None
         if result.verified and opts.peer_review_wanted():
@@ -1391,6 +1439,21 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                         review_feedback = _peer_review_feedback(reviewed[0])
                 else:
                     break
+            if reviewed is not None and _has_retry_fix(review_feedback):
+                # no replacement fix was accepted (or none could be tried): the exploit the reviewer confirmed each
+                # time is reported without a fix rather than held forever
+                from pyspector.online.peer_review import held_exploits
+
+                held = held_exploits(reviewed[0], retries=retry_number)
+                if held:
+                    approved = list(reviewed[1]) + held
+                    atomic_write_json(repo_dir / "approved.json", {"repository": name, "revision": result.revision,
+                                                                   "findings": approved})
+                    reviewed = (reviewed[0], approved)
+                    counts = dict(result.peer_review)
+                    counts["retry_fix"] = int(counts.get("retry_fix", 0) or 0) - len(held)
+                    counts["publish_unfixed"] = int(counts.get("publish_unfixed", 0) or 0) + len(held)
+                    result.peer_review = {k: v for k, v in counts.items() if v}
             if reviewed is not None and reviewed[1] and opts.satori_sync:
                 check()
                 t0 = time.monotonic()
@@ -1539,6 +1602,10 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     bundles_dir = repo_dir / "peer-reviews"
     if bundle_namespace:
         bundles_dir /= bundle_namespace
+    else:
+        # this processing's first review: what an interrupted earlier attempt staged here is stale, and a bundle is
+        # never staged over another ("File exists" failed the review of a repository resumed after a hot swap)
+        shutil.rmtree(bundles_dir, ignore_errors=True)
     summary = review_report(document, subject=checkout, repository=name, revision=result.revision or "unknown",
                             config=ctx.options.peer_review_config(), reviewer=reviewer,
                             cache=ReviewCache(ctx.run_dir.root / "peer-reviews.json"),
@@ -1578,7 +1645,10 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     if not result.revision:
         result.satori = {"success": False, "error": "no pinned revision"}
         return
-    # how to reach the maintainers travels with the report and as tags (as JSSpector's sync)
+    # how to reach the maintainers travels with the report and as tags (as JSSpector's sync); Satori shows the
+    # LinkedIn action from the repository_contact_socials tag
+    from pyspector.online.contacts import socials_for_satori
+
     contacts = result.contacts or {}
     tags: List[Tuple[str, str]] = []
     if contacts:
@@ -1586,42 +1656,57 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
         document["security_advisories"] = contacts.get("security_advisories", "unknown")
         document["security_policy_url"] = contacts.get("security_policy_url")
         document["repository_contact_emails"] = list(contacts.get("contact_emails") or [])
+        document["repository_contact_socials"] = socials_for_satori(contacts.get("contact_socials"))
         tags.append(("security_advisories", str(document["security_advisories"])))
         if document["security_policy_url"]:
             tags.append(("security_policy_url", str(document["security_policy_url"])))
         if document["repository_contact_emails"]:
             tags.append(("repository_contact_emails",
                          json.dumps(document["repository_contact_emails"], separators=(",", ":"))))
+        if document["repository_contact_socials"]:
+            tags.append(("repository_contact_socials",
+                         json.dumps(document["repository_contact_socials"], separators=(",", ":"))))
     synced = synchronize(document, approved, repository=name, revision=result.revision, client=client,
                          state=SyncState(ctx.run_dir.root / "satori-sync.json"), checkout=checkout,
                          ref=result.revision, extra_tags=tags, cancelled=ctx.cancelled)
     result.satori = synced.to_dict()
     if synced.account_refused:
         ctx.satori_refused.set()
+    elif getattr(ctx, "reported", None) is not None and result.satori.get("success"):
+        ctx.reported.add(name)
 
 
-_SEVERE = ("critical", "high")
 _GITHUB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
 
 
-def _verified_severe(report_path: Path) -> bool:
-    """Whether the report holds a verified finding of high or critical severity (worth reaching the maintainers)."""
+def _contact_skip(ctx: RepoContext, checkout: Path, name: str) -> Tuple[Any, Optional[Tuple[str, bool, str]]]:
+    """The channels found until the first one, and ``(outcome, retryable, reason)`` when an online run does not
+    analyze ``name``: nobody could be told about what it finds, since its maintainers publish no channel
+    (``skipped``), or GitHub did not answer whether they do (``failed`` and retried, as the channels exist
+    independently of the commit); ``None`` when one is found."""
+    from pyspector.online.contacts import contact_skip_reason, repository_contacts
+
     try:
-        document = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    for issue in document.get("issues") or [] if isinstance(document, dict) else []:
-        if not isinstance(issue, dict):
-            continue
-        ex = issue.get("exploitation") if isinstance(issue.get("exploitation"), dict) else {}
-        if ex.get("outcome") == "verified" and str(issue.get("severity") or "").casefold() in _SEVERE:
-            return True
-    return False
+        found = repository_contacts(name, checkout, ctx.github, first_channel=True)
+    except Exception as exc:  # noqa: BLE001 - contact metadata never fails a repository for good
+        return None, ("failed", True, "contactability unknown: %s: %s" % (type(exc).__name__, _short(exc, 200)))
+    reason = contact_skip_reason(found)
+    if reason == "no-contact-channel":
+        return found, ("skipped", False,
+                       "no contact channel: no email, LinkedIn profile or private vulnerability reporting")
+    if reason == "contactability-unknown":
+        spent = (" (GitHub's API budget is spent: retried after its reset, in %ds)" % found.retry_after
+                 if found.retry_after else "")
+        return found, ("failed", True, "contactability unknown%s: %s" % (spent, _short("; ".join(found.errors), 200)))
+    return found, None
 
 
-def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult) -> None:
-    """How to reach the maintainers of a repository with a verified high/critical finding (``online.contacts``):
-    kept in the result and in ``contacts.json`` so a person can decide how to tell them."""
+def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
+                     known: Any = None) -> None:
+    """How to reach the maintainers of a repository with a verified finding (``online.contacts``): kept in the
+    result and in ``contacts.json`` (Satori shows them with each synchronized issue) so a person can decide how to
+    tell them.  ``known`` holds the channels the contact check already found: they stay when GitHub does not answer
+    this later lookup."""
     from pyspector.online.contacts import repository_contacts
 
     # GitHub is asked only for a remote GitHub repository (the controller passes its client); otherwise the
@@ -1629,9 +1714,13 @@ def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str
     client = ctx.github if _GITHUB_NAME.match(name) else None
     try:
         found = repository_contacts(name, checkout, client)
+        if known is not None:
+            found = found.merged_with(known)
     except Exception as exc:  # noqa: BLE001 - never fail a repository over contact metadata
-        result.contacts = {"error": "%s: %s" % (type(exc).__name__, _short(exc, 200))}
-        return
+        if known is None:
+            result.contacts = {"error": "%s: %s" % (type(exc).__name__, _short(exc, 200))}
+            return
+        found = known
     result.contacts = found.to_dict()
     atomic_write_json(repo_dir / "contacts.json", result.contacts)
 
@@ -1660,11 +1749,112 @@ _DELIBERATE = re.compile(
     r"design|(?:contains|includes|has) (?:intentional|deliberate) vulnerabilit|intentional(?:ly)? (?:security )?"
     r"(?:flaws|vulnerabilities|bugs)|damn vulnerable|\bDVWA\b|(?:is )?(?:to be used )?for testing only|testing only!|(?:zero|no) (?:actual |real )?authentication|lets you fake authentication|mock (?:oauth|auth) server|vulnerable (?:web )?app(?:lication)?"
     r" for (?:training|learning|practice|education)|for educational purposes only|security training (?:lab|app)|"
-    r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场", re.I)
+    r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场|"
+    # as observed in the projects' own READMEs
+    r"intentionally (?:\w+ ){0,3}insecure|classroom demonstration|testbed endpoints?|"
+    r"(?:vulnerables?|explotables?) a prop[oó]sito|bewust (?:\w+ ){0,3}(?:kwetsba\w*|[\w-]*risico)|oefenomgeving|"
+    r"banco de pruebas de seguridad|intentionally vuln\b|\bCTF_FLAG\b|"
+    # a course lab's README and module docstring ("містить 13 навмисних вразливостей", "НАВМИСНО ВРАЗЛИВИЙ")
+    r"навмисн\w*\s+вразлив\w*",
+    re.I)
+#: A repository named after the vulnerability it demonstrates (its name has an "sql-injection" part).
+_DELIBERATE_NAME = re.compile(r"(?:^|[-_.])sql[-_]?injection(?:$|[-_.])", re.I)
+#: A part of a finding's path that marks code vulnerable on purpose inside a project: a vulnerable module or fixture
+#: ("app/routes_vuln.py", "benchmarks/repos/vuln_py/...").
+_DELIBERATE_PART = re.compile(r"^vuln[-_.]|[-_]vuln(?:$|[-_.])|^benchmarks$", re.I)
+#: A route of the app that is vulnerable by name ("/vuln/ping").
+_DELIBERATE_ROUTE = re.compile(r"(?:^|/)vuln(?:/|$)", re.I)
+#: A comment that labels the code it annotates as a vulnerability, the way a vulnerable-by-design app marks what it
+#: plants ("# VULNERABILITY: Hardcoded application secret", "# Vulnerable: Reflects unescaped user input").
+_VULNERABILITY_LABEL = re.compile(r"#[ \t]*(?:intentionally[ \t]+)?vulnerab(?:ility|le):|"
+                                  # a numbered label of a course lab ("# ВРАЗЛИВІСТЬ 11 (CWE-502): ...")
+                                  r"#[ \t]*вразливість[ \t]+\d+[ \t]*\(CWE-\d+\):", re.I)
 
 
-def intentionally_vulnerable(checkout: Path) -> Optional[str]:
-    """The phrase of the project's root README (or SECURITY.md) that declares it vulnerable on purpose, or ``None``."""
+def deliberate_code(descriptor: Any, checkout: Optional[Path] = None) -> Optional[str]:
+    """Why a finding sits in code vulnerable on purpose (a fixture, benchmark or vulnerable-by-name module or route of
+    an otherwise ordinary project, or a file of ``checkout`` that labels its own vulnerabilities), or ``None``."""
+    path = str(getattr(descriptor, "file_path", "") or "").replace("\\", "/")
+    for part in [p for p in path.split("/") if p not in ("", ".")]:
+        if _DELIBERATE_PART.search(part):
+            return "its file %s is in deliberately vulnerable code (%s)" % (path, part)
+    entry = getattr(descriptor, "entry", None)
+    route = getattr(getattr(entry, "route", None), "path", None) if entry is not None else None
+    if route and _DELIBERATE_ROUTE.search(str(route)):
+        return "its route %s is vulnerable by name" % route
+    label = _vulnerability_label(checkout, path) if checkout is not None and path else None
+    if label:
+        return "its file %s labels its vulnerabilities (%r)" % (path, label)
+    declared = _declared_deliberate(checkout, path) if checkout is not None and path else None
+    if declared:
+        return declared
+    return None
+
+
+def _declared_deliberate(checkout: Path, path: str) -> Optional[str]:
+    """The app's own declaration that it is vulnerable on purpose, below the checkout root (read by
+    intentionally_vulnerable): the module docstring of the finding's file, then the README/SECURITY files of each
+    directory from the file's up to the root (a course repository: the lab's own README "містить 13 навмисних
+    вразливостей" while the root README only indexes the labs; a CTF repository's box: "INTENTIONALLY VULNERABLE:
+    insecure deserialization (Python pickle) in /api/process")."""
+    import ast
+
+    root = Path(checkout).resolve()
+    try:
+        target = (root / path).resolve()
+        if root not in target.parents or not target.is_file() or target.stat().st_size > 512 * 1024:
+            return None
+        docstring = ast.get_docstring(ast.parse(target.read_text(encoding="utf-8", errors="replace"))) or ""
+    except (OSError, ValueError, SyntaxError):
+        return None
+    found = _DELIBERATE.search(docstring)
+    if found:
+        return "its module %s says so (%r)" % (path, found.group(0))
+    folder = target.parent
+    while folder != root and root in folder.parents:
+        try:
+            names = sorted(os.listdir(str(folder)))
+        except OSError:
+            names = []
+        for name in names:
+            if not name.casefold().startswith(("readme", "security")):
+                continue
+            candidate = folder / name
+            try:
+                if not candidate.is_file() or candidate.stat().st_size > 512 * 1024:
+                    continue
+                found = _DELIBERATE.search(candidate.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            if found:
+                return "%s: %r" % (candidate.relative_to(root).as_posix(), found.group(0))
+        folder = folder.parent
+    return None
+
+
+def _vulnerability_label(checkout: Path, path: str) -> Optional[str]:
+    """The first comment of the file ``path`` (relative to ``checkout``) that labels its code as a vulnerability."""
+    root = Path(checkout).resolve()
+    try:
+        target = (root / path).resolve()
+        if root not in target.parents or not target.is_file() or target.stat().st_size > 512 * 1024:
+            return None
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    found = _VULNERABILITY_LABEL.search(text)
+    if not found:
+        return None
+    end = text.find("\n", found.end())
+    return text[found.start():end if end >= 0 else len(text)].strip()[:120]
+
+
+def intentionally_vulnerable(checkout: Path, name: Optional[str] = None) -> Optional[str]:
+    """Why the project is vulnerable on purpose - its name (``owner/repo``) is a vulnerability class or a vulnerable
+    target, or its root README (or SECURITY.md) says so - or ``None``."""
+    repository = str(name or "").rsplit("/", 1)[-1]
+    if repository and _DELIBERATE_NAME.search(repository):
+        return "its name %r is a vulnerability" % repository
     for name in sorted(os.listdir(str(checkout))) if checkout.is_dir() else []:
         if not name.casefold().startswith(("readme", "security")):
             continue

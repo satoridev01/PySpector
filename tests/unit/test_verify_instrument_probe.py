@@ -92,6 +92,20 @@ def test_carried_tokens_is_bounded_and_does_not_consume_iterators():
     assert consumed == [] and next(g) == "pysCANARY"
 
 
+@pytest.mark.parametrize("value,operators", [
+    ({"username": {"$ne": "pysCANARY"}, "password": "31337"}, ["pysCANARY"]),     # an operator object
+    ({"username": "{'$ne': 'pysCANARY'}"}, []),                                   # the same, made a string
+    ({"username": "pysCANARY"}, []),                                              # a plain value
+    ({"tags": {"$in": ["x", "pysCANARY"]}}, ["pysCANARY"]),                      # a list an operator applies to
+    ([{"$match": {"name": "pysCANARY"}}], []),                                    # the app's own stage, a value
+    ({"$where": "this.n == 'pysCANARY'"}, ["pysCANARY"]),
+])
+def test_tokens_under_a_query_operator_key_are_told_apart(value, operators):
+    ops = []
+    assert "pysCANARY" in probe.carried_tokens([value], ["pysCANARY", "31337"], [b"pysCANARY", b"31337"], ops)
+    assert ops == operators
+
+
 def test_container_subclasses_use_builtin_iteration():
     class D(dict):
         def items(self):  # pragma: no cover - must not be called
@@ -114,6 +128,28 @@ def test_wrap_records_digest_not_data_and_returns_result(probe_env):
     assert rec["run_id"] == "run-xyz" and rec["pid"] == os.getpid() and isinstance(rec["ts"], float)
     assert len(rec["digest"]) == 64 and rec["digest"] == hashlib.sha256(repr([secret_arg]).encode()).hexdigest()
     assert "SUPERSECRETVALUE" not in out.read_text()
+
+
+def test_a_sink_asked_to_observe_its_result_records_the_tokens_it_returned(probe_env):
+    out, _ = probe_env
+    decode = lambda token, **kw: {"sub": "pysCANARY", "role": "admin"} if token.endswith("pysCANARY") else {}
+    assert probe.wrap("pys1-j", "app.py", 9, "jwt.decode", 0, None, True)(decode)("a.b.pysCANARY") == {
+        "sub": "pysCANARY", "role": "admin"}
+    sink, result = events(out)
+    assert sink["kind"] == "sink" and result["kind"] == "sink-result" and result["sink_id"] == "pys1-j"
+    assert result["canaries"] == ["pysCANARY"] and result["carries_canary"] is True
+    probe.wrap("pys1-j", "app.py", 9, "jwt.decode", 0, None)(decode)("a.b.pysCANARY")     # not asked: no record
+    assert [e["kind"] for e in events(out)] == ["sink", "sink-result", "sink"]
+
+
+def test_a_sink_that_raises_records_no_result(probe_env):
+    out, _ = probe_env
+
+    def decode(token, **kw):
+        raise ValueError("Signature verification failed")
+    with pytest.raises(ValueError):
+        probe.wrap("pys1-j", "app.py", 9, "jwt.decode", 0, None, True)(decode)("a.b.pysCANARY")
+    assert [e["kind"] for e in events(out)] == ["sink"]
 
 
 def test_wrap_selects_keyword_and_index(probe_env):

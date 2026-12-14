@@ -101,7 +101,7 @@ class ReleaseHTTPServer(ThreadingHTTPServer):
 class ReleaseServer:
     """Context manager running the simulator in a background thread."""
 
-    def __init__(self, directory: Path, *, tag: str = "satori-v0.0.0", owner: str = "satoridev01",
+    def __init__(self, directory: Path, *, tag: str = "v0.0.0-satori", owner: str = "satoridev01",
                  repo: str = "PySpector", port: int = 0, missing: Iterable[str] = (),
                  tamper_checksums: bool = False) -> None:
         self._server = ReleaseHTTPServer(("127.0.0.1", port), Path(directory), tag, set(missing),
@@ -137,7 +137,7 @@ class ReleaseServer:
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description="Simulate GitHub release downloads from a directory.")
     parser.add_argument("--dir", required=True, type=Path)
-    parser.add_argument("--tag", default="satori-v0.0.0")
+    parser.add_argument("--tag", default="v0.0.0-satori")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--tamper-checksums", action="store_true")
     parser.add_argument("--missing", action="append", default=[])

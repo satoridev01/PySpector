@@ -55,6 +55,19 @@ def test_directories_inside_the_project_that_match_are_still_excluded(tmp_path: 
     assert not [i for i in scan(root) if i["rule_id"] == "PY103"]
 
 
+@pytest.mark.parametrize("inner", [".venv312/Lib/site-packages/dotenv", "myenv/Lib/site-packages/pkg",
+                                   "agent_env/lib/python3.12/site-packages/pkg"])
+def test_the_packages_of_a_committed_virtualenv_are_not_scanned(tmp_path: Path, inner: str):
+    # run43-30d: 336 findings of a day were third-party code in the site-packages of virtualenvs committed under
+    # names the defaults did not know (three repositories)
+    root = tmp_path / "proj"
+    (root / inner).mkdir(parents=True)
+    (root / inner / "main.py").write_text(APP)
+    (root / "app.py").write_text(APP)
+    found = [i for i in scan(root) if i["rule_id"] == "PY103"]
+    assert found and all("site-packages" not in i["file_path"] for i in found)
+
+
 def test_python_side_helpers_only_look_below_the_root(tmp_path: Path):
     root = tmp_path / "build" / "fixtures" / "proj"
     (root / "pkg").mkdir(parents=True)

@@ -783,6 +783,64 @@ def test_generated_launcher_serves_factory_and_blueprints(tmp_path: Path):
     assert got2["/tools/ping"][0] == 404                       # the registration prefix replaced the blueprint's own
 
 
+def test_an_app_built_only_under_the_main_guard_is_launched_through_its_factory(tmp_path: Path):
+    write(tmp_path, "requirements.txt", "flask\n")
+    write(tmp_path, "app.py", '''
+        from flask import Flask
+
+
+        def create_app(config_name=None):
+            app = Flask(__name__)
+
+            @app.route("/")
+            def index():
+                return "ok"
+
+            return app
+
+
+        if __name__ == "__main__":
+            app = create_app()
+            app.run(host="127.0.0.1", port=5000, debug=True)
+    ''')
+    app = discover(tmp_path)
+    assert app.entrypoint == "app:create_app()"          # importing app.py never binds ``app``
+    assert _serve(tmp_path, app.launch, ["/"])["/"] == (200, "ok")
+
+
+def test_a_factory_that_returns_its_app_with_companions_is_launched_with_the_app(tmp_path: Path):
+    # one app's ``return (app, scheduler)`` and two apps' ``return (app, socketio)`` stopped with "pyspector
+    # launcher: 'create_app' is not a WSGI application"
+    write(tmp_path, "requirements.txt", "flask\n")
+    write(tmp_path, "app.py", '''
+        from flask import Flask
+
+
+        class Scheduler:
+            def start(self):
+                pass
+
+
+        def create_app():
+            app = Flask(__name__)
+            scheduler = Scheduler()
+
+            @app.route("/")
+            def index():
+                return "ok"
+
+            return (app, scheduler)
+
+
+        if __name__ == "__main__":
+            app, scheduler = create_app()
+            scheduler.start()
+            app.run(host="127.0.0.1", port=5000)
+    ''')
+    app = discover(tmp_path)
+    assert _serve(tmp_path, app.launch, ["/"])["/"] == (200, "ok")
+
+
 def test_generated_launcher_serves_app_factory_function_in_subdir(tmp_path: Path):
     root = fixture(tmp_path, "multi_app")
     app = discover(root, "svc_a")

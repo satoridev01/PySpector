@@ -58,6 +58,10 @@ FAMILY_VERIFIERS: Dict[str, str] = {
     "unsafe-format": "fmt",
     "plaintext-password": "password",
     "xxe": "xxe",
+    "redos": "redos",
+    "nosql-injection": "nosql",
+    "jwt-forgery": "jwt",
+    "zip-slip": "zipslip",
 }
 
 #: Every verifier id a causal catalog entry may name.

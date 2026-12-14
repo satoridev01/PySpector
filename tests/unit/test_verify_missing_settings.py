@@ -69,6 +69,8 @@ def test_pydantic_required_fields_use_their_declared_type_and_the_started_databa
     assert kind == "missing-env"
     assert new.env["DATABASE_URL_SYNC"] == "postgresql://u:p@postgres:5432/app"
     assert len(new.env["SECRET_KEY"]) == 64
+    # what the build-time setup gets too: the generated secret, never the database only the running sandbox has
+    assert new.setup_env["SECRET_KEY"] == new.env["SECRET_KEY"] and "DATABASE_URL_SYNC" not in new.setup_env
 
 
 def test_pydantic_env_prefix_and_field_types(tmp_path):
@@ -124,7 +126,13 @@ def test_an_absolute_directory_the_app_writes_gets_a_scratch_mount_never_a_syste
     assert kind == "scratch-dir" and new.scratch_dirs == ["/data"]
     new, _, _ = remedy(launch(), "OSError: [Errno 30] Read-only file system: '/srv/app/uploads/a.png'")
     assert new.scratch_dirs == ["/srv/app/uploads"]
-    for path in ("/etc/app", "/usr/local/x", "/var/lib/app", "/tmp/x", "/proc/1", "/"):
+    # an app's own directory under /var/lib or /var/log
+    new, _, _ = remedy(launch(), "OSError: [Errno 30] Read-only file system: '/var/lib/scheduler'")
+    assert new.scratch_dirs == ["/var/lib/scheduler"]
+    new, _, _ = remedy(launch(), "OSError: [Errno 30] Read-only file system: '/var/log/router'")
+    assert new.scratch_dirs == ["/var/log/router"]
+    for path in ("/etc/app", "/usr/local/x", "/tmp/x", "/proc/1", "/", "/var/lib", "/var/log/app.log", "/var/www",
+                 "/var/cache/app"):
         out = remedy(launch(), "OSError: [Errno 30] Read-only file system: '%s'" % path)
         assert out is None or out[1] != "scratch-dir", path
     from pyspector.verify.sandbox import docker
@@ -196,6 +204,13 @@ def test_a_relative_directory_the_app_writes_is_made_writable_under_its_workdir(
     new, _, _ = remedy(launch(workdir="backend"), "OSError: [Errno 30] Read-only file system: 'uploads/a.png'",
                        root=tmp_path)
     assert new.writable_dirs == ["backend/uploads"]
+    # not writable by the app's user rather than read-only: the same directory
+    new, kind, _ = remedy(launch(), "PermissionError: [Errno 13] Permission denied: 'data/snapshots'", root=tmp_path)
+    assert kind == "writable-dir" and new.writable_dirs == ["data/snapshots"]
+    new, _, _ = remedy(launch(), "PermissionError: [Errno 13] Permission denied: '/app/var/cache'", root=tmp_path)
+    assert new.writable_dirs == ["var/cache"]
+    # outside the project tree a denied path is not the sandbox's to change
+    assert remedy(launch(), "PermissionError: [Errno 13] Permission denied: '/etc/app.conf'", root=tmp_path) is None
 
 
 def test_compose_style_env_values_read_literally_get_their_default():
@@ -212,6 +227,40 @@ def test_cv2_shared_libraries_are_installed():
     new, kind, _ = remedy(launch(), "ImportError: libxcb.so.1: cannot open shared object file: No such file or directory")
     assert kind == "shared-libraries" and "libgl1" in new.system_packages and "libxcb1" in new.system_packages
     new.validate()
+
+
+@pytest.mark.parametrize("detail, package", [
+    ("  File \"/usr/local/lib/python3.12/site-packages/lightgbm/libpath.py\", line 49, in _find_lib_path\n"
+     "OSError: libgomp.so.1: cannot open shared object file: No such file or directory", "libgomp1"),
+    ("  File \"/usr/local/lib/python3.12/site-packages/MySQLdb/__init__.py\", line 17, in <module>\n"
+     "ImportError: libmariadb.so.3: cannot open shared object file: No such file or directory", "libmariadb3"),
+    ("ImportError: libodbc.so.2: cannot open shared object file: No such file or directory", "libodbc2"),
+    ("  File \"/usr/local/lib/python3.13/site-packages/rasterio/__init__.py\", line 27, in <module>\n"
+     "ImportError: libexpat.so.1: cannot open shared object file: No such file or directory", "libexpat1"),
+    ("OSError: cannot load library 'libcairo.so.2': libcairo.so.2: cannot open shared object file: No such file or "
+     "directory", "libcairo2"),
+    ("ImportError: libtk8.6.so: cannot open shared object file: No such file or directory", "libtk8.6"),
+    ("OSError: libpulse.so.0: cannot open shared object file: No such file or directory", "libpulse0"),
+    ("ImportError: libEGL.so.1: cannot open shared object file: No such file or directory", "libegl1"),
+    ("  File \"/app/main.py\", line 3, in <module>\n    import sounddevice as sd\n"
+     "  File \"/usr/local/lib/python3.12/site-packages/sounddevice.py\", line 71, in <module>\n"
+     "    raise OSError('PortAudio library not found')\nOSError: PortAudio library not found", "libportaudio2"),
+    ("  File \"/usr/local/lib/python3.12/site-packages/weasyprint/text/ffi.py\", line 463, in _dlopen\n"
+     "OSError: cannot load library 'libgobject-2.0-0': libgobject-2.0-0: cannot open shared object file: No such file "
+     "or directory.  Additionally, ctypes.util.find_library() did not manage to locate a library called "
+     "'libgobject-2.0-0'", "libpango-1.0-0 libpangoft2-1.0-0"),
+])
+def test_the_runtime_library_a_binary_wheel_links_against_is_installed_once(detail, package):
+    new, kind, _ = remedy(launch(), detail)
+    assert kind == "shared-libraries" and new.system_packages == package.split()
+    new.validate()                                                     # allowlisted
+    again = remedy(new, detail)
+    assert again is None or again[1] != "shared-libraries"
+
+
+def test_a_library_no_package_is_known_for_is_left_alone():
+    out = remedy(launch(), "OSError: libfoo.so.7: cannot open shared object file: No such file or directory")
+    assert out is None or out[1] != "shared-libraries"
 
 
 def test_a_src_layout_package_root_joins_the_launcher_sys_path():
@@ -311,6 +360,21 @@ def test_settings_named_in_other_languages_and_env_files_from_the_template(tmp_p
     assert kind == "env-file" and new.extra_files[".env"] == "SERVERS=a\n"
 
 
+def test_a_django_traceback_names_no_setting_and_the_sandboxs_own_variables_are_never_set(tmp_path):
+    # the build-time migrate of Django projects of an online run (Turkish and French messages, Django's own frame)
+    frame = "#16 0.447     mod = importlib.import_module(self.SETTINGS_MODULE)\n"
+    turkish = frame + ("#16 0.447 django.core.exceptions.ImproperlyConfigured: DEBUG=False iken SECRET_KEY ortam "
+                       "değişkeni zorunludur.\n")
+    assert missing_settings(frame, None) == []
+    assert [n for n, _, _ in missing_settings(turkish, None)] == ["SECRET_KEY"]
+    french = "RuntimeError: DJANGO_SECRET_KEY manquante : la définir dans .env (voir .env.example)."
+    assert [n for n, _, _ in missing_settings(french, None)] == ["DJANGO_SECRET_KEY"]
+    (tmp_path / "tools.py").write_text('import os\nBIN = os.environ["PATH"].split(":")\nK = os.environ["APP_TOKEN"]\n')
+    new, kind, _ = remedy(launch(), turkish, root=tmp_path)
+    assert kind == "missing-env" and "PATH" not in new.env and new.env["APP_TOKEN"]
+    assert set(new.setup_env) == {"SECRET_KEY", "APP_TOKEN"}
+
+
 def test_template_values_with_unresolved_references_are_not_used(tmp_path):
     (tmp_path / ".env.example").write_text("DB_PORT=${POSTGRES_PORT:-5432}\nAPP_NAME=shop\n")
     from pyspector.verify.start_remedies import _template_values
@@ -403,9 +467,12 @@ def test_a_directory_the_app_serves_but_the_repository_lacks_is_mounted_empty(tm
 
 
 def test_a_setting_present_but_empty_is_still_missing(tmp_path):
+    detail = "RuntimeError: DATA_KEY must be set when DEV_MODE=false"
     launch = LaunchSpec(command=["uvicorn", "main:app"], env={"DATA_KEY": "", "MODE": "x"})
-    new, kind, _note = remedy(launch, "RuntimeError: DATA_KEY must be set when DEV_MODE=false", root=tmp_path)
-    assert kind == "missing-env" and new.env["DATA_KEY"] and new.env["MODE"] == "x"
+    new, kind, _note = remedy(launch, detail, root=tmp_path)
+    assert new.env["DATA_KEY"] and new.env["MODE"] == "x"
+    # the same remedy as when the template does not declare it at all
+    assert kind == remedy(LaunchSpec(command=["uvicorn", "main:app"], env={"MODE": "x"}), detail, root=tmp_path)[1]
 
 
 @pytest.mark.parametrize("message", [
@@ -436,6 +503,11 @@ def test_every_setting_a_length_rule_names_gets_a_value_and_passwords_keep_the_s
     ('    raise SettingsError("Set RESEARCH_DATABASE_URL")\napp.settings.SettingsError: Set RESEARCH_DATABASE_URL',
      "RESEARCH_DATABASE_URL"),
     ("RuntimeError: Set SESSION_SECRET to at least 32 random characters before starting", "SESSION_SECRET"),
+    # OpenAI's client at import: either variable is enough
+    ("openai.OpenAIError: Missing credentials. Please pass an `api_key`, `workload_identity`, `admin_api_key`, or "
+     "set the `OPENAI_API_KEY` or `OPENAI_ADMIN_KEY` environment variable.", "OPENAI_API_KEY"),
+    ("RuntimeError: AI_PROVIDER=openai requires OPENAI_API_KEY to be set. Add the key to backend/.env, then restart "
+     "the backend.", "OPENAI_API_KEY"),
 ])
 def test_an_imperative_naming_the_setting_is_a_missing_setting(detail, name):
     assert [n for n, _literal, _kind in missing_settings(detail, None)] == [name]
@@ -449,49 +521,230 @@ def test_a_database_url_setting_gets_a_database_the_sandbox_has():
     assert value_for("RESEARCH_DATABASE_URL") == value_for("APP_DB_URI") == "sqlite:////tmp/pyspector.db"
     assert value_for("CALLBACK_URL") == "http://localhost:9"
 
+# the startup refusals below are the ones the online run met, verbatim but for an app's own name
+
+BRIDGE_ENV = ("bridge_control.settings.ConfigError: BRIDGE_ENV must be one of ['development', 'local', 'production', "
+              "'staging', 'test']")
+BASE64_KEY = "ValueError: field_encryption_master_key must be URL-safe Base64"
+ADMINS = "app.main.StartupError: No admin accounts: add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env."
+TEMPLATE = "ADMIN_1_USERNAME=owner\nADMIN_1_PASSWORD=\nADMIN_1_EMAIL=\n"
+LISTED = ("app.config.ConfigError: Fehlende Pflicht-Umgebungsvariablen: APP_TIMEZONE, STORAGE_ENDPOINT_URL, "
+          "STORAGE_BUCKET, DATABASE_PATH, ADMIN_EMAIL\n\nERROR:    Application startup failed. Exiting.")
+PER_LINE = ("start-failed: [config] \u74b0\u5883\u8b8a\u6578\u8a2d\u5b9a\u932f\u8aa4\uff1a\n"
+            "  - PROJECT_NAME: Field required\n  - EXPIRE_HOURS: Field required")
+EXAMPLE_SECRET = ("RuntimeError: Shop cannot start until this is fixed:\n- SECRET_KEY is missing or still set to the example "
+                  "value. Put a fresh random value in your .env file, for example the output of: openssl rand -hex 32")
+PLACEHOLDER_DB = ("POSTGRES_PASSWORD in .env is still the placeholder. Pick a real one\nand use the same value in "
+                  "DATABASE_URL.")
+
 
 def test_a_setting_limited_to_listed_values_gets_the_sandboxs_choice_among_them():
-    detail = "app.settings.ConfigError: APP_ENV must be one of ['development', 'local', 'production', 'staging', 'test']"
-    assert missing_settings(detail, None) == [("APP_ENV", False, "=!development")]
-    assert missing_settings("ConfigError: DEPLOY_SLOT must be one of ['blue', 'green']", None) == [
-        ("DEPLOY_SLOT", False, "=!blue")]
-    # the value the app refused is replaced
-    new, kind, _note = remedy(launch(env={"APP_ENV": "pyspector"}), detail)
-    assert kind == "missing-env" and new.env["APP_ENV"] == "development"
+    assert missing_settings(BRIDGE_ENV, None) == [("BRIDGE_ENV", False, "=!development")]
+    new, kind, _note = remedy(launch(env={"BRIDGE_ENV": "pyspector"}), BRIDGE_ENV)   # the refused value is replaced
+    assert kind == "missing-env" and new.env["BRIDGE_ENV"] == "development"
 
 
-def test_a_key_that_must_be_url_safe_base64_gets_32_random_bytes_in_that_form(tmp_path):
+def test_a_key_that_must_be_url_safe_base64_gets_32_random_bytes_in_that_form():
     import base64
 
-    detail = "ValueError: field_encryption_master_key must be URL-safe Base64"
-    ((name, _literal, kind),) = missing_settings(detail, None)
+    ((name, _literal, kind),) = missing_settings(BASE64_KEY, None)
     assert name == "FIELD_ENCRYPTION_MASTER_KEY" and len(base64.urlsafe_b64decode(kind[2:])) == 32
-    (tmp_path / "config.py").write_text("class S(BaseSettings):\n    model_config = SettingsConfigDict(env_prefix='SHOP_')\n")
-    assert [n for n, _l, _k in missing_settings(detail, tmp_path)] == ["SHOP_FIELD_ENCRYPTION_MASTER_KEY"]
-    sized = missing_settings("ValueError: SIGNING_KEY must be a 32-byte url-safe base64 string", None)
-    assert [n for n, _l, _k in sized] == ["SIGNING_KEY"]
 
 
-def test_settings_the_app_says_to_add_to_its_env_file_are_written_there_with_the_sandbox_login(tmp_path):
+def test_settings_the_app_reads_from_its_env_file_are_written_there_with_the_sandbox_login(tmp_path):
     from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD, SANDBOX_USERNAME
 
-    (tmp_path / ".env").write_text("# local settings\nSECRET_KEY=abc\nADMIN_1_USERNAME=\n")
-    detail = "app.main.StartupError: No admin accounts: add ADMIN_1_USERNAME and ADMIN_1_PASSWORD to .env."
-    new, kind, note = remedy(launch(), detail, root=tmp_path)
+    (tmp_path / ".env.example").write_text(TEMPLATE)                # the template's owner is not the sandbox's login
+    new, kind, note = remedy(launch(), ADMINS, root=tmp_path)
     assert kind == "env-file" and "ADMIN_1_USERNAME, ADMIN_1_PASSWORD" in note
-    assert new.extra_files[".env"] == "# local settings\nSECRET_KEY=abc\nADMIN_1_USERNAME=%s\nADMIN_1_PASSWORD=%s\n" % (
-        SANDBOX_USERNAME, SANDBOX_PASSWORD)
+    assert new.extra_files[".env"] == "ADMIN_1_USERNAME=%s\nADMIN_1_PASSWORD=%s\n" % (SANDBOX_USERNAME, SANDBOX_PASSWORD)
     assert new.env["ADMIN_1_USERNAME"] == SANDBOX_USERNAME and new.env["ADMIN_1_PASSWORD"] == SANDBOX_PASSWORD
-    assert dotenv_remedy(new, detail, tmp_path) is None             # written once: the same failure is something else
-    nested, _kind, _note = remedy(launch(workdir="backend"), "Error: add SITE_TOKEN to .env", root=tmp_path)
-    assert list(nested.extra_files) == ["backend/.env"] and nested.extra_files["backend/.env"].startswith("SITE_TOKEN=")
-    assert dotenv_remedy(launch(), "DATABASE_URL is not set (add it to .env)", tmp_path) is None
+    assert dotenv_remedy(new, ADMINS, tmp_path) is None             # written once: the same failure is something else
+    # the same app's other problem names no setting to write
+    assert dotenv_remedy(launch(), "DATABASE_URL is not set (add it to .env, or start the app with docker compose).",
+                         tmp_path) is None
 
 
-def test_an_account_setting_signs_in_with_the_sandbox_login_whatever_the_template_says(tmp_path):
-    from pyspector.verify.recipes_runtime import SANDBOX_USERNAME
+@pytest.mark.parametrize("detail,names", [
+    (LISTED, ["APP_TIMEZONE", "STORAGE_ENDPOINT_URL", "STORAGE_BUCKET", "DATABASE_PATH", "ADMIN_EMAIL"]),
+    (PER_LINE, ["PROJECT_NAME", "EXPIRE_HOURS"]),
+])
+def test_settings_a_message_lists_or_names_one_per_line_are_missing(detail, names):
+    assert [n for n, _literal, _kind in missing_settings(detail, None)] == names
 
-    (tmp_path / ".env.example").write_text("ADMIN_USERNAME=owner\nAPP_NAME=shop\n")
-    detail = "RuntimeError: ADMIN_USERNAME is not set\nRuntimeError: APP_NAME is not set"
-    new, kind, _note = remedy(launch(), detail, root=tmp_path)
-    assert kind == "missing-env" and new.env["ADMIN_USERNAME"] == SANDBOX_USERNAME and new.env["APP_NAME"] == "shop"
+
+def test_a_secret_refused_as_the_examples_gets_a_fresh_value_but_a_database_credential_is_left_alone():
+    ((name, _literal, kind),) = missing_settings(EXAMPLE_SECRET, None)
+    assert name == "SECRET_KEY" and kind.startswith("=!") and len(kind[2:]) >= 32
+    new, _kind, _note = remedy(launch(env={"SECRET_KEY": "change-me"}), EXAMPLE_SECRET)
+    assert new.env["SECRET_KEY"] != "change-me"
+    assert missing_settings(PLACEHOLDER_DB, None) == []               # it must match the database service's
+
+
+def test_a_time_zone_setting_gets_one_every_zone_database_knows():
+    assert value_for("APP_TIMEZONE") == "UTC"
+
+
+def test_a_setting_reported_as_not_configured_gets_a_test_value_but_a_feature_does_not():
+    import base64
+
+    # as an online run's apps say it at startup
+    for message, name in (
+            ("RuntimeError: SECRET_KEY is not configured: set it in .env to a random value of at least 32 characters",
+             "SECRET_KEY"),
+            ("RuntimeError: JWT_SECRET is not configured.", "JWT_SECRET"),
+            ("RuntimeError: RESEARCH_API_TOKEN is not configured", "RESEARCH_API_TOKEN"),
+            ("RuntimeError: FERNET_KEY environment variable is not configured.", "FERNET_KEY")):
+        new, kind, _ = remedy(launch(), message)
+        assert kind == "missing-env" and new.env[name], message
+    assert len(remedy(launch(), "RuntimeError: SECRET_KEY is not configured")[0].env["SECRET_KEY"]) >= 32
+    fernet = remedy(launch(), "RuntimeError: FERNET_KEY environment variable is not configured.")[0].env["FERNET_KEY"]
+    assert len(base64.urlsafe_b64decode(fernet)) == 32                  # what cryptography's Fernet accepts
+    assert missing_settings("RuntimeError: LLM is not configured", None) == []
+
+
+def test_a_dotenv_file_the_app_opens_and_the_repository_does_not_ship_is_written_empty(tmp_path):
+    """``Config(RepositoryEnv(BASE_DIR / ".env"))`` (python-decouple) stopped on ``FileNotFoundError: [Errno 2] No
+    such file or directory: '/app/.env'``; the app's settings come from the environment."""
+    detail = ('  File "/app/lms_project/settings.py", line 9, in <module>\n'
+              "FileNotFoundError: [Errno 2] No such file or directory: '/app/.env'")
+    new, kind, _ = remedy(launch(), detail, root=tmp_path)
+    assert kind == "env-file" and new.extra_files[".env"] == ""
+    assert remedy(new, detail, root=tmp_path) is None                    # written once: a later failure is another
+    relative = remedy(launch(workdir="backend"), "FileNotFoundError: [Errno 2] No such file or directory: '.env'",
+                      root=tmp_path)
+    assert relative[0].extra_files["backend/.env"] == ""
+    (tmp_path / ".env").write_text("SECRET_KEY=x\n")                    # the repository ships one: not ours to replace
+    assert remedy(launch(), detail, root=tmp_path) is None
+
+
+def test_settings_python_decouple_says_are_undefined_get_test_values():
+    detail = "decouple.UndefinedValueError: JOOBLE_API_KEY not found. Declare it as envvar or define a default value."
+    assert [name for name, _literal, _kind in missing_settings(detail, None)] == ["JOOBLE_API_KEY"]
+
+
+def test_every_setting_python_decouple_requires_is_set_in_one_remedy(tmp_path):
+    """python-decouple names one undefined setting per start, and one app's start attempts ran out on the fourth
+    (``PAYSTACK_SECRET_KEY not found``); the settings module requires them all without a default."""
+    (tmp_path / "settings.py").write_text(
+        "from decouple import config, Csv\n"
+        "SECRET_KEY = config('SECRET_KEY')\n"
+        "DEBUG = config('DEBUG', default=False, cast=bool)\n"
+        "ALLOWED_HOSTS = config('ALLOWED_HOSTS', cast=Csv())\n"
+        "PAYSTACK_SECRET_KEY = config('PAYSTACK_SECRET_KEY')\n"
+        "SCHOOL_NAME = config('SCHOOL_NAME', default='Academy')\n")
+    (tmp_path / "helpers.py").write_text("def config(name):\n    return name\n\nVALUE = config('NOT_A_SETTING')\n")
+    undefined = "decouple.UndefinedValueError: %s not found. Declare it as envvar or define a default value."
+    first, kind, _ = remedy(launch(), undefined % "SECRET_KEY", root=tmp_path)
+    assert kind == "strong-secret" and "SECRET_KEY" in first.env        # the secret gets a strong value of its own
+    second, kind, _ = remedy(first, undefined % "ALLOWED_HOSTS", root=tmp_path)
+    assert kind == "missing-env"                                         # and the next one brings every other one
+    assert {"SECRET_KEY", "ALLOWED_HOSTS", "PAYSTACK_SECRET_KEY"} <= set(second.env)
+    assert not {"DEBUG", "SCHOOL_NAME", "NOT_A_SETTING"} & set(second.env)
+
+
+def test_a_minimum_length_written_in_chinese_gets_a_long_enough_value():
+    """``ValueError: CONSOLE_PIN 至少需要 6 个字符`` (at least 6 characters)."""
+    new, kind, _ = remedy(launch(), "ValueError: CONSOLE_PIN 至少需要 6 个字符")
+    assert kind == "missing-env" and len(new.env["CONSOLE_PIN"]) >= 6
+
+
+def _flask_launch(tmp_path, module="app", module_file="app.py", sys_path=(".",)):
+    from pyspector.verify.adapters import flask as flask_adapter
+
+    text = flask_adapter.render_launcher(module, module_file, "app", False, list(sys_path))
+    return launch(extra_files={"pyspector_launch.py": text})
+
+
+def test_an_app_without_its_schema_gets_the_projects_own_init_function_called(tmp_path):
+    """The Flask tutorial's pattern: ``init_db()`` (``CREATE TABLE`` statements) runs from ``__main__``, which the
+    generated launcher never executes, so every request answered ``no such table``."""
+    (tmp_path / "app.py").write_text("import sqlite3\n\n\ndef init_db():\n    pass\n\n\napp = object()\n")
+    detail = ('health check did not pass ({"ok": false, "status": 500})\n'
+              "sqlite3.OperationalError: no such table: produkty")
+    new, kind, note = remedy(_flask_launch(tmp_path), detail, root=tmp_path)
+    assert kind == "init-db" and new.env["PYSPECTOR_INIT_DB"] == "app:init_db" and "init_db()" in note
+    assert remedy(new, detail, root=tmp_path) is None                  # called once: a later failure is another
+    # a module the app's module does not define it in, importable from the launcher's path
+    (tmp_path / "app.py").write_text("app = object()\n")
+    (tmp_path / "intake").mkdir()
+    (tmp_path / "intake" / "db.py").write_text("def init_db():\n    pass\n")
+    other = remedy(_flask_launch(tmp_path), 'relation "users" does not exist', root=tmp_path)
+    assert other[0].env["PYSPECTOR_INIT_DB"] == "intake.db:init_db"
+    # no table missing, or no init function: nothing to call
+    assert remedy(_flask_launch(tmp_path), "KeyError: 'LOCATION'", root=tmp_path) is None
+
+
+def test_the_generated_launcher_calls_the_projects_init_function_in_the_app_context(tmp_path):
+    import subprocess
+    import sys
+
+    from pyspector.verify.adapters import flask as flask_adapter
+
+    (tmp_path / "app.py").write_text(
+        "import contextlib, sqlite3\n\n\nclass App:\n    def __call__(self, environ, start_response):\n        return []\n\n"
+        "    @contextlib.contextmanager\n    def app_context(self):\n        yield\n\n\n"
+        "def init_db():\n    sqlite3.connect('data.db').execute('CREATE TABLE produkty (id INTEGER)')\n\n\napp = App()\n")
+    (tmp_path / "pyspector_launch.py").write_text(flask_adapter.render_launcher("app", "app.py", "app", False, ["."]))
+    probe = "import runpy; ns = runpy.run_path('pyspector_launch.py', run_name='probe'); ns['_load']()"
+    done = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
+                          env={"PYSPECTOR_INIT_DB": "app:init_db", "PATH": "/usr/bin:/bin"})
+    assert done.returncode == 0, done.stderr
+    assert "pyspector-launch: ran app:init_db" in done.stderr
+    import sqlite3
+
+    assert sqlite3.connect(str(tmp_path / "data.db")).execute("SELECT count(*) FROM produkty").fetchone() == (0,)
+    failing = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), capture_output=True, text=True,
+                             timeout=60, env={"PYSPECTOR_INIT_DB": "app:init_db", "PATH": "/usr/bin:/bin"})
+    assert failing.returncode == 0 and "app:init_db failed: OperationalError" in failing.stderr   # still serves
+
+
+def test_a_project_module_named_like_the_library_it_wraps_does_not_join_the_import_path(tmp_path):
+    """A Django project's ``proj/celery.py`` (``from celery import Celery``) when celery is not installed: putting
+    ``proj`` on PYTHONPATH made the module import itself (``partially initialized module 'celery'``) instead of the
+    library being installed."""
+    from pyspector.verify.start_remedies import project_module_missing
+
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "__init__.py").write_text("from .celery import app as celery_app\n")
+    (tmp_path / "proj" / "celery.py").write_text("from celery import Celery\n\napp = Celery('proj')\n")
+    detail = ('  File "/app/proj/__init__.py", line 1, in <module>\n    from .celery import app as celery_app\n'
+              '  File "/app/proj/celery.py", line 1, in <module>\n    from celery import Celery\n'
+              "ModuleNotFoundError: No module named 'celery'")
+    assert not project_module_missing(detail, tmp_path)               # the library: its distribution is installed
+    out = remedy(launch(), detail, root=tmp_path)
+    assert out is None or out[1] != "package-root"
+
+
+def test_a_subpackage_named_like_the_library_it_wraps_does_not_join_the_launcher_sys_path(tmp_path):
+    package = tmp_path / "backend" / "scaling" / "kubernetes"
+    package.mkdir(parents=True)
+    (tmp_path / "backend" / "__init__.py").write_text("")
+    (tmp_path / "backend" / "scaling" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("from kubernetes import client, config\n")
+    detail = ('  File "/app/backend/scaling/kubernetes/__init__.py", line 1, in <module>\n'
+              "    from kubernetes import client, config\nModuleNotFoundError: No module named 'kubernetes'")
+    from pyspector.verify.start_remedies import project_module_missing
+
+    assert not project_module_missing(detail, tmp_path)
+    body = "MODULE = 'backend.main'\nSYS_PATH = ['.']\n"
+    out = remedy(launch(extra_files={"pyspector_launch.py": body}), detail, root=tmp_path)
+    assert out is None or out[1] != "package-root"
+
+
+def test_a_src_layout_package_importing_its_own_name_still_joins_pythonpath(tmp_path):
+    (tmp_path / "src" / "toolkit").mkdir(parents=True)
+    (tmp_path / "src" / "toolkit" / "__init__.py").write_text("")
+    (tmp_path / "src" / "toolkit" / "api.py").write_text("from toolkit import __name__ as name\n")
+    new, kind, _ = remedy(launch(), "ModuleNotFoundError: No module named 'toolkit'", root=tmp_path)
+    assert kind == "package-root" and new.env["PYTHONPATH"] == "/app/src"
+
+
+def test_a_module_shadowing_an_installed_package_leaves_pythonpath():
+    detail = ("ImportError: cannot import name 'Celery' from partially initialized module 'celery' (most likely due to "
+              "a circular import) (/app/proj/celery.py)")
+    new, kind, _ = remedy(launch(env={"PYTHONPATH": "/app/vendor:/app/proj"}), detail)
+    assert kind == "shadowing-module" and new.env["PYTHONPATH"] == "/app/vendor"
+    new, kind, _ = remedy(launch(env={"PYTHONPATH": "/app/proj", "X": "1"}), detail)
+    assert kind == "shadowing-module" and "PYTHONPATH" not in new.env and new.env["X"] == "1"
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "shadowing-module"

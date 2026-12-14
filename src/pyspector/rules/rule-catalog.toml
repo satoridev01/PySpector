@@ -139,6 +139,30 @@ verifier = "xxe"
 reason = "request XML whose external entity the parser resolves is observable through a sandbox system-file read or a callback to the isolated oracle"
 
 [[entry]]
+id = "ZIPSLIP002"
+family = "zip-slip"
+sink_family = "archive-extract"
+classification = "causal"
+verifier = "zipslip"
+reason = "an uploaded archive whose member is written outside the extraction directory is observable as a canary file, opened inside the extraction call"
+
+[[entry]]
+id = "NOSQL001"
+family = "nosql-injection"
+sink_family = "mongo-filter"
+classification = "causal"
+verifier = "nosql"
+reason = "a request JSON value that reaches a MongoDB filter as an operator object is observable through the probe at the collection call, against the same value sent as a string"
+
+[[entry]]
+id = "REDOS001"
+family = "redos"
+sink_family = "regex"
+classification = "causal"
+verifier = "redos"
+reason = "request data matched by a pattern that backtracks catastrophically is observable as a calibrated matching delay bound to the regex call, against a same-length control"
+
+[[entry]]
 id = "PY303"
 family = "xxe"
 sink_family = "xml-parser"
@@ -945,10 +969,11 @@ reason = "request data used as a format/replace template is observable through a
 
 [[entry]]
 id = "REGEX870"
-family = "dos"
-sink_family = "re-compile"
-classification = "static-only"
-reason = "ReDoS: the only observable effect is response time, which is a weak oracle and never causal proof"
+family = "redos"
+sink_family = "regex"
+classification = "causal"
+verifier = "redos"
+reason = "a match of request data against this nested-quantifier pattern (the request source the taint pass carries to this line) is observable as a calibrated matching delay bound to the regex call, against a same-length control (a compile without a request-driven source stays static-only)"
 
 [[entry]]
 id = "OPEN1149"
@@ -1006,17 +1031,19 @@ reason = "insecure TLS/SSH verification configuration; exploiting it needs a net
 
 [[entry]]
 id = "JWT001"
-family = "auth-weakness"
+family = "jwt-forgery"
 sink_family = "jwt-decode"
-classification = "static-only"
-reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+classification = "causal"
+verifier = "jwt"
+reason = "a request token decoded without verifying its signature is observable through the probe: a token signed with a key the app cannot know decodes into the attacker's claims (without a request-driven source the finding stays static-only)"
 
 [[entry]]
 id = "ZIPSLIP001"
-family = "archive-extraction"
-sink_family = "extractall"
-classification = "static-only"
-reason = "needs a crafted archive upload and an archive-aware oracle; no deterministic oracle among the verified families"
+family = "zip-slip"
+sink_family = "archive-extract"
+classification = "causal"
+verifier = "zipslip"
+reason = "an extractall of an uploaded archive (the request source the taint pass carries to this line) is observable as a member written outside the extraction directory, opened inside the call (without a request-driven source the finding stays static-only)"
 
 [[entry]]
 id = "XXE001"

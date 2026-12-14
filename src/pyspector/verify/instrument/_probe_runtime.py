@@ -175,8 +175,18 @@ class _Budget:
         self.chars = _MAX_CHARS
 
 
-def _scan(obj, toks, tokb, found, budget, depth):
-    """Record in ``found`` every token that occurs in ``obj`` (str/bytes/repr, through containers).
+def _note(t, found, ops, under):
+    if t not in found:
+        found.append(t)
+    if under and ops is not None and t not in ops:
+        ops.append(t)
+
+
+def _scan(obj, toks, tokb, found, budget, depth, ops=None, under=False):
+    """Record in ``found`` every token that occurs in ``obj`` (str/bytes/repr, through containers), and in
+    ``ops`` (when given) those whose nearest mapping key starts with ``$``: a query operator applied to the value
+    itself (``{"name": {"$ne": token}}``, ``{"$in": [token]}``), which a plain string carrying the token never is,
+    nor a value the application nests in an operator of its own (``[{"$match": {"name": token}}]``).
 
     Only exact builtin container types are traversed, via their C-level iterators, so lazy objects
     (generators, ORM querysets, custom ``__iter__``) are never consumed or triggered.
@@ -188,15 +198,15 @@ def _scan(obj, toks, tokb, found, budget, depth):
         budget.chars -= len(obj)
         text = obj if type(obj) is str else str.__getitem__(obj, slice(None))
         for t in toks:
-            if t not in found and t in text:
-                found.append(t)
+            if t in text:
+                _note(t, found, ops, under)
         return
     if isinstance(obj, (bytes, bytearray)):
         data = bytes(obj[:_MAX_CHARS]) if not isinstance(obj, bytes) else obj
         budget.chars -= len(data)
         for t, b in zip(toks, tokb):
-            if t not in found and b in data:
-                found.append(t)
+            if b in data:
+                _note(t, found, ops, under)
         return
     if obj is None or isinstance(obj, (bool, int, float, complex)):
         try:
@@ -204,22 +214,23 @@ def _scan(obj, toks, tokb, found, budget, depth):
         except Exception:
             return
         for t in toks:
-            if t not in found and t in text:
-                found.append(t)
+            if t in text:
+                _note(t, found, ops, under)
         return
     if depth < _MAX_DEPTH:
         try:
             if isinstance(obj, dict):
                 for k, v in list(dict.items(obj))[:_MAX_NODES]:
                     _scan(k, toks, tokb, found, budget, depth + 1)
-                    _scan(v, toks, tokb, found, budget, depth + 1)
+                    operator = type(k) is str and k.startswith("$")
+                    _scan(v, toks, tokb, found, budget, depth + 1, ops, operator)
                 return
             if isinstance(obj, (list, tuple)):
                 it = list.__iter__(obj) if isinstance(obj, list) else tuple.__iter__(obj)
                 for i, item in enumerate(it):
                     if i >= _MAX_NODES:
                         break
-                    _scan(item, toks, tokb, found, budget, depth + 1)
+                    _scan(item, toks, tokb, found, budget, depth + 1, ops, under)
                 return
             if isinstance(obj, (set, frozenset)):
                 base = set if isinstance(obj, set) else frozenset
@@ -240,8 +251,9 @@ def _scan(obj, toks, tokb, found, budget, depth):
             found.append(t)
 
 
-def carried_tokens(objs, toks=None, tokb=None):
-    """Tokens (from the plan unless given) that occur in any of ``objs``; looks through containers."""
+def carried_tokens(objs, toks=None, tokb=None, ops=None):
+    """Tokens (from the plan unless given) that occur in any of ``objs``; looks through containers.  ``ops``
+    (a list) receives those found under a ``$`` query-operator key."""
     if toks is None:
         toks, tokb = _plan.tokens()
     found = []
@@ -249,7 +261,7 @@ def carried_tokens(objs, toks=None, tokb=None):
         return found
     budget = _Budget()
     for o in objs:
-        _scan(o, toks, tokb, found, budget, 0)
+        _scan(o, toks, tokb, found, budget, 0, ops)
     return found
 
 
@@ -386,7 +398,7 @@ def _enabled():
 
 def record_sink(meta, func, args, kwargs):
     """Record one observation of the planned sink ``meta`` for the call ``func(*args, **kwargs)``."""
-    sink_id, file, line, call, arg_index, arg_keyword = meta
+    sink_id, file, line, call, arg_index, arg_keyword = meta[:6]
     selected = []
     kind = "args"
     if arg_keyword is not None and arg_keyword in kwargs:
@@ -403,7 +415,8 @@ def record_sink(meta, func, args, kwargs):
         selected.extend(args)
         selected.extend(kwargs.values())
     toks, tokb = _plan.tokens()
-    found = carried_tokens(selected, toks, tokb) if toks else []
+    operators = []
+    found = carried_tokens(selected, toks, tokb, operators) if toks else []
     digest, length = _digest(selected)
     _emit({
         "v": VERSION, "kind": "sink", "seq": _next_seq(), "ts": time.time(),
@@ -411,6 +424,22 @@ def record_sink(meta, func, args, kwargs):
         "sink_id": sink_id, "file": file, "line": line, "call": call,
         "arg_index": arg_index, "arg_keyword": arg_keyword, "arg_kind": kind,
         "digest": digest, "arg_len": length,
+        "carries_canary": bool(found), "canaries": found, "operator_canaries": operators,
+    })
+
+
+def record_result(meta, result):
+    """One ``sink-result`` record: the tokens the planned call's return value carries (a decoder that returned the
+    attacker's claims).  An awaitable is never awaited, so its value is not seen."""
+    if hasattr(result, "__await__"):
+        return
+    toks, tokb = _plan.tokens()
+    found = carried_tokens([result], toks, tokb) if toks else []
+    sink_id, file, line, call = meta[0], meta[1], meta[2], meta[3]
+    _emit({
+        "v": VERSION, "kind": "sink-result", "seq": _next_seq(), "ts": time.time(),
+        "run_id": os.environ.get(_ENV_RUN, ""), "pid": os.getpid(), "tid": threading.get_ident(),
+        "sink_id": sink_id, "file": file, "line": line, "call": call,
         "carries_canary": bool(found), "canaries": found,
     })
 
@@ -430,9 +459,15 @@ def _make_proxy(meta, func):
             previous = getattr(_tls, "sink", None)
             _tls.sink = meta[0]
             try:
-                return func(*args, **kwargs)
+                result = func(*args, **kwargs)
             finally:
                 _tls.sink = previous
+            if len(meta) > 6 and meta[6]:
+                try:
+                    record_result(meta, result)
+                except Exception:
+                    pass
+            return result
         return func(*args, **kwargs)
     return __pyspector_call__
 
@@ -495,9 +530,10 @@ def _proxy_for(meta, func):
     return _make_proxy(meta, func)
 
 
-def wrap(sink_id, file, line, call, arg_index=None, arg_keyword=None):
-    """Return ``decorate`` such that ``wrap(...)(f)(*a, **kw)`` records the planned sink and calls ``f``."""
-    meta = (sink_id, file, line, call, arg_index, arg_keyword)
+def wrap(sink_id, file, line, call, arg_index=None, arg_keyword=None, result=False):
+    """Return ``decorate`` such that ``wrap(...)(f)(*a, **kw)`` records the planned sink and calls ``f`` (and, with
+    ``result``, the tokens its return value carries)."""
+    meta = (sink_id, file, line, call, arg_index, arg_keyword, bool(result))
 
     def decorate(func):
         return _proxy_for(meta, func)

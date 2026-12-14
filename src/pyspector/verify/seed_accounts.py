@@ -12,6 +12,8 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import ast
+
+from pyspector._ast_encode import parse_source
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -27,6 +29,7 @@ _PASSWORD = re.compile(r"^(?P<stem>%s)_?(?:USER_)?PASS(?:WORD|WD)?$" % _STEM)
 _SERVICE = re.compile(r"(?:^|_)(?:DB|DATABASE|POSTGRES|PG|PGADMIN|MYSQL|MARIADB|MONGO|MONGODB|REDIS|RABBIT|RABBITMQ|AMQP|"
                       r"SMTP|MAIL|LDAP|S3|MINIO|AWS|GCP|AZURE|KEYCLOAK|ELASTIC|ES|OPENSEARCH|KAFKA|NEO4J|INFLUX|"
                       r"GRAFANA|FTP|SSH|SFTP|VAULT|CELERY|BROKER|SUPABASE|FIREBASE)(?:_|$)")
+SERVICE_CREDENTIAL = _SERVICE
 #: The identity setting of the same account: the bare stem (``FIRST_SUPERUSER``) or the stem with a suffix.
 _IDENTITY_SUFFIXES = ("", "_EMAIL", "_MAIL", "_USERNAME", "_USER", "_NAME", "_LOGIN", "_USER_EMAIL", "_USER_NAME")
 _ENV_READ = re.compile(r"""(?:getenv|environ\.get|environ\[|env\.(?:str|bool|int)|config)\(?\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]""")
@@ -66,7 +69,7 @@ def read_settings(project_root: Path, limit: int = 400) -> Dict[str, Optional[st
         for name in _ENV_READ.findall(text):
             names.setdefault(name.upper(), None)
         try:
-            tree = ast.parse(text)
+            tree = parse_source(text)
         except (SyntaxError, ValueError):
             continue
         # ``env_prefix = "X_"``, ``SettingsConfigDict(env_prefix="X_")``, ``{"env_prefix": "X_"}``
@@ -148,7 +151,9 @@ def apply_seeded_accounts(app: Any, project_root: Path) -> List[str]:
     if isinstance(notes, list) and changed:
         notes.append("session: the app seeds its own account from %s; the sandbox sets them to its throw-away "
                      "credentials" % ", ".join(changed))
+    if changed and isinstance(getattr(app, "seeded_settings", None), list):
+        app.seeded_settings.extend(n for n in changed if n not in app.seeded_settings)
     return changed
 
 
-__all__ = ["account_value", "apply_seeded_accounts", "read_settings", "seeded_accounts"]
+__all__ = ["SERVICE_CREDENTIAL", "account_value", "apply_seeded_accounts", "read_settings", "seeded_accounts"]

@@ -40,6 +40,13 @@ class _Echo(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.startswith("/redirect-own-host"):
+            # an absolute URL built from the request's Host, as a framework's url_for() builds it
+            self.send_response(302)
+            self.send_header("Location", "http://%s/landed?via=own-host" % self.headers.get("Host"))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path.startswith("/redirect-out"):
             self.send_response(302)
             self.send_header("Location", "http://203.0.113.9:1/steal")
@@ -137,6 +144,11 @@ def test_redirects(base_url: str) -> None:
     r307 = client.perform_request(RequestSpec(method="POST", path="/redirect-307", body="payload", follow_redirects=True).to_dict(), base_url)
     d = _echo(r307)
     assert d["method"] == "POST" and d["body"] == "payload"
+    # a redirect to the Host the request presented (localhost, for an app that serves only localhost) is the app
+    own = client.perform_request(RequestSpec(path="/redirect-own-host", headers={"Host": "localhost:8000"},
+                                             follow_redirects=True).to_dict(), base_url)
+    assert own["status"] == 200 and _echo(own)["path"] == "/landed?via=own-host"
+    assert _echo(own)["headers"]["host"] == "localhost:8000" and own["redirect_blocked"] is None
     # off-origin redirects are never followed by the driver
     out = client.perform_request(RequestSpec(path="/redirect-out", follow_redirects=True).to_dict(), base_url)
     assert out["status"] == 302 and out["redirect_blocked"] == "http://203.0.113.9:1/steal" and out["error"] is None

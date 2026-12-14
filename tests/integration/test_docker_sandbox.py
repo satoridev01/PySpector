@@ -6,7 +6,6 @@ image, and the project/oracle images when this test created them).  Never prunes
 from __future__ import annotations
 
 import json
-import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -170,9 +169,8 @@ def test_app_reachable_only_through_driver_and_latency(stack: Dict[str, Any], re
     # the internal network has no route out of Docker
     net = json.loads(CLI.run(["network", "inspect", "pyspector-net-%s" % stack["run_id"]], timeout=30).out)[0]
     assert net["Internal"] is True and net["Labels"]["pyspector.run"] == stack["run_id"]
-    # the host cannot talk to the container IP directly either (nothing published; internal network)
-    ip = nets[list(nets)[0]]["IPAddress"]
-    assert subprocess.run(["python3", "-c", "import socket,sys; s=socket.socket(); s.settimeout(2); sys.exit(0 if s.connect_ex((sys.argv[1], 8000))==0 else 1)", ip]).returncode != 0
+    # nothing is published (above) and the network is internal; whether the host itself reaches the container IP is
+    # the Docker host's own matter: a Linux host does (the bridge is one of its interfaces), Docker Desktop's VM not
     res = get(stack, "/hello")
     assert res.status == 200 and res.json()["path"] == "/hello" and app.base_url == "http://app:8000"
     samples: List[float] = []

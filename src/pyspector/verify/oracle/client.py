@@ -54,7 +54,10 @@ def _multipart(files: Dict[str, Dict[str, Any]], form: Optional[Dict[str, List[s
         filename = part.get("filename", name)
         ctype = part.get("content_type", "application/octet-stream")
         content = part.get("content", "")
-        data = content if isinstance(content, bytes) else str(content).encode("utf-8")
+        if part.get("content_b64") is not None:       # binary content (an archive), carried through JSON
+            data = base64.b64decode(str(part["content_b64"]))
+        else:
+            data = content if isinstance(content, bytes) else str(content).encode("utf-8")
         chunks.append((
             "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
             % (boundary, name, filename, ctype)
@@ -204,6 +207,11 @@ def perform_request(
             location = merged.get("location")
             if follow and status in (301, 302, 303, 307, 308) and location and hops < _MAX_REDIRECTS:
                 nxt = urljoin(url, location)
+                presented = next((v for k, v in headers.items() if k.lower() == "host"), None)
+                if presented and urlsplit(nxt).netloc.lower() == presented.lower():
+                    # the app redirects to the Host the request presented to it (``localhost:8000``): itself
+                    moved = urlsplit(nxt)
+                    nxt = base + (moved.path or "/") + ("?" + moved.query if moved.query else "")
                 if _origin(nxt) != base_origin:
                     result["redirect_blocked"] = nxt
                     break

@@ -7,7 +7,12 @@ Invariants:
   case-folded, then revision; duplicates are keyed by ``(full_name.casefold(), revision)`` and the
   first occurrence wins.
 * GitHub returns at most 1000 results per query: unlimited discovery bisects the ``pushed:`` window
-  until each window fits; a ``limit <= 1000`` instead uses one ``sort=stars`` query and stops early.
+  until each window fits, newest pushes first; a ``limit <= 1000`` instead uses one ``sort=stars`` query and
+  stops early.
+* A pass stops after ``max_raw`` results, and far more repositories are pushed than one pass reaches (about 150,000
+  Python repositories a day): with a :class:`Coverage` the windows already walked are kept in the state directory,
+  so the next pass walks what is left, the pushes since the last pass first, then older ones, instead of walking
+  the same oldest windows again.
 * ``--repos FILE`` entries: ``owner/repo[@rev]``, ``https://github.com/o/r[.git][@rev]`` and (with
   ``allow_local``) local directories; ``#`` comments and blank lines are ignored; bad lines are
   reported with their line number rather than silently dropped.
@@ -22,7 +27,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pyspector.online.github import GitHubClient, InvalidRepoURL, parse_repo_spec, validate_revision
-from pyspector.online.timeparse import format_github_time
+from pyspector.online.state import atomic_write_json, read_json
+from pyspector.online.timeparse import format_github_time, parse_timestamp
 
 DEFAULT_MAX_SIZE_KB = 100 * 1024
 SEARCH_CAP = 1000
@@ -212,13 +218,88 @@ class DiscoveryResult:
     notes: List[str] = field(default_factory=list)
 
 
+def discovery_query(opts: DiscoveryOptions) -> str:
+    """The search query of ``opts`` without its ``pushed:`` bounds: what a :class:`Coverage` belongs to."""
+    return build_query(language=opts.language, min_stars=opts.min_stars, max_size_kb=opts.max_size_kb,
+                       forks=opts.forks)
+
+
+@dataclass
+class Coverage:
+    """The ``pushed:`` windows a GitHub discovery has walked for one query (``discovery.json`` in the state
+    directory): inclusive to the second, disjoint, oldest first."""
+
+    query: str
+    spans: List[Tuple[datetime, datetime]] = field(default_factory=list)
+
+    def gaps(self, since: datetime, until: datetime) -> List[Tuple[datetime, datetime]]:
+        """The parts of ``[since, until]`` no pass has walked, newest first."""
+        out: List[Tuple[datetime, datetime]] = []
+        top = until
+        for a, b in sorted(self.spans, reverse=True):
+            if top < since:
+                break
+            if a > top:
+                continue
+            if b < top:
+                out.append((max(b + timedelta(seconds=1), since), top))
+            top = min(top, a - timedelta(seconds=1))
+        if top >= since:
+            out.append((since, top))
+        return [(a, b) for a, b in out if a <= b]
+
+    def add(self, a: datetime, b: datetime) -> None:
+        merged: List[Tuple[datetime, datetime]] = []
+        for lo, hi in sorted(self.spans + [(a, b)]):
+            if merged and lo <= merged[-1][1] + timedelta(seconds=1):
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        self.spans = merged
+
+    def walked_within(self, since: datetime, until: datetime) -> timedelta:
+        total = timedelta(0)
+        for a, b in self.spans:
+            lo, hi = max(a, since), min(b, until)
+            if lo <= hi:
+                total += hi - lo + timedelta(seconds=1)
+        return total
+
+    @classmethod
+    def load(cls, path: Path, query: str, since: datetime) -> "Coverage":
+        """The coverage kept at ``path`` for ``query`` (windows older than ``since`` left out); an empty one when
+        there is none, it is unreadable or it belongs to another query."""
+        data = read_json(path)
+        found = cls(query=query)
+        if not isinstance(data, dict) or data.get("query") != query or not isinstance(data.get("spans"), list):
+            return found
+        for span in data["spans"]:
+            try:
+                a, b = parse_timestamp(span[0]), parse_timestamp(span[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                return cls(query=query)
+            if b >= since and a <= b:
+                found.add(max(a, since), b)
+        return found
+
+    def save(self, path: Path) -> None:
+        atomic_write_json(path, {"query": self.query,
+                                 "spans": [[format_github_time(a), format_github_time(b)] for a, b in self.spans]})
+
+
 def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Optional[datetime] = None,
                     should_stop: Callable[[], bool] = lambda: False,
-                    on_batch: Optional[Callable[[List[RepoCandidate]], None]] = None) -> DiscoveryResult:
+                    on_batch: Optional[Callable[[List[RepoCandidate]], None]] = None,
+                    coverage: Optional["Coverage"] = None,
+                    on_covered: Optional[Callable[["Coverage"], None]] = None) -> DiscoveryResult:
     """Search GitHub for candidates matching ``opts``; returns ordered, filtered, de-duplicated results.
 
     ``on_batch`` (optional) receives each window's new candidates as soon as they are fetched (filtered,
-    de-duplicated against earlier batches, within ``limit``), so work can start before discovery ends."""
+    de-duplicated against earlier batches, within ``limit``), so work can start before discovery ends.
+    ``coverage`` (with ``on_batch`` and no ``limit``, since a window counts as walked once its candidates were
+    handed over) skips the windows walked before and records each one walked now, then calls ``on_covered``; the
+    window that reaches the present is walked again next time, as pushes of its last moments may not be searchable
+    yet."""
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     until = opts.until or now
     since = opts.since or (until - timedelta(days=1))
@@ -275,25 +356,38 @@ def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Option
             page += 1
             data = search(q, page, sort)
 
+    if coverage is not None and (on_batch is None or opts.limit):
+        raise ValueError("a discovery coverage needs streamed batches and no limit")
     if 0 < opts.limit <= SEARCH_CAP:
         q = query_for(since, until)
         paginate(q, opts.limit, "stars", search(q, 1, "stars"))
         flush()
     else:
-        stack: List[Tuple[datetime, datetime]] = [(since, until)]
+        live = opts.until is None
+        gaps = coverage.gaps(since, until) if coverage is not None else [(since, until)]
+        stack: List[Tuple[datetime, datetime]] = list(reversed(gaps))       # the newest gap is popped first
+
+        def walked(a: datetime, b: datetime) -> None:
+            if coverage is None or (live and b >= until):
+                return
+            coverage.add(a, b)
+            if on_covered is not None:
+                on_covered(coverage)
+
         while stack and len(raw) < opts.max_raw and not should_stop():
             a, b = stack.pop()
             q = query_for(a, b)
             first = search(q, 1, None)
             total = int(first.get("total_count") or 0)
             if total == 0:
+                walked(a, b)
                 continue
             if total > SEARCH_CAP and (b - a) > opts.min_window:
                 mid = (a + (b - a) / 2).replace(microsecond=0)
-                # Windows are inclusive to the second: split into [a, mid] and [mid+1s, b]; the earlier
-                # half is popped first so discovery order is chronological.
-                stack.append((mid + timedelta(seconds=1), b))
+                # Windows are inclusive to the second: split into [a, mid] and [mid+1s, b]; the later half is
+                # popped first, so the newest pushes are found first.
                 stack.append((a, mid))
+                stack.append((mid + timedelta(seconds=1), b))
                 continue
             if total > SEARCH_CAP:
                 result.truncated = True
@@ -301,6 +395,8 @@ def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Option
                                     % (format_github_time(a), format_github_time(b), total, SEARCH_CAP))
             paginate(q, SEARCH_CAP, None, first)
             flush()
+            if not should_stop():                       # a stop may have cut the window's pages short
+                walked(a, b)
         if stack:
             result.truncated = True
             result.notes.append("stopped before exhausting every window")

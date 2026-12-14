@@ -1,16 +1,19 @@
 """How to reach a repository's maintainers about a verified vulnerability (as JSSpector's online controller).
 
-Only for repositories with peer-approved findings that are synchronized to Satori, so the maintainers can be told
-privately how their software was built, shown vulnerable and fixed.  Sources, from most to least specific:
+An online run analyzes only repositories whose maintainers can be reached (:func:`contact_skip_reason`), and keeps
+every channel of a repository with verified findings, so the maintainers of the ones synchronized to Satori can be
+told privately how their software was built, shown vulnerable and fixed.  Sources, from most to least specific:
 
 * GitHub private vulnerability reporting (``security_advisories``: ``enabled`` / ``disabled`` / ``unknown``);
-* the effective security policy (``community/profile``: the repository's or the owner's ``.github`` SECURITY.md)
-  and its text;
+* the security policy GitHub shows for the repository (its URL) and the default SECURITY.md of the owner's
+  ``.github`` repository;
 * tracked repository metadata in the checkout: ``SECURITY.md`` / ``security.txt``; ``pyproject.toml``, ``setup.cfg``
   and ``setup.py`` maintainer and author emails; ``CONTACT`` / ``MAINTAINERS`` / ``AUTHORS``; and lines of the root
   README / CONTRIBUTING that mention security or contact.  Vendored and build directories are ignored, since they
   name someone other than the repository owner;
-* the owner's public GitHub email and the contact lines of the owner's profile README.
+* the owner's public GitHub email and the contact lines of the owner's profile README;
+* the LinkedIn profile the owner published among the social accounts of their GitHub profile (never one inferred
+  from a name, an email or a search), canonicalized under the rules Satori's web application and API apply again.
 
 Each email keeps where it came from and a confidence (``security`` when a security source declared it, else
 ``general``).  Placeholder and no-reply addresses are dropped.  Nothing here contacts anyone: it records the
@@ -20,7 +23,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
-import base64
+import json
 import re
 import subprocess
 import urllib.parse
@@ -29,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 Contact = Tuple[str, str, str]          # (email, source, confidence)
+Social = Tuple[str, str, str]           # (provider, canonical URL, source)
 
 EMAIL_RE = re.compile(r"(?<![A-Z0-9._%+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63})(?![A-Z0-9._%+-])",
                       re.IGNORECASE)
@@ -42,6 +46,13 @@ VENDORED_DIRECTORIES = frozenset({
 })
 _EXPLICIT_NAMES = frozenset({"contact", "contact.md", "maintainers", "maintainers.md", "authors", "authors.md",
                              "authors.txt"})
+#: The social-contact contract shared with JSSpector and Satori: at most four contacts, a provenance of at most 80
+#: characters, a ``repository_contact_socials`` tag of at most 8 KiB; LinkedIn is the only provider.
+MAX_SOCIALS = 4
+MAX_SOCIAL_TAG_BYTES = 8 * 1024
+OWNER_SOCIAL_SOURCE = "GitHub owner social account"
+_LINKEDIN_HOSTS = frozenset({"linkedin.com", "www.linkedin.com"})
+_LINKEDIN_KINDS = frozenset({"in", "company", "school", "showcase"})
 
 
 def usable_email(email: str) -> bool:
@@ -173,14 +184,70 @@ def contacts_from_profile(content: str) -> Tuple[Contact, ...]:
     return merge(_lines_with_context(content, "GitHub owner profile README", _PROFILE_WORDS, need_words=True))
 
 
+# --------------------------------------------------------------------------------------------- social contacts
+
+def public_linkedin_url(value: Any) -> Optional[str]:
+    """``https://www.linkedin.com/<in|company|school|showcase>/<name>`` for one published LinkedIn profile URL, else
+    ``None``: https only, the LinkedIn host itself (no look-alike, credentials or port), at least two path segments
+    none of which decodes to a traversal, a separator, whitespace or a control character; query and fragment go."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if (parsed.scheme != "https" or (parsed.hostname or "").casefold() not in _LINKEDIN_HOSTS
+            or parsed.username is not None or parsed.password is not None or port is not None):
+        return None
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    decoded = [urllib.parse.unquote(segment) for segment in segments]
+    if (len(segments) < 2 or segments[0].casefold() not in _LINKEDIN_KINDS
+            or any(not part or part in (".", "..") or "/" in part or "\\" in part
+                   or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in part) for part in decoded)):
+        return None
+    return urllib.parse.urlunsplit(("https", "www.linkedin.com", "/" + "/".join(segments), "", ""))
+
+
+def merge_socials(socials: Iterable[Tuple[Any, Any, Any]]) -> Tuple[Social, ...]:
+    """Canonical social contacts, deduplicated case-insensitively, with a bounded provenance; at most four."""
+    merged: Dict[Tuple[str, str], Social] = {}
+    for provider, url, source in socials:
+        provider = str(provider or "").casefold().strip()
+        canonical = public_linkedin_url(url) if provider == "linkedin" else None
+        if canonical is None or not isinstance(source, str) or not source:
+            continue
+        merged.setdefault((provider, canonical.casefold()), (provider, canonical, source[:80]))
+    return tuple(merged[key] for key in sorted(merged)[:MAX_SOCIALS])
+
+
+def stored_socials(value: Any) -> Tuple[Social, ...]:
+    """The social contacts of a stored ``contact_socials`` list (``contacts.json``, a resumed result), validated
+    again as they were when found."""
+    items = value if isinstance(value, list) else []
+    return merge_socials((item.get("provider"), item.get("url"), item.get("source"))
+                         for item in items if isinstance(item, dict))
+
+
+def socials_for_satori(value: Any) -> List[Dict[str, str]]:
+    """The ``repository_contact_socials`` array of the report and of its Satori tag: the stored contacts validated
+    again, the last ones left out while the compact JSON would exceed Satori's 8 KiB tag limit."""
+    out = [{"provider": p, "url": u, "source": s} for p, u, s in stored_socials(value)]
+    while out and len(json.dumps(out, separators=(",", ":")).encode("utf-8")) > MAX_SOCIAL_TAG_BYTES:
+        out.pop()
+    return out
+
+
 # --------------------------------------------------------------------------------------------- GitHub lookups
 
-def _get(client: Any, path: str) -> Tuple[int, Any]:
+def _get(client: Any, path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
     """``(status, payload)``; status 0 when GitHub did not answer."""
-    from pyspector.online.github import GitHubError
+    from pyspector.online.github import GitHubError, RateLimitExceeded
 
     try:
-        return 200, client.get_json(path)
+        return 200, (client.get_json(path, params) if params else client.get_json(path))
+    except RateLimitExceeded:
+        raise                            # the budget is spent: not an answer about the repository
     except GitHubError as err:
         return int(err.status or 0), None
     except OSError:
@@ -188,68 +255,101 @@ def _get(client: Any, path: str) -> Tuple[int, Any]:
 
 
 def has_pvr(client: Any, repository: str) -> Optional[bool]:
+    """Whether the repository takes private vulnerability reports; ``None`` when GitHub did not answer.  422 is
+    GitHub's "Repository must be public and not archived": an archived repository takes none (run43-30d failed 200
+    such repositories in two hours as "GitHub did not answer", and their retries failed the same way)."""
     status, payload = _get(client, "/repos/%s/private-vulnerability-reporting" % repository)
     if status == 200:
         return bool((payload or {}).get("enabled")) if isinstance(payload, dict) else None
-    return False if status in (403, 404, 451) else None
+    return False if status in (403, 404, 422, 451) else None
 
 
-def security_policy(client: Any, repository: str) -> Tuple[Optional[str], Optional[str]]:
-    """``(html_url, text)`` of the effective SECURITY.md (the repository's or the owner's ``.github``)."""
-    status, payload = _get(client, "/repos/%s/community/profile" % repository)
-    if status != 200 or not isinstance(payload, dict):
-        return None, None
-    files = payload.get("files")
-    security = files.get("security") if isinstance(files, dict) else None
-    if not isinstance(security, dict) or not isinstance(security.get("html_url"), str):
-        return None, None
+#: Every owner and policy source in one GraphQL query (one point of the 5,000 an hour, where the REST lookups took up
+#: to six requests of the core budget): whether GitHub shows the repository a security policy, the owner's public
+#: email and the LinkedIn among their social accounts, their profile README, and the default SECURITY.md of their
+#: ``.github`` repository in each place GitHub reads it.  Private vulnerability reporting has no GraphQL field.
+OWNER_QUERY = """query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    isSecurityPolicyEnabled
+    securityPolicyUrl
+    owner {
+      __typename
+      ... on User { email socialAccounts(first: 100) { nodes { provider url } } }
+      ... on Organization { email }
+    }
+  }
+  profile: repository(owner: $owner, name: $owner) {
+    readme: object(expression: "HEAD:README.md") { ... on Blob { text isTruncated } }
+  }
+  policies: repository(owner: $owner, name: ".github") {
+    github: object(expression: "HEAD:.github/SECURITY.md") { ... on Blob { text isTruncated } }
+    root: object(expression: "HEAD:SECURITY.md") { ... on Blob { text isTruncated } }
+    docs: object(expression: "HEAD:docs/SECURITY.md") { ... on Blob { text isTruncated } }
+  }
+}"""
+_ABSENT_PARTS = frozenset({"profile", "policies"})       # the owner may have no profile or .github repository
+
+
+def _blob_text(blob: Any) -> Optional[str]:
+    if not isinstance(blob, dict) or blob.get("isTruncated") or not isinstance(blob.get("text"), str):
+        return None
+    return blob["text"] if len(blob["text"]) <= 256 * 1024 else None
+
+
+def _policy_url(value: Any, repository: str) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    parsed = urllib.parse.urlparse(value)
     owner, _, name = repository.partition("/")
-    url = security["html_url"]
-    parsed = urllib.parse.urlparse(url)
     parts = [p for p in parsed.path.split("/") if p]
-    if (parsed.scheme != "https" or parsed.hostname != "github.com" or len(parts) < 3
-            or parts[0].casefold() != owner.casefold() or parts[1].casefold() not in (name.casefold(), ".github")):
-        return None, None
-    text = None
-    api = security.get("url")
-    if isinstance(api, str) and api.startswith("https://api.github.com/repos/"):
-        status, content = _get(client, api[len("https://api.github.com"):])
-        if status == 200 and isinstance(content, dict) and isinstance(content.get("content"), str):
-            try:
-                text = base64.b64decode(content["content"]).decode("utf-8", errors="replace")[:256 * 1024]
-            except (ValueError, TypeError):
-                text = None
-    return url, text
-
-
-def public_owner_email(client: Any, repository: str) -> Optional[str]:
-    owner = urllib.parse.quote(repository.split("/", 1)[0], safe="")
-    if not owner:
+    if (parsed.scheme != "https" or parsed.hostname != "github.com" or len(parts) < 2
+            or parts[0].casefold() != owner.casefold() or parts[1].casefold() != name.casefold()):
         return None
-    status, payload = _get(client, "/users/%s" % owner)
-    if status == 200 and isinstance(payload, dict):
-        found = emails_in(payload.get("email"))
-        if found:
-            return found[0]
-        if payload.get("type") != "Organization":
-            return None
-    status, payload = _get(client, "/orgs/%s" % owner)
-    if status == 200 and isinstance(payload, dict):
-        found = emails_in(payload.get("email"))
-        return found[0] if found else None
-    return None
+    return value
 
 
-def owner_profile_readme(client: Any, repository: str) -> Optional[str]:
-    owner = urllib.parse.quote(repository.split("/", 1)[0], safe="")
-    status, payload = _get(client, "/repos/%s/%s/readme" % (owner, owner))
-    if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
-        return None
+def owner_contacts(client: Any, repository: str, found: "RepositoryContacts") -> List[Contact]:
+    """The owner and policy contacts of ``repository`` (:data:`OWNER_QUERY`): its emails are returned, its LinkedIn
+    profiles and security policy URL go to ``found``; a lookup GitHub did not answer is added to ``found.errors``."""
+    owner, _, name = repository.partition("/")
+    from pyspector.online.github import GitHubError, RateLimitExceeded
+
     try:
-        text = base64.b64decode(payload["content"]).decode("utf-8", errors="replace")
-    except (ValueError, TypeError):
-        return None
-    return text if len(text) <= 256 * 1024 else None
+        data, errors = client.graphql(OWNER_QUERY, {"owner": owner, "name": name})
+    except (GitHubError, OSError) as exc:
+        if isinstance(exc, RateLimitExceeded):
+            found.retry_after = max(found.retry_after, exc.wait)
+        found.errors.append("owner and policy lookup: %s" % str(exc)[:200])
+        return []
+    for error in errors:
+        path = error.get("path") if isinstance(error.get("path"), list) else []
+        if not (error.get("type") == "NOT_FOUND" and path and path[0] in _ABSENT_PARTS):
+            found.errors.append("owner and policy lookup: %s" % str(error.get("message") or error.get("type"))[:200])
+    repo = data.get("repository")
+    if not isinstance(repo, dict) or not isinstance(repo.get("owner"), dict):
+        if not found.errors:
+            found.errors.append("owner and policy lookup: GitHub returned no repository")
+        return []
+    contacts: List[Contact] = []
+    if repo.get("isSecurityPolicyEnabled"):
+        found.security_policy_url = _policy_url(repo.get("securityPolicyUrl"), repository)
+    policies = data.get("policies") if isinstance(data.get("policies"), dict) else {}
+    for place in ("github", "root", "docs"):
+        text = _blob_text(policies.get(place))
+        if text:
+            contacts.extend((e, "owner's default SECURITY.md (.github)", "security") for e in emails_in(text))
+    holder = repo["owner"]
+    email = emails_in(holder.get("email"))
+    if email:
+        contacts.append((email[0], "GitHub owner/org public email", "general"))
+    profile = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+    readme = _blob_text(profile.get("readme"))
+    if readme:
+        contacts.extend(contacts_from_profile(readme))
+    accounts = holder.get("socialAccounts") if isinstance(holder.get("socialAccounts"), dict) else {}
+    found.socials = merge_socials((item.get("provider"), item.get("url"), OWNER_SOCIAL_SOURCE)
+                                  for item in accounts.get("nodes") or [] if isinstance(item, dict))
+    return contacts
 
 
 @dataclass
@@ -257,43 +357,73 @@ class RepositoryContacts:
     security_advisories: str = "unknown"          # GitHub private vulnerability reporting: enabled/disabled/unknown
     security_policy_url: Optional[str] = None
     emails: Tuple[Contact, ...] = ()
-    errors: List[str] = field(default_factory=list)
+    socials: Tuple[Social, ...] = ()
+    errors: List[str] = field(default_factory=list)  # the lookups GitHub did not answer
+    retry_after: float = 0.0                         # seconds until GitHub answers again, when its budget is spent
 
     @property
     def reachable(self) -> bool:
-        return self.security_advisories == "enabled" or bool(self.emails)
+        return self.security_advisories == "enabled" or bool(self.emails) or bool(self.socials)
 
     def email_dicts(self) -> List[Dict[str, str]]:
         return [{"email": e, "source": s, "confidence": c} for e, s, c in self.emails]
 
+    def social_dicts(self) -> List[Dict[str, str]]:
+        return [{"provider": p, "url": u, "source": s} for p, u, s in self.socials]
+
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"security_advisories": self.security_advisories, "reachable": self.reachable,
-                               "contact_emails": self.email_dicts()}
+                               "contact_emails": self.email_dicts(), "contact_socials": self.social_dicts()}
         if self.security_policy_url:
             out["security_policy_url"] = self.security_policy_url
         return out
 
+    def merged_with(self, earlier: "RepositoryContacts") -> "RepositoryContacts":
+        """These channels together with those an earlier lookup of the same repository found: a channel stays known
+        when GitHub did not answer this lookup (its hourly budget spent), and a definite answer on private
+        vulnerability reporting wins over ``unknown``."""
+        return RepositoryContacts(
+            security_advisories=(self.security_advisories if self.security_advisories != "unknown"
+                                 else earlier.security_advisories),
+            security_policy_url=self.security_policy_url or earlier.security_policy_url,
+            emails=merge(list(self.emails) + list(earlier.emails)),
+            socials=merge_socials(list(self.socials) + list(earlier.socials)),
+            errors=list(self.errors))
 
-def repository_contacts(repository: str, checkout: Optional[Path], client: Any = None) -> RepositoryContacts:
-    """Every channel to reach ``repository``'s maintainers (GitHub lookups only when ``client`` is given)."""
+
+def repository_contacts(repository: str, checkout: Optional[Path], client: Any = None, *,
+                        first_channel: bool = False) -> RepositoryContacts:
+    """Every channel to reach ``repository``'s maintainers (GitHub lookups only when ``client`` is given), or with
+    ``first_channel`` only until one is found: enough to know whether they can be reached, without spending GitHub
+    requests on the rest (the checkout first, then :data:`OWNER_QUERY`, then private vulnerability reporting)."""
+    from pyspector.online.github import RateLimitExceeded
+
     found = RepositoryContacts()
     contacts: List[Contact] = list(contacts_from_checkout(checkout)) if checkout is not None else []
-    if client is not None:
-        pvr = has_pvr(client, repository)
-        found.security_advisories = "enabled" if pvr is True else "disabled" if pvr is False else "unknown"
-        url, text = security_policy(client, repository)
-        found.security_policy_url = url
-        if text:
-            contacts.extend((e, "effective SECURITY.md", "security") for e in emails_in(text))
-        email = public_owner_email(client, repository)
-        if email:
-            contacts.append((email, "GitHub owner/org public email", "general"))
-        profile = owner_profile_readme(client, repository)
-        if profile:
-            contacts.extend(contacts_from_profile(profile))
+    if client is not None and not (first_channel and contacts):
+        contacts.extend(owner_contacts(client, repository, found))
+        if not (first_channel and (contacts or found.socials)):
+            try:
+                pvr = has_pvr(client, repository)
+            except RateLimitExceeded as exc:
+                pvr, found.retry_after = None, max(found.retry_after, exc.wait)
+            found.security_advisories = "enabled" if pvr is True else "disabled" if pvr is False else "unknown"
+            if pvr is None:
+                found.errors.append("private vulnerability reporting: GitHub did not answer")
     found.emails = merge(contacts)
     return found
 
 
-__all__ = ["RepositoryContacts", "contacts_from_checkout", "contacts_from_profile", "emails_in", "merge",
-           "repository_contacts", "usable_email"]
+def contact_skip_reason(found: RepositoryContacts) -> Optional[str]:
+    """Why an online run does not analyze a repository (as JSSpector's ``contact_skip_reason``): ``None`` when its
+    maintainers can be reached (an email, a LinkedIn profile or private vulnerability reporting);
+    ``contactability-unknown`` when a lookup GitHub did not answer might have found one; else
+    ``no-contact-channel``."""
+    if found.reachable:
+        return None
+    return "contactability-unknown" if found.errors else "no-contact-channel"
+
+
+__all__ = ["OWNER_QUERY", "RepositoryContacts", "contact_skip_reason", "contacts_from_checkout",
+           "contacts_from_profile", "emails_in", "merge", "merge_socials", "owner_contacts", "public_linkedin_url",
+           "repository_contacts", "socials_for_satori", "stored_socials", "usable_email"]

@@ -49,12 +49,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
     EvalContext,
     EvalOutcome,
     FamilyVerifier,
     PlanContext,
+    isolated_container,
     legitimate_control,
     negative_control,
     new_plan,
@@ -322,7 +324,7 @@ def analyze_path_slot(descriptor: FindingDescriptor, source_text: Optional[str] 
     ev = PathEval(tainted, source_expr, file_dir_of(descriptor))
     if source_text:
         try:
-            tree = ast.parse(source_text)
+            tree = parse_source(source_text)
         except (SyntaxError, ValueError):
             tree = None
         if tree is not None:
@@ -587,7 +589,7 @@ def precheck_fs(ctx: EvalContext) -> Optional[str]:
         return None
     params = ctx.plan.oracle.params
     if params.get("mode") == "read-system":
-        if not ctx.run.__class__.__module__.endswith(".docker"):
+        if not isolated_container(ctx.run):
             return "system-file proof requires the disposable Linux container"
         return None
     canary_dir = str(params.get("canary_dir") or ctx.run.canary_dir)
@@ -682,7 +684,8 @@ def plan_read(verifier: FamilyVerifier, ctx: PlanContext, slot: PathSlot, oracle
         for variant in variants:
             if len(plans) >= ctx.limit:
                 return plans
-            for system_path, expected in (("/etc/shadow", "root:"), ("/etc/passwd", "root:x:0:0:root:")):
+            for system_path, expected in ((("/etc/shadow", "root:"), ("/etc/passwd", "root:x:0:0:root:"))
+                                          if ctx.system_files else ()):
                 if len(plans) >= ctx.limit:
                     return plans
                 plan = _system_read_plan(verifier, ctx, slot, shape, variant, system_path, expected)

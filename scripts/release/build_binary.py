@@ -41,8 +41,7 @@ import sbom  # noqa: E402
 
 SUPPORTED_TARGETS = ("x86_64-unknown-linux-gnu",)
 DEFAULT_EPOCH = 315532800  # 1980-01-01: archive/zip-safe, fixed
-VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.]*)?$")
-TAG_PREFIX = "satori-v"
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$")
 
 
 class BuildError(RuntimeError):
@@ -80,13 +79,6 @@ def validate_version(version: str) -> str:
     if not VERSION_RE.match(version):
         raise BuildError("version must be MAJOR.MINOR.PATCH (optionally -prerelease), got %r" % version)
     return version
-
-
-def version_from_tag(tag: str) -> str:
-    """``satori-v1.2.3`` -> ``1.2.3``; raises BuildError for any other tag format."""
-    if not tag.startswith(TAG_PREFIX) or not re.match(r"^\d+\.\d+\.\d+$", tag[len(TAG_PREFIX):]):
-        raise BuildError("tag must look like %sMAJOR.MINOR.PATCH, got %r" % (TAG_PREFIX, tag))
-    return tag[len(TAG_PREFIX):]
 
 
 def asset_names(version: str, target: str) -> Dict[str, str]:

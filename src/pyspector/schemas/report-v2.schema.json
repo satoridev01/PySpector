@@ -540,6 +540,10 @@
             "path": {
               "type": "string"
             },
+            "route": {
+              "type": "string",
+              "description": "the route the request targets, its path parameters written {name}"
+            },
             "encoding": {
               "type": "string"
             },
@@ -735,7 +739,7 @@
                         "const": true
                       },
                       "carries_canary": {
-                        "const": true
+                        "type": "boolean"
                       }
                     }
                   },
@@ -759,6 +763,31 @@
                             "error-response",
                             "response-time"
                           ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "if": {
+                  "properties": {
+                    "oracle": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "distinctive-system",
+                            "archive-escape"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "else": {
+                  "properties": {
+                    "sink": {
+                      "properties": {
+                        "carries_canary": {
+                          "const": true
                         }
                       }
                     }

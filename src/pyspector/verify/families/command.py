@@ -44,7 +44,10 @@ import string
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
+from pyspector.verify.carriers import single_segment_path_input
+from pyspector.verify.sandbox.base import CANARY_DIR_ENV
 from pyspector.verify.families.base import (
     EvalContext,
     EvalOutcome,
@@ -413,7 +416,7 @@ def analyze_command_context(descriptor: FindingDescriptor, source_text: Optional
     ev = _Evaluator(tainted, source_expr)
     if source_text:
         try:
-            tree = ast.parse(source_text)
+            tree = parse_source(source_text)
         except (SyntaxError, ValueError):
             tree = None
         if tree is not None:
@@ -466,9 +469,15 @@ class ShapeSpec:
     render: Callable[[str], str] = field(compare=False, default=lambda a: a)
 
 
-def marker_action(token: str, path: str) -> str:
+def marker_action(token: str, path: str, slash_free: bool = False) -> str:
     """Run a harmless visible command, then write the causal token - with the identity the shell runs as, so a
-    blind injection still shows ``id`` in the canary - inside the canary directory."""
+    blind injection still shows ``id`` in the canary - inside the canary directory.
+
+    ``slash_free``: the payload rides a path parameter that matches one segment, where a ``/`` never reaches the
+    handler (the request answers 404), so the shell enters the canary directory through the variable the sandbox
+    gives the app and writes the marker by its bare name: the same file, no ``/`` in the payload."""
+    if slash_free:
+        return "id; cd $%s; echo %s $(id) > %s" % (CANARY_DIR_ENV, token, shell_quote(posixpath.basename(path)))
     return "id; echo %s $(id) > %s" % (token, shell_quote(path))
 
 
@@ -605,7 +614,8 @@ class CommandVerifier(FamilyVerifier):
         control_token = factory.token("ctl").token
         marker_path = posixpath.join(ctx.canary_dir, "%s_cmd.txt" % token)
         control_path = posixpath.join(ctx.canary_dir, "%s_ctl.txt" % control_token)
-        value = spec.render(marker_action(token, marker_path))
+        value = spec.render(marker_action(token, marker_path,
+                                          slash_free=single_segment_path_input(ctx.active_route, ctx.descriptor)))
         try:
             malicious = ctx.request(value, variant)
             negative = negative_control(ctx, control_token, variant)

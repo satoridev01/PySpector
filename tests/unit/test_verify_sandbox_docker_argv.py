@@ -276,8 +276,9 @@ def test_dockerfile_is_exec_form_nonroot_and_build_only(project: Path, tmp_path:
         req_copy = 'COPY ["app/requirements.txt", "/app/requirements.txt"]'
         assert df.index(req_copy) < df.index('pip", "install", "-r"') < df.index("COPY app/ /app/")
         assert df.index('pip", "install", "gunicorn') < df.index("COPY app/ /app/")
-        assert 'RUN ["python", "setup_db.py", "$(evil)"]' in df                       # exec form: no shell interpolation
-        assert df.index("COPY app/ /app/") < df.index('RUN ["python", "setup_db.py"')
+        assert 'RUN ["env", "APP_MODE=test", "python", "setup_db.py", "$(evil)"]' in df   # exec form: no shell
+        # interpolation; the app's settings but not LISTEN, whose port exists only once the app starts
+        assert df.index("COPY app/ /app/") < df.index('RUN ["env", "APP_MODE=test", "python", "setup_db.py"')
         assert "WORKDIR /app/src" in df and df.strip().endswith("USER 10001:10001")
         assert "COPY app/ /app/" in df
         tree = seen["tree"]
@@ -301,6 +302,12 @@ def test_only_external_requirements_are_layered_before_source(tmp_path: Path) ->
 
     (app / "more.txt").write_text("--find-links ../wheels\nexample\n")
     assert not image_mod._requirements_can_be_layered(app, ["requirements.txt", "more.txt"])
+
+    # the project itself, as an adapter's pyspector_requirements.txt lists it ("Directory '.' is not installable"
+    # before the project was copied)
+    for line in (".", ".[server]"):
+        (app / "more.txt").write_text("fastapi\n%s\n" % line)
+        assert not image_mod._requirements_can_be_layered(app, ["requirements.txt", "more.txt"]), line
 
 
 def test_local_pip_installs_stay_after_the_source_copy() -> None:
@@ -560,6 +567,73 @@ def test_seeded_dirs_get_a_copied_volume_owned_by_the_app_user(project: Path, tm
         prepared.cleanup()
         app.stop()
     assert fake.find("rm", "-f", "--volumes")
+
+
+def test_directories_named_with_spaces_accents_or_parentheses_are_mounted(project: Path, tmp_path: Path) -> None:
+    """The names the projects use, which Docker mounts as given (an app creates ``cleaned data`` at import;
+    ``exit-exam-trainer (1)/uploads``, ``CapaPresentación/datos``, ``通用AI Agent构建/workspace``); only a name
+    Docker's arguments cannot carry (``:``, ``,``, ``"``) is left out."""
+    fake = FakeDocker()
+    for shipped in ("exit-exam-trainer (1)", "通用AI Agent构建", "CapaPresentación/datos"):
+        (project / shipped).mkdir(parents=True)
+        (project / shipped / "README.md").write_text("x")
+    writable = ["cleaned data", "exit-exam-trainer (1)/uploads", "通用AI Agent构建/workspace", "a:b", "c,d"]
+    prepared = make(fake, tmp_path).prepare(project, spec(writable_dirs=writable,
+                                                          seeded_dirs=["CapaPresentación/datos", 'e"f']),
+                                            run_id="eeee5555")
+    app = prepared.start()
+    try:
+        appc = fake.find("run")[-1]
+        assert [t.split(":", 1)[0] for t in pairs(appc, "--tmpfs") if t.startswith("/app/")] == [
+            "/app/cleaned data", "/app/exit-exam-trainer (1)/uploads", "/app/通用AI Agent构建/workspace"]
+        assert pairs(appc, "--mount") == ["type=volume,dst=/app/CapaPresentación/datos"]
+    finally:
+        prepared.cleanup()
+        app.stop()
+    dockerfile = image_mod.render_dockerfile(spec(seeded_dirs=["CapaPresentación/datos", 'e"f']), "python:3.12-slim")
+    # exec form is JSON, which Docker decodes (``\\u00f3`` is the ``ó`` of the directory's name)
+    assert "RUN " + json.dumps(["chown", "-R", "10001:10001", "/app/CapaPresentación/datos"]) in dockerfile.splitlines()
+    assert 'e\\"f' not in dockerfile and "e\"f" not in dockerfile
+
+
+def test_the_postgres_service_image_carries_a_self_signed_tls_certificate(project: Path, tmp_path: Path) -> None:
+    """46 repositories of run43-30d connect with sslmode=require and were refused ("server does not support SSL, but
+    SSL was required"): the service image the sandbox derives makes one at build time, for Alpine and Debian."""
+    from pyspector.verify.adapters.base import DbInfo
+    from pyspector.verify.services import plan_services
+
+    fake = FakeDocker()
+    service = plan_services(Path("/nonexistent"), ".", [DbInfo(kind="postgres", external=True)], [], []).services[0]
+    prepared = make(fake, tmp_path).prepare(project, spec(services=[service]), run_id="ffff6666")
+    try:
+        builds = [c for c in fake.calls if c[1] == "build" and pair(c, "--tag").startswith("pyspector-svc:")]
+        assert len(builds) == 1
+        dockerfile = (Path(builds[0][-1]) / "Dockerfile").read_text()
+        assert dockerfile.startswith("FROM postgres:16-alpine\nUSER root\nRUN ")
+        assert "apk add --no-cache openssl" in dockerfile and "chmod 600 /etc/pyspector-ssl/server.key" in dockerfile
+        assert prepared.service_images == [pair(builds[0], "--tag")]
+    finally:
+        prepared.cleanup()
+
+
+def test_the_postgres_service_image_creates_the_roles_and_databases_the_app_asked_for(project: Path,
+                                                                                     tmp_path: Path) -> None:
+    from pyspector.verify.adapters.base import DbInfo
+    from pyspector.verify.services import plan_services, postgres_objects_for_failure
+
+    fake = FakeDocker()
+    services = plan_services(Path("/nonexistent"), ".", [DbInfo(kind="postgres", external=True)], [], []).services
+    services, _ = postgres_objects_for_failure('FATAL:  role "photos" does not exist', services)
+    prepared = make(fake, tmp_path).prepare(project, spec(services=services), run_id="ffff7777")
+    try:
+        builds = [c for c in fake.calls if c[1] == "build" and pair(c, "--tag").startswith("pyspector-svc:")]
+        context = Path(builds[0][-1])
+        dockerfile = (context / "Dockerfile").read_text()
+        assert dockerfile.splitlines()[-1] == ('COPY pyspector-objects.sql '
+                                               '"/docker-entrypoint-initdb.d/zz-pyspector-objects.sql"')
+        assert 'CREATE ROLE "photos" LOGIN SUPERUSER' in (context / "pyspector-objects.sql").read_text()
+    finally:
+        prepared.cleanup()
 
 
 def test_file_and_oracle_helpers_use_exec(project: Path, tmp_path: Path) -> None:
@@ -850,14 +924,72 @@ def test_setup_commands_see_the_inert_probe_runtime_when_instrumented(project: P
     try:
         assert seen["probe"] == ["pyspector_probe.py"]                     # runtime only: no sitecustomize, no plan
         assert "COPY build-probe/ /pyspector-build-probe/" in seen["df"]
-        assert ('RUN ["env", "PYTHONPATH=/pyspector-build-probe", "python", "manage.py", "migrate", "--noinput"]'
-                in seen["df"])
+        assert ('RUN ["env", "PYTHONPATH=/pyspector-build-probe", "APP_MODE=test", "python", "manage.py", "migrate", '
+                '"--noinput"]' in seen["df"])
     finally:
         prepared.cleanup()
     seen.clear()
     prepared = sandbox.prepare(project, launch)                              # not instrumented: unchanged Dockerfile
     try:
         assert seen["probe"] is None and "build-probe" not in seen["df"]
-        assert 'RUN ["python", "manage.py", "migrate", "--noinput"]' in seen["df"]
+        assert 'RUN ["env", "APP_MODE=test", "python", "manage.py", "migrate", "--noinput"]' in seen["df"]
     finally:
         prepared.cleanup()
+
+
+def test_with_a_registered_satori_callback_the_oracle_answers_under_that_host_too(project: Path,
+                                                                                 tmp_path: Path) -> None:
+    """Payloads name the registered public host (``pyspector.verify.callbacks``); inside the isolated network it is
+    the oracle, so the application never reaches the internet."""
+    from pyspector.verify import callbacks
+
+    host = "0123456789abcdef0123456789abcdef.callback.satori.ci"
+    fake = FakeDocker()
+    callbacks.install(callbacks.CallbackLeases(lambda: (host, 10.0 ** 12)))
+    try:
+        app = make(fake, tmp_path).prepare(project, spec(), run_id="cbcb1234cbcb").start()
+    finally:
+        callbacks.install(None)
+    oracle = fake.find("run")[0]
+    assert pairs(oracle, "--network-alias") == ["oracle", host]
+    assert app.oracle_url == "http://%s:9000" % host and app.base_url == "http://app:8000"
+
+    plain = FakeDocker()
+    other = make(plain, tmp_path).prepare(project, spec(), run_id="dddd1234dddd").start()
+    assert pairs(plain.find("run")[0], "--network-alias") == ["oracle"]
+    assert other.oracle_url == "http://oracle:9000"
+
+
+def test_a_writable_dir_whose_parent_the_project_does_not_ship_is_mounted_at_that_parent(project: Path,
+                                                                                          tmp_path: Path) -> None:
+    """Docker creates a tmpfs mount point's missing parents as root: with ``data/images`` mounted and no ``data/`` in
+    the project, its app could not create ``data/snapshots`` (``Permission denied``), its tree writable."""
+    lift = docker_mod.lift_unshipped_writable_dirs
+    assert lift(spec(writable_dirs=["data/images", "data/snapshots", "uploads"]), project).writable_dirs == [
+        "data", "uploads"]
+    (project / "data").mkdir()
+    assert lift(spec(writable_dirs=["data/images"]), project).writable_dirs == ["data/images"]   # hides nothing
+    fake = FakeDocker()
+    make(fake, tmp_path).prepare(project, spec(writable_dirs=["cache/sessions"]), run_id="eeee5555eeee").start()
+    tmpfs = pairs(fake.find("run")[1], "--tmpfs")
+    assert any(t.startswith("/app/cache:") for t in tmpfs) and not any(t.startswith("/app/cache/") for t in tmpfs)
+
+
+def test_requirements_written_in_utf16_or_with_inner_byte_order_marks_install(tmp_path: Path) -> None:
+    # lines appended in UTF-16 by PowerShell from line 13, a whole file in UTF-16, a byte order mark at line 56:
+    # "Invalid requirement"
+    from pyspector.verify.sandbox.base import LaunchSpec
+
+    app = tmp_path / "app"
+    (app / "requirements").mkdir(parents=True)
+    (app / "requirements.txt").write_bytes(b"flask==3.0.0\r\n" + "numpy\r\n".encode("utf-16-le")
+                                           + b"\xef\xbb\xbfaiohappyeyeballs==2.6.1\n")
+    (app / "requirements" / "prod.txt").write_bytes("\ufeff-r base.txt\r\n".encode("utf-16"))
+    (app / "plain.txt").write_bytes(b"\xef\xbb\xbfrequests\n")                  # pip reads a leading mark itself
+    launch = LaunchSpec(command=["python", "app.py"],
+                        requirements_files=["requirements.txt", "requirements/prod.txt", "plain.txt"])
+    image_mod.write_launch_files(app, launch)
+    assert (app / "requirements.txt").read_text().splitlines() == [
+        "flask==3.0.0", "numpy", "aiohappyeyeballs==2.6.1"]
+    assert (app / "requirements" / "prod.txt").read_text().splitlines() == ["-r base.txt"]
+    assert (app / "plain.txt").read_bytes() == b"\xef\xbb\xbfrequests\n"

@@ -1182,3 +1182,29 @@ def test_deeply_nested_expressions_degrade_gracefully(tmp_path: Path):
     write(tmp_path, "requirements.txt", "aiohttp\n")
     app = discover(tmp_path)          # must not raise
     assert app.framework == "aiohttp" and "/ok" in [r.path for r in app.routes]
+
+
+def test_an_alias_of_itself_does_not_recurse_without_end(tmp_path: Path):
+    # ``fn = fn.__wrapped__`` walking a decorator chain made the dotted-name resolver recurse until RecursionError
+    # (static discovery failed for every finding of one project)
+    write(tmp_path, "requirements.txt", "aiohttp\n")
+    write(tmp_path, "server.py", """
+        from aiohttp import web
+
+
+        async def index(request):
+            return web.Response(text="ok")
+
+
+        def unwrapped(fn):
+            while hasattr(fn, "__wrapped__"):
+                fn = fn.__wrapped__
+            return fn()
+
+
+        app = web.Application()
+        app.router.add_get("/", index)
+        app = unwrapped(app)
+    """)
+    model = discover(tmp_path)
+    assert model.framework == "aiohttp"

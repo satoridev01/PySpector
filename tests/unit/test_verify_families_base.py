@@ -299,6 +299,117 @@ def test_auth_endpoints_are_judged_by_their_most_specific_segment(paths, login, 
         login, register)
 
 
+@pytest.mark.parametrize("path", [
+    "/author/new/", "/api/book/authors/", "/api/author", "/users/acting-authority/new/", "/v1/agent/reauth",
+    "/api/drive/oauth/start", "/oauth/microsoft/callback", "/api/publishing/youtube/authorize",
+    "/account/login/code/", "/api/auth/code",
+])
+def test_a_route_that_only_contains_a_login_word_or_exchanges_a_code_is_no_login(path):
+    # run43-30d signed in through each of these (taking "author", "oauth", "authorize" for "auth"; a one-time or OAuth
+    # code for a password): none was an account route, none ever signed in
+    assert discover_auth_endpoints(FakeApp([FakeRoute(path=path, methods=["POST"])]))[0] is None
+
+
+@pytest.mark.parametrize("path", ["/authentication", "/auth/local/", "/session/new", "/login/email"])
+def test_a_login_word_of_its_own_still_marks_a_login(path):
+    # login routes of run43-30d's apps named by a segment other than the last
+    found, _ = discover_auth_endpoints(FakeApp([FakeRoute(path=path, methods=["POST"])]))
+    assert found is not None and found.path == path
+
+
+def test_the_sandbox_password_shares_nothing_with_the_username_or_the_email():
+    # Django's default UserAttributeSimilarityValidator refused "Pyspector-Pass-1" for the user "pyspector" (0.72
+    # similar, the limit is 0.7); apps refused a password containing the username or the email
+    import re
+    from difflib import SequenceMatcher
+
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, SANDBOX_USERNAME
+
+    password = SANDBOX_PASSWORD.lower()
+    for value in (SANDBOX_USERNAME, SANDBOX_EMAIL):
+        assert value.split("@")[0] not in password
+        for part in re.split(r"\W+", value) + [value]:
+            assert SequenceMatcher(a=password, b=part).quick_ratio() < 0.7, part
+    assert all(re.search(p, SANDBOX_PASSWORD) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
+
+
+def test_djangos_default_password_validators_accept_the_sandbox_account():
+    validation = pytest.importorskip("django.contrib.auth.password_validation")
+    from types import SimpleNamespace
+
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, SANDBOX_USERNAME
+
+    user = SimpleNamespace(username=SANDBOX_USERNAME, first_name=SANDBOX_USERNAME, last_name=SANDBOX_USERNAME,
+                           email=SANDBOX_EMAIL)
+    for validator in (validation.UserAttributeSimilarityValidator(), validation.MinimumLengthValidator(),
+                      validation.CommonPasswordValidator(), validation.NumericPasswordValidator()):
+        validator.validate(SANDBOX_PASSWORD, user)          # raises ValidationError on a refused password
+
+
+def test_sign_in_bodies_carry_every_field_the_route_requires_under_the_apps_own_names():
+    # the runs' FastAPI apps answered 422 "Field required" for contrasena, loginName, userId: the body only carried the
+    # fields whose names were recognised
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, _credentials_request
+
+    def route(path, *fields):
+        r = FakeRoute(path=path, params=[InputSpec(name=n, location="json", required=True, type_hint="str")
+                                         for n in fields])
+        r.body_kind = "json"
+        return r
+
+    login = _credentials_request(route("/api/v1/auth/login", "email", "contrasena"), registering=False)
+    assert login.json["email"] == SANDBOX_EMAIL and login.json["contrasena"] == SANDBOX_PASSWORD
+    register = _credentials_request(route("/api/auth/register", "loginName", "password"), registering=True)
+    signin = _credentials_request(route("/api/auth/login", "userId", "password"), registering=False)
+    assert register.json["loginName"] == signin.json["userId"]          # the same account on both requests
+    optional = FakeRoute(path="/auth/login", params=[InputSpec(name="nota", location="form", required=False)])
+    assert "nota" not in _credentials_request(optional, registering=False).form
+
+
+def test_a_declared_body_model_gets_only_its_own_fields():
+    # LoginRequest(extra="forbid") with user_id and password answered 422 "extra_forbidden" for the username guess
+    from pyspector.verify.recipes_runtime import SANDBOX_PASSWORD, _credentials_request
+
+    route = FakeRoute(path="/api/v1/auth/login", params=[InputSpec(name=n, location="json", required=True,
+                                                                    type_hint="str") for n in ("user_id", "password")])
+    route.body_kind = "json"
+    route.extras = {"body_template": {"user_id": "1", "password": "Sample-pass-1"}}
+    assert _credentials_request(route, registering=False).json == {"user_id": SANDBOX_PASSWORD,
+                                                                   "password": SANDBOX_PASSWORD}
+    route.extras = {}                                     # fields read by the handler only: the guesses still help
+    assert "username" in _credentials_request(route, registering=False).json
+
+
+def test_a_sign_up_keeps_the_values_its_model_constrains():
+    # sign-ups answered 422/400 when every required field got the password: a role limited to choices, a flag
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, _credentials_request
+
+    params = [InputSpec(name=n, location="json", required=True, type_hint=h) for n, h in (
+        ("user_id", "str"), ("password", "str"), ("email", "email"), ("role", "str"),
+        ("must_reset_password", "bool"), ("age", "int"))]
+    route = FakeRoute(path="/auth/register", params=params)
+    route.body_kind = "json"
+    route.extras = {"body_template": {"user_id": "1", "password": "Sample-pass-1", "email": "user@example.com",
+                                      "role": "designer", "must_reset_password": True, "age": 18}}
+    assert _credentials_request(route, registering=True).json == {
+        "user_id": SANDBOX_PASSWORD, "password": SANDBOX_PASSWORD, "email": SANDBOX_EMAIL, "role": "designer",
+        "must_reset_password": True, "age": 18}
+
+
+def test_a_nested_sign_up_model_gets_the_account_inside_its_object():
+    from pyspector.verify.recipes_runtime import SANDBOX_EMAIL, SANDBOX_PASSWORD, _credentials_request
+
+    route = FakeRoute(path="/api/register", params=[
+        InputSpec(name="user/email", location="json", required=True, type_hint="email"),
+        InputSpec(name="user/password", location="json", required=True, type_hint="str"),
+        InputSpec(name="accept_terms", location="json", required=True, type_hint="bool")])
+    route.extras = {"body_template": {"user": {"email": "user@example.com", "password": "Sample-pass-1"},
+                                      "accept_terms": True}}
+    request = _credentials_request(route, registering=True)
+    assert request.encoding == "json" and request.json == {
+        "user": {"email": SANDBOX_EMAIL, "password": SANDBOX_PASSWORD}, "accept_terms": True}
+
+
 def test_discover_auth_endpoints_refuses_when_none_found():
     app = FakeApp([FakeRoute(path="/users/<id>", methods=["POST"])])
     login, register = discover_auth_endpoints(app)
@@ -376,6 +487,37 @@ def test_plan_context_variants_prefers_recipe_variant_and_builds_request():
 
     ctx.recipe.variant = "form"
     assert ctx.variants() == ["form"]
+
+
+def test_a_one_segment_path_parameter_is_never_asked_to_carry_a_slash():
+    # the server decodes the %2F and splits the segment: the request answers 404 (guessed routes of run43-30d's open
+    # redirect, path traversal and SSRF findings)
+    from dataclasses import replace
+    from urllib.parse import quote
+
+    class Adapter:
+        def variants(self, app, route, descriptor):
+            return ["path", "query"]
+
+        def build_request(self, app, route, descriptor, value, variant):
+            if variant == "path":
+                return RequestSpec(method="GET", path="/items/" + quote(value, safe=""), encoding=variant)
+            return RequestSpec(method="GET", path="/items/1", query={"item_id": [value]}, encoding=variant)
+
+    descriptor = replace(make_descriptor(), required_inputs=[
+        InputSpec(name="item_id", location="path", role="tainted", required=True)])
+    for path, refused in (("/items/{item_id}", True), ("/items/{item_id:path}", False), ("/items/<path:item_id>", False)):
+        route = FakeRoute(path=path, methods=["GET"])
+        ctx = PlanContext(descriptor=descriptor, app=FakeApp([route]), route=route, adapter=Adapter(),
+                          canary_factory=CanaryFactory(seed=1), canary_dir="/canary", oracle_url="http://x",
+                          recipe=RequestRecipe())
+        if refused:
+            with pytest.raises(ValueError):
+                ctx.request("http://oracle/r", "path")
+        else:
+            assert ctx.request("http://oracle/r", "path").path.startswith("/items/")
+        assert ctx.request("plain", "path").path == "/items/plain"
+        assert ctx.request("http://oracle/r", "query").query["item_id"] == ["http://oracle/r"]
 
 
 def test_new_plan_and_controls_helpers():

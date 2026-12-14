@@ -12,10 +12,11 @@ Extend by adding fields with defaults - never rename or remove one.  Python 3.9 
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlencode, urlsplit
 
 from pyspector.findings.model import to_plain
 
@@ -46,6 +47,10 @@ ORACLE_KINDS = (
     "stored-value",         # stored credential equals the plaintext canary
     "attribute-probe",      # attacker-chosen attribute was read/written on a probe object
     "state-differential",
+    "backtracking-time",    # a calibrated attack string kept the app matching for seconds, a same-length control not
+    "query-operator",       # the request value reached a database query as an operator object ({"$ne": token})
+    "forged-claims",        # a token signed with a key the app cannot know was decoded into the attacker's claims
+    "archive-escape",       # an uploaded archive's member was written outside the extraction directory, in the call
 )
 
 
@@ -70,6 +75,7 @@ class RequestSpec:
     encoding: str = "query"                           # query|form|json|multipart|path|header|cookie|body
     follow_redirects: bool = False
     timeout_s: float = 10.0
+    route: str = ""                                   # the route it targets, parameters written {name}: how it is named
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -91,6 +97,7 @@ class RequestSpec:
             encoding=str(data.get("encoding", "query")),
             follow_redirects=bool(data.get("follow_redirects", False)),
             timeout_s=float(data.get("timeout_s", 10.0)),
+            route=str(data.get("route") or ""),
         )
 
     def curl(self, base_url: str = "http://127.0.0.1:8000") -> str:
@@ -117,7 +124,10 @@ class RequestSpec:
                     parts += ["--data-urlencode", "%s=%s" % (k, v)]
         elif self.files is not None:
             for name, part in self.files.items():
-                parts += ["-F", "%s=%s;filename=%s" % (name, part.get("content", ""), part.get("filename", name))]
+                if part.get("content_b64") is not None:          # a binary file: uploaded from disk
+                    parts += ["-F", "%s=@%s" % (name, part.get("filename", name))]
+                else:
+                    parts += ["-F", "%s=%s;filename=%s" % (name, part.get("content", ""), part.get("filename", name))]
         elif self.body is not None:
             parts += ["--data-raw", self.body]
         parts.append(url)
@@ -138,6 +148,7 @@ class SinkTarget:
     function: Optional[str] = None
     col: Optional[int] = None             # start column of the call expression (ast col_offset, UTF-8 bytes)
     end_col: Optional[int] = None         # end column (ast end_col_offset, UTF-8 bytes)
+    observe_result: bool = False          # the probe also records the tokens the call's return value carries
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -155,6 +166,7 @@ class SinkTarget:
             function=data.get("function"),
             col=data.get("col"),
             end_col=data.get("end_col"),
+            observe_result=bool(data.get("observe_result", False)),
         )
 
 
@@ -221,6 +233,9 @@ class ExploitPlan:
     operators: List[str] = field(default_factory=list)       # exploit operators applied (recipe-selectable)
     recipes: List[str] = field(default_factory=list)         # recipe ids consulted (attribution)
     shape: Dict[str, str] = field(default_factory=dict)      # applicability facts (entry_shape, flow_shape, ...)
+    #: credentials the requests carry from a session the setup minted (``{"headers": [...], "cookies": [...]}``): a
+    #: replay in another sandbox mints its own, so these recorded values are dropped before its setup runs
+    session: Dict[str, List[str]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -241,6 +256,7 @@ class ExploitPlan:
             operators=[str(o) for o in (data.get("operators") or [])],
             recipes=[str(r) for r in (data.get("recipes") or [])],
             shape={str(k): str(v) for k, v in (data.get("shape") or {}).items()},
+            session={str(k): [str(x) for x in (v or [])] for k, v in (data.get("session") or {}).items()},
         )
 
 
@@ -311,6 +327,10 @@ class ControlResult:
     #: legitimate controls: ``status|content-type|digest of the normalised body`` - what the fix proof compares
     #: before/after a patch so a fix that hard-codes or breaks the response cannot pass as "controls preserved"
     fingerprint: Optional[str] = None
+    #: legitimate controls of a command sink: the program and arguments the request asked the system to run, and
+    #: the program the answer says is not installed (the fix proof's evidence when the environment lacks it)
+    exec_call: Optional[List[str]] = None
+    missing_program: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -325,6 +345,8 @@ class ControlResult:
             status=data.get("status"),
             detail=str(data.get("detail", "")),
             fingerprint=(str(data["fingerprint"]) if data.get("fingerprint") else None),
+            exec_call=([str(a) for a in data["exec_call"]] if isinstance(data.get("exec_call"), list) else None),
+            missing_program=(str(data["missing_program"]) if data.get("missing_program") else None),
         )
 
 
@@ -392,6 +414,7 @@ class Reproduction:
     stdout: str = ""                                           # bounded output of the malicious request
     stderr: str = ""
     exit_code: Optional[int] = None
+    target: str = ""                                           # the application's base URL the ``curl`` name
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -405,6 +428,7 @@ class Reproduction:
             stdout=str(data.get("stdout") or ""),
             stderr=str(data.get("stderr") or ""),
             exit_code=(int(data["exit_code"]) if data.get("exit_code") is not None else None),
+            target=str(data.get("target") or ""),
         )
 
 
@@ -481,7 +505,8 @@ class VerificationResult:
         else:
             if not so.matched_planned_sink:
                 errs.append("observed call does not match the planned file/line/sink")
-            if not so.carries_canary and not distinctive_system:
+            if not so.carries_canary and not distinctive_system and not (
+                    self.oracle is not None and self.oracle.kind == "archive-escape"):
                 errs.append("sink argument does not carry this run's canary")
         negative_controls = [c for c in self.controls if c.kind == "negative"]
         if not negative_controls:
@@ -525,6 +550,19 @@ class VerificationResult:
             ai=dict(data.get("ai") or {}),
             presentation=dict(data.get("presentation") or {}),
         )
+
+    def _oracle_netlocs(self) -> List[str]:
+        """The private addresses the oracle had in this proof (``oracle:9000``, or the callback host it answered
+        under): a published proof names ``CALLBACK_HOST`` instead."""
+        params = self.plan.oracle.params if self.plan is not None else {}
+        out: List[str] = []
+        for key in ("oracle_url", "callback"):
+            value = str(params.get(key) or "")
+            if "://" in value:
+                out.append(urlsplit(value).netloc)
+        if params.get("target_netloc"):
+            out.append(str(params["target_netloc"]))
+        return [n for n in dict.fromkeys(out) if n]
 
     def to_report_fields(self, base_url: str = "http://127.0.0.1:8000") -> Dict[str, Any]:
         """JSON v2 per-finding fields, shaped like JSSpector's so Satori's existing verification
@@ -570,6 +608,8 @@ class VerificationResult:
                 "operators": list(self.plan.operators),
                 "oracle": self.plan.oracle.kind,
             }
+            if self.plan.request.route:
+                exploitation["plan"]["route"] = self.plan.request.route
         if self.controls:
             exploitation["controls"] = [c.to_dict() for c in self.controls]
         if self.sink_observation is not None or self.oracle is not None:
@@ -591,8 +631,8 @@ class VerificationResult:
         canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:
             from pyspector.verify.presentation import (
-                HTTP_SECTION, TRANSCRIPT_LIMIT, effect_block, id_output, markers_for, oracle_log_line,
-                transcript_excerpt)
+                HTTP_SECTION, TRANSCRIPT_LIMIT, demonstration_block, effect_block, id_output, markers_for,
+                oracle_log_line, public_fields, transcript_excerpt)
 
             curls = self.reproduction.curl or [r.curl(base_url) for r in self.reproduction.requests]
             evidence = str(exploitation.get("how") or "")
@@ -619,10 +659,12 @@ class VerificationResult:
                 target = str((self.oracle.data or {}).get("target") or "the requested system file")
                 evidence += "; the HTTP output below contains data read from %s" % target
             full = self.reproduction.stdout or ""
-            limit = max(600, TRANSCRIPT_LIMIT - len(effect) - len(HTTP_SECTION) - 1)
+            # what a reader sees first: the out-of-band effect, else the harmless demonstration (``id``)
+            lead = effect or demonstration_block(shown)
+            limit = max(600, TRANSCRIPT_LIMIT - len(lead) - len(HTTP_SECTION) - 1)
             compact = transcript_excerpt(full, markers_for(self), limit=limit) if full else ""
-            if effect:
-                compact = effect + HTTP_SECTION + "\n" + compact
+            if lead:
+                compact = lead + HTTP_SECTION + "\n" + compact
             summary: List[str] = []
             if shown.get("payload"):
                 summary.append("Payload: %s." % str(shown["payload"]).rstrip("."))
@@ -641,10 +683,6 @@ class VerificationResult:
             if documented.get("value"):
                 summary.append("Documented use: %r (%s) answers HTTP %s; a fix must keep that response unchanged"
                                % (documented["value"], documented.get("source"), documented.get("status")))
-            relayed = shown.get("public_callback") or {}
-            if relayed.get("relayed"):
-                summary.append("External reference: the hit was mirrored to %s%s" % (
-                    relayed.get("url"), " (recorded by Satori)" if relayed.get("confirmed") else ""))
             poc: Dict[str, Any] = {
                 "command": " && ".join(curls[:1]) if curls else None,
                 "commands": curls,
@@ -658,13 +696,37 @@ class VerificationResult:
             if compact and compact != full:
                 poc["stdout_full"] = full
             for key in ("payload", "observed", "negative_control", "demonstration", "documented_usage", "canary",
-                        "oracle_log", "public_callback"):
+                        "oracle_log"):
                 if shown.get(key):
                     poc[key] = shown[key]
-            out["poc"] = to_plain(poc)
+            # published, the proof names neither the sandbox's oracle nor its application (CALLBACK_HOST,
+            # TARGET_HOST); the public Satori callback that recorded the mirrored hit is named as it is
+            netlocs = self._oracle_netlocs()
+            poc = public_fields(to_plain(poc), self.reproduction.target or _app_base(curls, netlocs), netlocs)
+            relayed = shown.get("public_callback") or {}
+            if relayed.get("relayed"):
+                # first: consumers keep only the start of the evidence (Satori, 500 characters)
+                poc["evidence"] = "External reference: %s %s%s\n%s" % (
+                    relayed.get("what") or "the hit was mirrored to", relayed.get("url"),
+                    " (recorded by Satori)" if relayed.get("confirmed") else "", poc["evidence"])
+                poc["public_callback"] = to_plain(relayed)
+            out["poc"] = poc
         if canary_dir and canary_dir not in ("/", "/canary"):
             out = _redact_path(out, canary_dir, "<canary-dir>")   # a host temp path is private run evidence
         return out
+
+
+_URL_RE = re.compile(r"https?://[A-Za-z0-9.\-]+(?::\d+)?")
+
+
+def _app_base(curls: Sequence[str], oracle_netlocs: Sequence[str]) -> str:
+    """The application base URL a stored reproduction names (results saved before ``Reproduction.target``): the
+    request URL is ``curl``'s last argument, so the last URL that is not the oracle's."""
+    for command in list(curls)[:1]:
+        found = [u for u in _URL_RE.findall(command) if urlsplit(u).netloc not in oracle_netlocs]
+        if found:
+            return found[-1]
+    return ""
 
 
 def _uninformative_legitimate(control: Any) -> bool:

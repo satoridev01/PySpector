@@ -137,6 +137,18 @@ def test_retry_limit_and_backoff_schedule(q, clock):
     assert r.attempts == 1
 
 
+def test_a_deferred_repository_waits_for_the_reset_without_spending_its_attempt(q, clock):
+    q.enqueue(cand("a/1"))
+    r = q.lease(1, "w", 60)[0]
+    assert r.attempts == 1
+    assert q.defer(r.id, "w", "GitHub's API budget is spent", until=clock.t + 1500) is True
+    row = q.get(r.id)
+    assert (row.status, row.attempts, row.next_attempt_at) == ("pending", 0, clock.t + 1500)
+    assert row.last_error == "GitHub's API budget is spent"
+    assert q.lease(1, "w", 60) == []                                  # not before the reset
+    assert q.defer(r.id, "w", "x", until=clock.t) is False            # no longer leased
+
+
 def test_fail_nonretryable_and_backoff_values(q, clock):
     q.enqueue(cand("a/1"))
     r = q.lease(1, "w", 60)[0]

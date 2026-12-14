@@ -46,6 +46,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import re
@@ -55,12 +56,15 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlsplit
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.telemetry import EventLog, NullEventLog
-from pyspector.verify.families.base import EvalContext, EvalOutcome, FamilyVerifier, PlanContext, verifier_for
-from pyspector.verify.instrument.events import observation_for
+from pyspector.verify import callbacks
+from pyspector.verify.families.base import (
+    EvalContext, EvalOutcome, FamilyVerifier, PlanContext, isolated_container, verifier_for)
+from pyspector.verify.instrument.events import exec_call, observation_for
 from pyspector.verify.instrument.prepare import InstrumentResult, add_canaries, prepare_probe
 from pyspector.verify.models import (
     AttemptRecord,
@@ -112,9 +116,9 @@ from pyspector.verify.sandbox import select_sandbox
 from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError, VerificationCancelled
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
-from pyspector.verify.services import add_services, attach_services, services_for_failure
+from pyspector.verify.services import add_services, attach_services, postgres_objects_for_failure, services_for_failure
 from pyspector.verify.session import (Session, apply as apply_session, capture, csrf_token, host_refused,
-                                     is_auth_challenge, login_steps, missing_header, with_csrf)
+                                     is_auth_challenge, login_steps, missing_header, origin_refused, with_csrf)
 from pyspector.verify.start_remedies import project_module_missing, remedy, with_runtime_dirs
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -125,6 +129,19 @@ _POC_OUTPUT_LIMIT = 16_000
 _SENSITIVE_RESPONSE_HEADERS = frozenset({"set-cookie", "proxy-authenticate", "www-authenticate"})
 
 
+#: Oracle kinds whose evidence binds the effect to the planned call without a canary in its argument: a distinctive
+#: system file read (fixed pathname, two missing-file controls), and an archive member written outside its directory,
+#: which the archive-escape oracle only counts when the audit hook saw it opened inside the extraction call itself.
+SELF_BINDING_ORACLES = ("distinctive-system", "archive-escape")
+
+
+def _binding_token(plan: ExploitPlan, token: Optional[str]) -> Optional[str]:
+    """The token a sink event must carry to be this request's observation.  An archive's extraction call carries none
+    in its arguments (the upload is behind the archive object): its event is bound by the request's time window, and
+    the archive-escape oracle binds the effect itself, through the audit events inside that call carrying the token."""
+    return None if plan.oracle.kind == "archive-escape" else token
+
+
 def _bound_effect(plan: ExploitPlan, outcome: Any, observation: Optional[ProbeObservation]) -> bool:
     """Whether this response effect is tied to the planned sink.
 
@@ -133,7 +150,7 @@ def _bound_effect(plan: ExploitPlan, outcome: Any, observation: Optional[ProbeOb
     its fixed pathname is deliberately not presented as a random canary.
     """
     return bool(outcome.effect_observed and observation is not None and observation.matched_planned_sink
-                and (observation.carries_canary or plan.oracle.kind == "distinctive-system"))
+                and (observation.carries_canary or plan.oracle.kind in SELF_BINDING_ORACLES))
 
 
 def _http_transcript(response: Any, limit: int = _POC_OUTPUT_LIMIT) -> Tuple[str, str, int]:
@@ -192,11 +209,91 @@ class ReplayOutcome:
 
 @dataclass
 class _AppGroup:
-    key: Tuple[str, str]
+    key: Tuple[str, ...]
     adapter: "FrameworkAdapter"
     detection: "Detection"
     app: "AppModel"
     descriptors: List[FindingDescriptor] = field(default_factory=list)
+
+
+def _plan_tokens(plan: ExploitPlan) -> List[str]:
+    """The canary tokens of ``plan`` and of its controls: a request value carrying one is a payload."""
+    params = getattr(getattr(plan, "oracle", None), "params", None) or {}
+    tokens = [str(t) for t in params.get("tokens") or [] if t]
+    for control in (params.get("controls") or {}).values():
+        if isinstance(control, dict):
+            tokens.extend(str(t) for t in control.get("tokens") or [] if t)
+    return tokens
+
+
+def _session_over_placeholders(spec: RequestSpec, session: Session, tokens: Sequence[str]) -> Dict[str, Set[str]]:
+    """The session's credentials in place of the benign values ``spec`` filled the same cookies and headers with: a
+    route whose dependency reads the session cookie itself (``request.cookies.get("admin_session")``) has it
+    planned as a required input, filled with ``sample``, and a request's own values win over a session's - so the
+    signed-in sandbox sent ``sample`` and the app answered 401.  A value carrying one of ``tokens`` is the payload
+    and stays, and without tokens nothing tells a payload from a placeholder: the request's own values win then, as
+    always; returns the names replaced."""
+    replaced: Dict[str, Set[str]] = {"cookies": set(), "headers": set()}
+    if not tokens:
+        return replaced
+    for name, value in session.cookies.items():
+        current = (spec.cookies or {}).get(name)
+        if current is not None and current != value and not any(t in str(current) for t in tokens):
+            spec.cookies[name] = value
+            replaced["cookies"].add(name)
+    for name, value in session.headers.items():
+        if name.lower() in ("host", "origin", "referer"):
+            continue
+        key = next((k for k in spec.headers if k.lower() == name.lower()), None)
+        if key is not None and spec.headers[key] != value and not any(t in str(spec.headers[key]) for t in tokens):
+            spec.headers[key] = value
+            replaced["headers"].add(name)
+    return replaced
+
+
+def _keep_sign_in(running: Any, kept: Optional[Tuple[Session, List[RequestSpec]]]) -> None:
+    """Remember on ``running`` the session its sandbox account signed in and the steps that minted it (``None``
+    forgets it); an app object that takes no attribute keeps signing in for each plan."""
+    try:
+        running.sandbox_sign_in = kept
+    except AttributeError:
+        pass
+
+
+def _signed_in(session: Optional[Session]) -> bool:
+    """Whether ``session`` carries a login: a cookie, or a header other than the app's own address (``Host``,
+    ``Origin``, ``Referer``, sent to pass a host or same-origin check) and the custom ``X-*`` an app's clients send."""
+    if not session:
+        return False
+    return bool(session.cookies or [k for k in session.headers
+                                    if k.lower() not in ("host", "origin", "referer") and not k.lower().startswith("x-")])
+
+
+def _own_page(step: RequestSpec, running: Any) -> Session:
+    """Host, Origin and Referer of the app's own localhost address: the step's Host when it has one, else the port the
+    app is served on."""
+    host = next((v for k, v in step.headers.items() if k.lower() == "host"), None)
+    if not host:
+        try:
+            port = urlsplit(str(running.base_url)).port or 8000
+        except Exception:  # noqa: BLE001 - a running app without a base URL serves the default port
+            port = 8000
+        host = "localhost:%d" % port
+    return Session(headers={"Host": host, "Origin": "http://" + host, "Referer": "http://%s/" % host})
+
+
+_APP_EXCEPTION = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?:Error|Exception)\b[^\n]*$", re.M)
+
+
+def _app_exception(running: Any) -> str:
+    """The last exception the app logged (``sqlite3.OperationalError: no such table: users``): why a sign-in step
+    answered 5xx, for the next improvement to act on."""
+    try:
+        logs = running.logs() or ""
+    except Exception:  # noqa: BLE001 - the log is a hint, never a reason to fail the sign-in
+        return ""
+    found = _APP_EXCEPTION.findall(logs[-64 * 1024:])
+    return found[-1].strip()[:160] if found else ""
 
 
 class VerificationEngine:
@@ -221,11 +318,11 @@ class VerificationEngine:
         self.events = events or self.options.events or NullEventLog()
         self._adapters = list(adapters) if adapters is not None else None
         self._resolver = resolver
-        self._app_cache: Dict[Tuple[str, str], Tuple["FrameworkAdapter", "Detection", "AppModel"]] = {}
+        self._app_cache: Dict[Tuple[str, ...], Tuple["FrameworkAdapter", "Detection", "AppModel"]] = {}
         self._detections: Optional[List[Any]] = None
-        self._start_failures: Dict[Tuple[str, str], StartError] = {}
+        self._start_failures: Dict[Tuple[str, ...], StartError] = {}
         #: per app, the findings whose sinks every verification of the app instruments (``instrument_pool``)
-        self._instrument_pool: Dict[Tuple[str, str], List[FindingDescriptor]] = {}
+        self._instrument_pool: Dict[Tuple[str, ...], List[FindingDescriptor]] = {}
 
     def instrument_pool(self, descriptors: Sequence[FindingDescriptor]) -> None:
         """Have each app instrument the sinks of all of ``descriptors`` (the findings a pipeline verifies in batches),
@@ -286,7 +383,7 @@ class VerificationEngine:
             app.notes.append("services: planning failed (%s: %s)" % (type(exc).__name__, exc))
 
     def _app_for(self, adapter: "FrameworkAdapter", detection: "Detection") -> "AppModel":
-        key = (adapter.name, detection.app_dir)
+        key = (adapter.name, detection.app_dir, getattr(detection, "entry", None) or "")
         cached = self._app_cache.get(key)
         if cached is not None:
             return cached[2]
@@ -327,6 +424,7 @@ class VerificationEngine:
             launch = with_runtime_dirs(candidate, copy_dir) if getattr(sandbox, "kind", "") == "docker" else candidate
             last: Optional[StartError] = None
             index_retried = False
+            image_retried = False
             for _ in range(MAX_DEPENDENCY_RETRIES + 1):
                 self._check_cancelled()
                 prepared: Optional[PreparedApp] = None
@@ -340,6 +438,17 @@ class VerificationEngine:
                 except StartError as exc:
                     if prepared is not None:
                         prepared.cleanup()
+                    created = (postgres_objects_for_failure(exc.detail, launch.services)
+                               if getattr(sandbox, "kind", "") == "docker" else None)
+                    if created is not None:
+                        # the app connects as a role or to a database its own settings name, which the sandbox's
+                        # Postgres (trusting any client) does not have yet: it is created when the service starts
+                        launch = _dc_replace(launch, services=created[0])
+                        events.emit("verify.start.remedy", reason=exc.reason, remedy="postgres-objects")
+                        note = "services: the app connects to Postgres with %s; created" % ", ".join(created[1])
+                        if note not in app.notes:
+                            app.notes.append(note)
+                        continue
                     if exc.reason == "needs-external-database" and getattr(sandbox, "kind", "") == "docker":
                         missing = services_for_failure(exc.detail, {s.kind for s in launch.services})
                         if missing:
@@ -357,11 +466,12 @@ class VerificationEngine:
                     retry = with_install(launch, [dist]) if dist else launch
                     if retry is launch:
                         remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried,
-                                          reason=exc.reason)
+                                          reason=exc.reason, image_retried=image_retried)
                         if remedied is None:
                             break
                         launch, kind, note = remedied
                         index_retried = index_retried or kind == "index-retry"
+                        image_retried = image_retried or kind == "image-retry"
                         events.emit("verify.start.remedy", reason=exc.reason, remedy=kind)
                         if note not in app.notes:
                             app.notes.append(note)
@@ -382,9 +492,12 @@ class VerificationEngine:
                 first_error = last
             if last.reason == "build-failed" and "timed out" in (last.detail or ""):
                 timed_out.add(_deps_key(launch))
-            if last.reason == "dependency-install-failed" and dist_for_missing_module(last.detail) is None:
-                # the dependencies themselves do not install: every fallback shares them
-                if candidate is not uninferred and uninferred is not None:
+            unavailable = _base_unavailable(last)
+            if unavailable or (last.reason == "dependency-install-failed"
+                               and dist_for_missing_module(last.detail) is None):
+                # the dependencies themselves do not install (every fallback shares them), or the declared image
+                # cannot be pulled (every fallback builds on it)
+                if not unavailable and candidate is not uninferred and uninferred is not None:
                     index = len(candidates)
                     continue
                 if runtime_alternatives:
@@ -392,9 +505,11 @@ class VerificationEngine:
                     events.emit("verify.start.runtime_alternative", image=alternative.get("image"),
                                 source=alternative.get("source"))
                     failed_on = getattr(launch, "base_image", None) or getattr(launch, "python_version", None)
-                    note = "runtime: the dependencies do not install on %s; retried on %s" % (
+                    note = ("runtime: the image %s cannot be pulled; retried on %s" if unavailable else
+                            "runtime: the dependencies do not install on %s; retried on %s") % (
                         failed_on or "the declared runtime", describe_alternative(alternative))
-                    app.notes = [n for n in app.notes if not n.startswith("runtime: the dependencies")] + [note]
+                    app.notes = [n for n in app.notes
+                                 if not n.startswith(("runtime: the dependencies", "runtime: the image"))] + [note]
                     candidates = [_dc_replace(app.launch, runtime_alternatives=list(runtime_alternatives),
                                               **runtime_choice(alternative))]
                     uninferred = None
@@ -556,6 +671,10 @@ class VerificationEngine:
         if app.needs_external_database:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive",
                                       reason="needs-external-database", framework=app.framework)
+        if getattr(app, "unlaunchable", None):
+            # nothing could start it: no image is built for a command that cannot find the app
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive",
+                                      reason="no-entry-point: %s" % app.unlaunchable, framework=app.framework)
         try:
             route = adapter.resolve_route(app, descriptor)
         except Exception as exc:
@@ -572,6 +691,10 @@ class VerificationEngine:
         if route is None:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason="no-route",
                                       framework=app.framework)
+        serving = self._entry_serving(adapter, detection, app, route)
+        if serving is not None:
+            detection, app = serving
+            route = adapter.resolve_route(app, descriptor) or route
         refusal = None if guessed else carrier_refusal(route, descriptor)
         if refusal:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason=refusal,
@@ -582,7 +705,12 @@ class VerificationEngine:
                                       reason="no family verifier registered for %r" % (descriptor.verifier
                                                                                        or descriptor.family),
                                       framework=app.framework)
-        key = (adapter.name, detection.app_dir)
+        refused = verifier.static_refusal(descriptor, self.project_root)
+        if refused:
+            # planning would refuse it from the source alone: no app is built and started for it
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", verifier=verifier.id,
+                                      reason="no exploit plan could be built; %s" % refused, framework=app.framework)
+        key = (adapter.name, detection.app_dir, getattr(detection, "entry", None) or "")
         group = groups.get(key)
         if group is None:
             group = _AppGroup(key=key, adapter=adapter, detection=detection, app=app)
@@ -591,6 +719,25 @@ class VerificationEngine:
         descriptor._pyspector_verifier = verifier  # type: ignore[attr-defined]
         group.descriptors.append(descriptor)
         return None
+
+    def _entry_serving(self, adapter: "FrameworkAdapter", detection: "Detection", app: "AppModel",
+                       route: Any) -> Optional[Tuple["Detection", "AppModel"]]:
+        """A directory with several application objects (FastAPI or Flask apps of sibling modules, five in one
+        project): the finding's route belongs to one the launched entry does not serve, which answered every
+        request 404 or with its own route of the same path - the detection and app model of the entry that serves
+        it, else ``None``."""
+        extras = getattr(route, "extras", None) or {}
+        if extras.get("served", True) is not False or getattr(detection, "entry", None):
+            return None
+        wanted = (getattr(app, "entries", None) or {}).get(
+            "|".join(str(extras.get(k)) for k in ("root_file", "root_scope", "root_app")))
+        if not wanted or wanted == getattr(app, "entry", None):
+            return None
+        other = _dc_replace(detection, entry=wanted)
+        try:
+            return other, self._app_for(adapter, other)
+        except Exception:  # noqa: BLE001 - the main entry still verifies what it serves
+            return None
 
     # ------------------------------------------------------------------------------------
     # per-app execution
@@ -776,7 +923,7 @@ class VerificationEngine:
                                  canary_factory=factory, canary_dir=running.canary_dir,
                                  oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
                                  recipe=RequestRecipe(), limit=self.options.max_attempts,
-                                 project_root=self.project_root)
+                                 project_root=self.project_root, system_files=isolated_container(running))
         try:
             native_plans = verifier.build_plans(native_ctx)
         except Exception as exc:
@@ -809,7 +956,7 @@ class VerificationEngine:
                                   canary_factory=factory, canary_dir=running.canary_dir,
                                   oracle_url=running.oracle_url, hints=[hint], seed=self.options.seed,
                                   sink=sink, recipe=recipe, limit=self.options.max_attempts,
-                                  project_root=self.project_root)
+                                  project_root=self.project_root, system_files=isolated_container(running))
                 try:
                     plans = verifier.build_plans(hctx)
                 except Exception as exc:
@@ -972,7 +1119,8 @@ class VerificationEngine:
                 hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
                                   canary_factory=factory, canary_dir=running.canary_dir,
                                   oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
-                                  recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root)
+                                  recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root,
+                                  system_files=isolated_container(running))
                 try:
                     built = verifier.build_plans(hctx)
                 except Exception as exc:  # noqa: BLE001
@@ -1004,6 +1152,7 @@ class VerificationEngine:
                  factory: CanaryFactory, raw: bool = False, app: Any = None
                  ) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
         self._check_cancelled()
+        self._drop_carried_session(plan)
         session = self._run_setup(plan.setup, running)
         if session:
             self._carry_session(plan, session)
@@ -1029,6 +1178,18 @@ class VerificationEngine:
             self._carry_session(plan, host)
             ts = time.time()
             response = running.request(plan.request)
+        if origin_refused(response.status, response.body) \
+                and not {"origin", "referer"} & {k.lower() for k in plan.request.headers}:
+            # the app takes requests only from its own pages: send it as a browser on the app's page does, its own
+            # address in Host, Origin and Referer
+            own = "localhost:%d" % int(getattr(app.launch, "port", 8000) if app else 8000)
+            page = Session(headers={"Host": own, "Origin": "http://" + own, "Referer": "http://%s/" % own})
+            plan.setup = [apply_session(step, page) for step in plan.setup]
+            session = session or Session()
+            session.headers.update(page.headers)
+            self._carry_session(plan, page)
+            ts = time.time()
+            response = running.request(plan.request)
         header = missing_header(response.status, response.body)
         if header and header.lower() not in {k.lower() for k in plan.request.headers}:
             # the app requires a custom header every one of its own clients sends (anti-CSRF): send it as well
@@ -1039,15 +1200,45 @@ class VerificationEngine:
             self._carry_session(plan, extra)
             ts = time.time()
             response = running.request(plan.request)
-        authenticated = bool(session and (session.cookies or set(session.headers) - {"Host"} - set(
-            k for k in session.headers if k.lower().startswith("x-"))))
+        authenticated = _signed_in(session)
+        signin = ""
+        kept = getattr(running, "sandbox_sign_in", None)
+        if not authenticated and isinstance(kept, tuple) and is_auth_challenge(response.status, response.headers):
+            # the account this app instance already signed in: send the request with its session.  Signing in again
+            # for every plan registered and logged in the account anew each time until the app's own limits refused
+            # it - one app was signed in 104 times ("Rate limit exceeded"), another's ninth sign-in answered "Too
+            # many attempts" and every plan after it stayed anonymous
+            before = (copy.deepcopy(plan.request), [copy.deepcopy(c.request) for c in plan.controls],
+                      copy.deepcopy(getattr(plan, "session", None)), ts)
+            reused = Session(cookies=dict(kept[0].cookies), headers=dict(kept[0].headers))
+            self._carry_session(plan, reused)
+            ts = time.time()
+            again = running.request(plan.request)
+            if is_auth_challenge(again.status, again.headers):
+                # the app no longer takes it (an exploit logged the account out, changed or deleted it): the plan
+                # goes back to its own requests and signs in anew
+                plan.request, plan.session, ts = before[0], before[2], before[3]
+                for control, request in zip(plan.controls, before[1]):
+                    control.request = request
+                _keep_sign_in(running, None)
+            else:
+                self.events.emit("verify.signin", route=plan.request.path, signed_in=True, reused=True, steps=[])
+                session, response, authenticated = reused, again, True
+                plan.setup = list(plan.setup) + copy.deepcopy(list(kept[1]))     # the fix proof replays them
         if not authenticated and is_auth_challenge(response.status, response.headers):
             # the route wants a logged-in visitor: register and log in a sandbox-only account through the app's
             # own routes, keep the login steps in the plan (the fix proof replays them) and send it again
             steps = login_steps(app)
-            host = {k: v for k, v in (session.headers if session else {}).items() if k == "Host"}
-            steps = [apply_session(step, Session(headers=host)) for step in steps]
-            minted = self._run_setup(steps, running) if steps else None
+            # the login goes to the app as the request did: its own address, and its own page when it checks origins
+            own = {k: v for k, v in (session.headers if session else {}).items() if k in ("Host", "Origin", "Referer")}
+            steps = [apply_session(step, Session(headers=own)) for step in steps]
+            trace: List[str] = []
+            minted = self._run_setup(steps, running, trace) if steps else None
+            self.events.emit("verify.signin", route=plan.request.path, signed_in=bool(minted), steps=trace)
+            if not minted:
+                # why the visitor stays anonymous: the next improvement needs what the app answered
+                signin = ("signing in as a sandbox-only user failed (%s); " % "; ".join(trace) if trace
+                          else "the app has no login route the sandbox could use; ")
             if minted:
                 session = minted
                 plan.setup = list(plan.setup) + steps
@@ -1055,6 +1246,10 @@ class VerificationEngine:
                 authenticated = True
                 ts = time.time()
                 response = running.request(plan.request)
+                if not is_auth_challenge(response.status, response.headers):
+                    # a session the app took: the instance's later plans send their requests with it
+                    _keep_sign_in(running, (Session(cookies=dict(minted.cookies), headers=dict(minted.headers)),
+                                            copy.deepcopy(steps)))
         deadline = time.monotonic() + max(self.options.oracle_wait_s, 0.0)
         observation: Optional[ProbeObservation] = None
         outcome = None
@@ -1063,7 +1258,7 @@ class VerificationEngine:
             events = running.probe_events()
             observation = observation_for(plan.sink, events, factory.issued,
                                           after_ts=self._window_start(ts, token, plan),
-                                          token=token)
+                                          token=_binding_token(plan, token))
             ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
                               events=events, request_ts=self._window_start(ts, token, plan),
                               canaries=factory.issued)
@@ -1078,6 +1273,9 @@ class VerificationEngine:
             outcome.raw_effect = bool(outcome.effect_observed) or self._raw_effect(
                 verifier, plan, response, running, factory, ts, events)
 
+        # an exploit answered 5xx: the exception the app logged says why (an app's login crashed after decoding the
+        # forged token, and the report kept only the generic 500 body), as a sign-in step records it
+        crashed = _app_exception(running) if (response.status or 0) >= 500 else ""
         attempt = AttemptRecord(
             strategy=strategy_name(plan), status=response.status, effect_observed=outcome.effect_observed,
             sink_observed=bool(observation and observation.matched_planned_sink),
@@ -1085,8 +1283,9 @@ class VerificationEngine:
             error=response.error, recipe_id=plan.recipes[0] if plan.recipes else None,
             request="%s %s (%s)" % (plan.request.method, plan.request.path, plan.request.encoding),
             carries_canary=bool(observation and observation.matched_planned_sink and observation.carries_canary),
-            detail=("authenticated as a sandbox-only user; " if authenticated else "") + _short(
-                getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
+            detail=("authenticated as a sandbox-only user; " if authenticated else signin) + _short(
+                getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200)
+            + (" [app: %s]" % crashed if crashed else ""),
             body_excerpt=_error_excerpt(response), authenticated=bool(authenticated),
         )
         attempt.stdout, attempt.stderr, attempt.exit_code = _http_transcript(response)
@@ -1116,8 +1315,10 @@ class VerificationEngine:
         except Exception:
             return True   # cannot judge: the proof must not call the exploit blocked
 
-    def _run_setup(self, steps: Sequence[RequestSpec], running: RunningApp) -> Session:
-        """Send the plan's setup requests in order, carrying the session each one hands out to the next."""
+    def _run_setup(self, steps: Sequence[RequestSpec], running: RunningApp,
+                   trace: Optional[List[str]] = None) -> Session:
+        """Send the plan's setup requests in order, carrying the session each one hands out to the next; ``trace``
+        receives what the app answered to each one (``POST /auth/login -> 401: {"detail": ...}``)."""
         session = Session()
         for step in steps:
             self._check_cancelled()
@@ -1125,21 +1326,68 @@ class VerificationEngine:
                 if step.method.upper() == "POST" and (step.form is not None or isinstance(step.json, dict)):
                     # a form POST behind an anti-CSRF check (Django, Flask-WTF): load the form first, like a browser,
                     # and send back the token it carries
-                    page = running.request(apply_session(RequestSpec(method="GET", path=step.path), session))
+                    address = {k: v for k, v in step.headers.items() if k.lower() in ("host", "origin", "referer")}
+                    page = running.request(apply_session(RequestSpec(method="GET", path=step.path, headers=address),
+                                                         session))
                     session.merge(capture(page))
                     field, token = csrf_token(page, session)
                     if token:
                         step = with_csrf(step, field or "csrfmiddlewaretoken", token)
-                session.merge(capture(running.request(apply_session(step, session))))
-            except Exception:
-                pass
+                answer = running.request(apply_session(step, session))
+                if origin_refused(answer.status, answer.body) and "origin" not in {k.lower() for k in step.headers}:
+                    # a state-changing step refused for not coming from the app's own page (a GET the exploit sent
+                    # passed the same check): send it, and the steps after it, as the app's page does
+                    session.headers.update(_own_page(step, running).headers)
+                    answer = running.request(apply_session(step, session))
+                session.merge(capture(answer))
+                if trace is not None:
+                    refused = _error_excerpt(answer, 120)
+                    crashed = _app_exception(running) if answer.status >= 500 else ""
+                    trace.append("%s %s -> %s%s%s" % (step.method.upper(), step.path, answer.status,
+                                                      ": " + refused if refused else "",
+                                                      " [app: %s]" % crashed if crashed else ""))
+            except Exception as exc:  # noqa: BLE001 - one failing setup request leaves the session as it is
+                if trace is not None:
+                    trace.append("%s %s -> %s" % (step.method.upper(), step.path, type(exc).__name__))
         return session
 
     @staticmethod
     def _carry_session(plan: ExploitPlan, session: Session) -> None:
+        """Send the session with the exploit and its controls, and record the credentials it gave them (the headers
+        but ``Host``, ``Origin``, ``Referer`` and ``X-*``, the cookies) that the requests did not set themselves: a
+        payload is never one."""
+        headers = {h.lower() for h in plan.request.headers}
+        cookies = set(plan.request.cookies or {})
+        tokens = _plan_tokens(plan)
         plan.request = apply_session(plan.request, session)
+        replaced = _session_over_placeholders(plan.request, session, tokens)
         for control in plan.controls:
             control.request = apply_session(control.request, session)
+            _session_over_placeholders(control.request, session, tokens)
+        recorded = getattr(plan, "session", None) or {}
+        carried = {"headers": set(recorded.get("headers") or []), "cookies": set(recorded.get("cookies") or [])}
+        carried["headers"] |= {h for h in session.headers
+                               if (h.lower() not in headers or h in replaced["headers"])
+                               and h.lower() not in ("host", "origin", "referer") and not h.lower().startswith("x-")}
+        carried["cookies"] |= {c for c in session.cookies if c not in cookies or c in replaced["cookies"]}
+        plan.session = {k: sorted(v) for k, v in carried.items() if v}
+
+    @staticmethod
+    def _drop_carried_session(plan: ExploitPlan) -> None:
+        """Remove the credentials an earlier run's session left in ``plan``'s requests (a replay of a stored plan):
+        the setup mints this sandbox's own, and a request's own values win over a session's, so the earlier run's
+        bearer token or session cookie would be sent instead and refused (a fix proof replayed the exploit with the
+        verification sandbox's JWT, ``the original exploit did not reproduce``)."""
+        recorded = getattr(plan, "session", None) or {}
+        names = {h.lower() for h in recorded.get("headers") or []}
+        cookies = set(recorded.get("cookies") or [])
+        if not names and not cookies:
+            return
+        for spec in [plan.request] + [control.request for control in plan.controls]:
+            for header in [h for h in spec.headers if h.lower() in names]:
+                del spec.headers[header]
+            for cookie in [c for c in (spec.cookies or {}) if c in cookies]:
+                del spec.cookies[cookie]
 
     def _run_control(self, verifier: FamilyVerifier, plan: ExploitPlan, control: ControlSpec,
                      running: RunningApp, factory: CanaryFactory, raw: bool = False) -> ControlResult:
@@ -1156,7 +1404,8 @@ class VerificationEngine:
                 self._check_cancelled()
                 events = running.probe_events()
                 observation = observation_for(plan.sink, events, factory.issued,
-                                              after_ts=self._window_start(ts, token, plan), token=token)
+                                              after_ts=self._window_start(ts, token, plan),
+                                              token=_binding_token(plan, token))
                 ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
                                   events=events, request_ts=self._window_start(ts, token, plan), control=control,
                                   canaries=factory.issued)
@@ -1173,9 +1422,19 @@ class VerificationEngine:
         expect = control.expect_status or list(_DEFAULT_LEGIT_STATUSES)
         passed = response.ok and response.status in expect
         compare = verifier.legitimate_response_stable or getattr(control, "compare_response", False)
+        canaries = factory.issued if factory is not None else ()
+        call, missing = None, None
+        if getattr(verifier, "id", "") == "command":
+            # what the request asked the system to run, the fix proof's evidence when the program is not installed
+            try:
+                call = exec_call(running.probe_events(), plan.sink, after_ts=self._window_start(ts, None, plan))
+                missing = missing_program(response.text())
+            except Exception:  # noqa: BLE001 - evidence only; the control's verdict stands without it
+                call, missing = None, None
         return ControlResult(name=control.name, kind="legitimate", passed=passed, effect_observed=False,
                              status=response.status, detail="" if passed else "unexpected status %r" % response.status,
-                             fingerprint=response_fingerprint(response) if compare else None)
+                             fingerprint=response_fingerprint(response, canaries) if compare else None,
+                             exec_call=call, missing_program=missing)
 
     # ------------------------------------------------------------------------------------
     # presentation (the evidence standard; never part of the verdict)
@@ -1213,14 +1472,26 @@ class VerificationEngine:
         except Exception as exc:  # noqa: BLE001
             shown.setdefault("notes", []).append("demonstration: %s: %s" % (type(exc).__name__, exc))
         try:
+            token = str((plan.oracle.params.get("tokens") or [""])[0])
             if result.oracle is not None and result.oracle.kind == "http-callback":
-                token = str((plan.oracle.params.get("tokens") or [""])[0])
                 hits = running.oracle_hits(token) if token else []
                 if hits:
                     shown["oracle_log"] = P.oracle_log(hits)        # what the isolated oracle recorded
-                relayed = P.relay_public_callback(hits[-1], token) if hits and P.callback_host() else None
+                host = urlsplit(str(plan.oracle.params.get("oracle_url") or "")).hostname
+                relayed = P.relay_public_callback(hits[-1], token, host) if hits and callbacks.is_callback_host(
+                    host) else None
                 if relayed:
                     shown["public_callback"] = relayed
+            elif result.oracle is not None and result.oracle.kind == "redirect-location" and token:
+                # the redirect named the registered callback host: what a victim's browser opens next
+                location = str((result.oracle.data or {}).get("location") or "")
+                target = urlsplit(location if "://" in location else "http:" + location)
+                if callbacks.is_callback_host(target.hostname) and token in target.path:
+                    relayed = P.relay_public_callback(
+                        {"path": target.path, "method": "GET", "user_agent": "a browser following the redirect"},
+                        token, target.hostname, what="the redirect target was opened at")
+                    if relayed:
+                        shown["public_callback"] = relayed
         except Exception as exc:  # noqa: BLE001
             shown.setdefault("notes", []).append("oracle log: %s: %s" % (type(exc).__name__, exc))
         try:
@@ -1281,7 +1552,8 @@ class VerificationEngine:
             first, second = running.request(request), running.request(request)
             if not (first.ok and second.ok and 200 <= first.status < 400 and first.status == second.status):
                 continue
-            print_first, print_second = response_fingerprint(first), response_fingerprint(second)
+            canaries = _plan_canaries(plan)
+            print_first, print_second = response_fingerprint(first, canaries), response_fingerprint(second, canaries)
             if not print_first or print_first != print_second:
                 continue                                   # the response varies by itself: nothing to compare
             name = "documented" if not kept else "documented-%d" % (len(kept) + 1)
@@ -1319,6 +1591,7 @@ class VerificationEngine:
             reproduction=Reproduction(
                 requests=requests,
                 curl=[r.curl(running.base_url) for r in requests],
+                target=running.base_url,
                 environment=env,
                 stdout=attempts[-1].stdout if attempts else "",
                 stderr=attempts[-1].stderr if attempts else "",
@@ -1334,19 +1607,21 @@ class VerificationEngine:
                          verifier: Any = None) -> ExploitPlan:
         """Re-mint every token/canary-dir/oracle-url of ``plan`` for a replay run (and, through the verifier's
         ``rebind_payloads``, every request value that carries them only in encoded form)."""
-        old_tokens = list(plan.oracle.params.get("tokens") or [])
-        for control in (plan.oracle.params.get("controls") or {}).values():
-            old_tokens.extend(control.get("tokens") or [])
-        replacements: List[Tuple[str, str]] = []
-        for old in dict.fromkeys(old_tokens):
-            if old:
-                replacements.append((old, factory.token("replay").token))
+        replacements: List[Tuple[str, str]] = [(old, factory.token("replay").token) for old in _plan_canaries(plan)]
         old_dir = plan.oracle.params.get("canary_dir")
         if old_dir:
             replacements.append((str(old_dir), running.canary_dir))
         old_url = plan.oracle.params.get("oracle_url")
         if old_url:
             replacements.append((str(old_url), running.oracle_url))
+        # the oracle may have had another name in the run that made the plan (a callback host registered for that
+        # sandbox): payloads also carry it as a bare authority and a redirect plan checks it as its target
+        new_netloc = urlsplit(running.oracle_url).netloc
+        for key in ("oracle_url", "target_netloc"):
+            value = str(plan.oracle.params.get(key) or "")
+            old_netloc = urlsplit(value).netloc if "://" in value else value
+            if old_netloc and new_netloc and old_netloc != new_netloc:
+                replacements.append((old_netloc, new_netloc))
         hook = getattr(verifier, "rebind_payloads", None)
         if hook is not None:
             ordered = sorted(replacements, key=lambda p: len(p[0]), reverse=True)
@@ -1363,12 +1638,45 @@ class VerificationEngine:
 _VOLATILE = re.compile(r"[0-9]+|[0-9a-f]{8,}", re.I)
 
 
-def response_fingerprint(response: Any) -> Optional[str]:
-    """``status|content-type|digest`` of a response with volatile tokens (digit runs, long hex ids) removed:
-    two replays of the same benign request on the same behaviour yield the same fingerprint."""
+def _plan_canaries(plan: ExploitPlan) -> List[str]:
+    """The canary tokens ``plan`` carries, its oracle's and its controls', each once."""
+    tokens = list(plan.oracle.params.get("tokens") or [])
+    for control in (plan.oracle.params.get("controls") or {}).values():
+        tokens.extend(control.get("tokens") or [])
+    return [token for token in dict.fromkeys(tokens) if token]
+
+
+#: How an answer reports that the program it runs is not installed, as apps print it: the shell's
+#: ``/bin/sh: 1: dig: not found`` and Python's ``[Errno 2] No such file or directory: 'dig'``.
+_PROGRAM_MISSING = (re.compile(r"\bsh: \d+: ([\w.+-]+): not found"),
+                    re.compile(r"No such file or directory: '([\w.+/-]+)'"))
+
+
+def missing_program(text: str) -> Optional[str]:
+    """The program an answer says is not installed, or ``None``."""
+    import html as _html
+
+    plain = _html.unescape(text or "")
+    for pattern in _PROGRAM_MISSING:
+        found = pattern.search(plain)
+        if found:
+            return found.group(1).rsplit("/", 1)[-1]
+    return None
+
+
+def response_fingerprint(response: Any, canaries: Sequence[str] = ()) -> Optional[str]:
+    """``status|content-type|digest`` of a response with volatile tokens (the run's ``canaries``, digit runs, long
+    hex ids) removed: two replays of the same benign request on the same behaviour yield the same fingerprint.
+
+    A replay mints canaries of its own, and a response that echoes one (``value: pys3fa2...``) must not differ from
+    the replay that echoed another: digit and hex runs alone reduce ``pys3fa2c9e1b7d5a0c4`` and
+    ``pysa1b2c3d4e5f6a7b8`` differently, so the canaries are taken out whole first."""
     try:
         ctype = str(response.header("content-type") or "").split(";")[0].strip().lower()
-        text = " ".join(_VOLATILE.sub("#", response.text()[:65536]).split())
+        text = response.text()[:65536]
+        for canary in sorted({str(c) for c in canaries if c}, key=len, reverse=True):
+            text = text.replace(canary, "#")
+        text = " ".join(_VOLATILE.sub("#", text).split())
         return "%s|%s|%s" % (response.status, ctype, hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:20])
     except Exception:  # noqa: BLE001
         return None
@@ -1477,6 +1785,13 @@ def _gate_of(result: Any) -> Optional[str]:
 
 def _build_timeout(error: Any) -> bool:
     return getattr(error, "reason", "") == "build-failed" and "timed out" in (getattr(error, "detail", "") or "")
+
+
+def _base_unavailable(error: Any) -> bool:
+    """The build failed on its ``FROM``: the declared image cannot be pulled (built locally by the project, kept in
+    a private registry), as BuildKit reports it."""
+    return getattr(error, "reason", "") == "build-failed" and \
+        "failed to resolve source metadata for" in (getattr(error, "detail", "") or "")
 
 
 def _deps_key(launch: Any) -> Tuple[Any, ...]:

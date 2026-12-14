@@ -280,6 +280,26 @@ def test_non_retryable_failures_and_skips_are_final(plain):
     assert (summary.metrics.repos_failed, summary.metrics.repos_skipped, summary.metrics.repos_processed) == (1, 1, 1)
 
 
+def test_a_repository_github_could_not_answer_for_is_deferred_without_spending_an_attempt(plain):
+    repos = make_repos(plain, 2)
+    seen = []
+
+    def fn(row, ctx):
+        if row.full_name.startswith("local/r0-") and not seen:
+            seen.append(row.attempts)
+            return RepoResult(repo=row.full_name, outcome="failed", retryable=True, retry_after_s=0.2,
+                              reason="contactability unknown (GitHub's API budget is spent: retried after its reset)")
+        if row.full_name.startswith("local/r0-"):
+            seen.append(row.attempts)
+        return done(row)
+    controller(options(plain, repos, repo_attempts=1), Job(fn)).run()
+    deferred = [r for name, r in queue_rows(plain).items() if name.startswith("local/r0-")][0]
+    # one attempt allowed, two leases: the deferral gave its attempt back
+    assert seen == [1, 1] and (deferred.status, deferred.attempts) == ("done", 1)
+    ends = [e["queue_status"] for e in events_of(plain) if e["event"] == "repo.end" and e["repo"].startswith("local/r0-")]
+    assert ends == ["deferred", "done"]
+
+
 def test_a_job_returning_garbage_is_a_failure_not_a_crash(plain):
     repos = make_repos(plain, 2)
     summary = controller(options(plain, repos, repo_attempts=1), Job(lambda row, ctx: None)).run()
@@ -705,6 +725,27 @@ def test_github_discovery_goes_through_the_injected_client_only(plain):
     assert rows["o/top"].url == "https://github.com/o/top.git" and rows["o/top"].stars == 50
 
 
+def test_a_pass_discovers_only_the_windows_the_last_pass_did_not_walk(plain):
+    from test_online_discover import busy_github, leaf
+
+    def run(**kw):
+        http, queried = busy_github()
+        opts = options(plain, None, local_only=False, repos_file=None, since="3h", min_stars=0, **kw)
+        summary = controller(opts, Job(), github_client=client(http)).run()
+        return summary, [w for w in queried if leaf(w)]
+
+    first, walked_first = run()
+    assert first.status == "finished" and len(walked_first) == 2
+    kept = json.loads((plain / "state" / "discovery.json").read_text())
+    older = walked_first[1]                       # the newest window reaches the present: walked again next time
+    assert kept["spans"] == [[older[0], older[1]]] and "pushed:" not in kept["query"]
+    second, walked_second = run()
+    assert older not in walked_second and walked_second
+    assert [e for e in events_of(plain) if e["event"] == "discover.end"][-1]["walked_hours"] > 0
+    run(resume=False)                             # every repository is new again: so is every window
+    assert list((plain / "state" / "archive").glob("discovery-*.json"))
+
+
 def test_local_only_never_touches_github_and_ignores_remote_entries(plain):
     repos = make_repos(plain, 2)
     mixed = plain / "mixed.txt"
@@ -805,6 +846,21 @@ def test_preflight_local_only_never_probes_the_network(plain):
     assert not any(c.name == "network" for c in report.checks)
 
 
+def test_preflight_needs_a_github_token_to_check_the_contacts_of_each_repository(plain):
+    def contacts(opts, env):
+        found = [c for c in ctl.online_preflight(opts, GoodProbes(env={"PYSPECTOR_DISPOSABLE": "1", **env}),
+                                                 host=HOST).checks if c.name == "contacts"]
+        return found[0] if found else None
+
+    online = options(plain, make_repos(plain, 1), runtime="local", local_only=False)
+    missing = contacts(online, {})
+    assert missing.status == "fail" and "--analyze-uncontactable" in missing.fix_hint
+    assert contacts(online, {"GITHUB_TOKEN": "t"}).status == "ok"
+    online.analyze_uncontactable = True
+    assert contacts(online, {}) is None
+    assert contacts(options(plain, make_repos(plain, 1), runtime="local"), {}) is None      # --local-only
+
+
 def test_preflight_checks_the_corpus_and_publish_prerequisites(plain, tmp_path):
     from pyspector.online.pipeline import EvolutionPlan
 
@@ -870,3 +926,17 @@ def test_github_discovery_streams_into_the_queue_while_the_workers_run(plain):
     assert summary.status == "finished" and started.is_set() and len(job.calls) >= 2
     kinds = [e["event"] for e in events_of(plain)]
     assert "discover.batch" in kinds and kinds.index("repo.start") < kinds.index("discover.end")
+
+
+def test_the_satori_preflight_pages_the_issue_listing_it_asks_for(plain, monkeypatch):
+    """With --page/--quantity before the subcommand, satori-v2 ignores them and lists every issue: 98 s on the PGX
+    for 367 issues, past the query's 90 s, so every pass failed its preflight."""
+    from pyspector.online import satori as sat
+
+    seen = []
+    monkeypatch.setattr(sat.SatoriClient, "whoami", lambda self: "account")
+    monkeypatch.setattr(sat.SatoriClient, "query", lambda self, args: seen.append(list(args)) or {"items": []})
+    opts = options(plain, make_repos(plain, 1), runtime="docker", satori_sync=True, peer_review=True)
+    report = ctl.online_preflight(opts, GoodProbes(), host=HOST)
+    assert seen == [["issues", "--page", "1", "--quantity", "1"]]
+    assert [c for c in report.checks if c.name == "satori"][0].status == "ok"

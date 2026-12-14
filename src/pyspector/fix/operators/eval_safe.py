@@ -131,9 +131,51 @@ def literal_defaults(expr: cst.BaseExpression) -> List[str]:
     return found
 
 
+ARITHMETIC_HELPER_NAME = "_safe_arithmetic"
+ARITHMETIC_HELPER_SOURCE = '''def _safe_arithmetic(value):
+    """Evaluate an arithmetic expression of numbers (``7*7``, ``(1+2)/3``, ``-2**3``) as ``eval`` would, and nothing
+    else: names, calls, attributes, strings and other operators raise ``ValueError``; so do outsized results."""
+    import ast
+    import operator
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8")
+    if not isinstance(value, str):
+        raise TypeError("expected text, got %s" % type(value).__name__)
+    if len(value) > 1000:
+        raise ValueError("expression is too long")
+    binary = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+              ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+    unary = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    def evaluate(node, depth):
+        if depth > 50:
+            raise ValueError("expression is nested too deeply")
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            result = node.value
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in unary:
+            result = unary[type(node.op)](evaluate(node.operand, depth + 1))
+        elif isinstance(node, ast.BinOp) and type(node.op) in binary:
+            left, right = evaluate(node.left, depth + 1), evaluate(node.right, depth + 1)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("exponent is too large")
+            result = binary[type(node.op)](left, right)
+        else:
+            raise ValueError("only numbers and arithmetic operators are evaluated")
+        if isinstance(result, int) and result.bit_length() > 4096:
+            raise ValueError("result is too large")
+        return result
+
+    return evaluate(ast.parse(value.strip(), mode="eval").body, 0)
+'''
+_ARITHMETIC_NAMESPACE: Dict[str, Any] = {}
+exec(compile(ARITHMETIC_HELPER_SOURCE, "<safe-arithmetic>", "exec"), _ARITHMETIC_NAMESPACE)
+
+
 def _accepts(parser: str, text: str) -> bool:
     try:
-        if parser == "int":
+        if parser == "arithmetic":
+            _ARITHMETIC_NAMESPACE[ARITHMETIC_HELPER_NAME](text)
+        elif parser == "int":
             int(text)
         elif parser == "float":
             float(text)
@@ -160,7 +202,7 @@ class SafeParseOperator(FixOperator):
         "properties": {
             "parser": {
                 "type": "string",
-                "enum": ["auto", "literal", "int", "float", "json"],
+                "enum": ["auto", "literal", "int", "float", "json", "arithmetic"],
                 "default": "auto",
                 "description": "how the value is parsed instead of evaluated (auto = inferred from the usage "
                                "contract, refusing when it cannot be inferred)",
@@ -213,10 +255,12 @@ class SafeParseOperator(FixOperator):
         value = arg.value
         self._reject_built_code(parsed, value)
         wrapper = self._numeric_wrapper(parsed, call)
+        documented = [str(v) for v in (ctx.facts.get("documented_values") or []) if isinstance(v, str)]
         return Match(
             operator=self.id, file=ctx.file, node=wrapper[0] if wrapper else call,
             description="eval(%s) -> strict parser" % parsed.code_for(value)[:40],
-            info={"parsed": parsed, "call": call, "arg": arg, "wrapper": wrapper, "value": value},
+            info={"parsed": parsed, "call": call, "arg": arg, "wrapper": wrapper, "value": value,
+                  "documented": documented},
         )
 
     def _check_descriptor_argument(self, ctx: MatchContext, arg: cst.Arg) -> None:
@@ -293,11 +337,14 @@ class SafeParseOperator(FixOperator):
         if wrapper is not None and requested in ("int", "float") and requested != wrapper[1]:
             raise NoSafeFix("the parser %r contradicts the %s(...) wrapper around the eval()" % (
                 requested, wrapper[1]), self.id)
+        arithmetic = requested == "auto" and wrapper is None and self._documents_arithmetic(info["documented"])
         if wrapper is not None and requested in ("auto", wrapper[1]):
             parser, unwrap = wrapper[1], True
+        elif arithmetic:
+            parser = "arithmetic"
         else:
             parser = "literal" if requested == "auto" else requested
-        explicit = requested != "auto" or wrapper is not None
+        explicit = requested != "auto" or wrapper is not None or arithmetic
         self._check_evidence(parsed, call, value, parser, explicit_parser=explicit)
         if parser in ("int", "float") and builtin_shadowed(parsed, call, parser):
             raise NoSafeFix("the builtin %r is shadowed at the call site" % parser, self.id)
@@ -321,6 +368,16 @@ class SafeParseOperator(FixOperator):
             new_call = cst.Call(func=cst.Name(parser), args=[arg_plain])
             module = cstutil.replace_node(module, call, new_call)
             notes.append("eval(x) -> %s(x): decimal text only" % parser)
+        elif parser == "arithmetic":
+            new_call = call.with_changes(func=cst.Name(ARITHMETIC_HELPER_NAME))
+            module = cstutil.replace_node(module, call, new_call)
+            try:
+                module = insert_helper(module, ARITHMETIC_HELPER_SOURCE)
+            except cstutil.ImportConflict as exc:
+                raise NoSafeFix(str(exc), self.id)
+            notes.append("eval(x) -> %s(x): the app evaluates arithmetic (its documented use is %r); numbers and "
+                         "+ - * / // %% ** are evaluated as before, anything else raises ValueError"
+                         % (ARITHMETIC_HELPER_NAME, info["documented"][0]))
         elif parser == "json":
             assert import_name is not None
             new_call = cst.Call(func=cstutil.attribute_node(import_name.local_name, "loads"), args=[arg_plain])
@@ -349,9 +406,16 @@ class SafeParseOperator(FixOperator):
                 if plan.needs_insert:
                     module = cstutil.add_module_import(module, "ast")
                 notes.append("eval(x) -> ast.literal_eval(x)")
-        notes.append("non-literal input (for example '1+1') now raises ValueError/SyntaxError instead of being "
-                     "evaluated")
+        if parser != "arithmetic":
+            notes.append("non-literal input (for example '1+1') now raises ValueError/SyntaxError instead of being "
+                         "evaluated")
         return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)
+
+    @staticmethod
+    def _documents_arithmetic(documented: List[str]) -> bool:
+        """Whether the app's documented use of the input (a form placeholder such as ``e.g., 7*7``) is an arithmetic
+        expression and not a data literal: the app evaluates arithmetic, which ``_safe_arithmetic`` preserves."""
+        return any(_accepts("arithmetic", text) and not _accepts("literal", text) for text in documented)
 
     # -- contract evidence -------------------------------------------------------------------
     def _check_evidence(self, parsed: cstutil.ParsedSource, call: cst.Call, value: cst.BaseExpression,
@@ -359,6 +423,8 @@ class SafeParseOperator(FixOperator):
         defaults: List[str] = []
         for expr in self._value_expressions(parsed, value):
             defaults.extend(literal_defaults(expr))
+        # an empty fallback is neither an expression nor a literal: no evidence either way
+        defaults = [text for text in defaults if text.strip()]
         for text in defaults:
             if not _accepts(parser, text):
                 raise NoSafeFix("the fallback value %r is not accepted by the strict %s parser: the application "

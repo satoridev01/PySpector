@@ -45,6 +45,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
     EvalContext,
@@ -168,7 +169,7 @@ def analyze_import(descriptor: FindingDescriptor, source_text: Optional[str] = N
     ev = PathEval(tainted, source_expr, file_dir_of(descriptor))
     if source_text:
         try:
-            tree = ast.parse(source_text)
+            tree = parse_source(source_text)
         except (SyntaxError, ValueError):
             tree = None
         if tree is not None:

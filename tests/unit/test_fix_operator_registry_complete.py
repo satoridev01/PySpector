@@ -57,10 +57,12 @@ def test_every_causal_family_has_a_registered_operator():
     missing = missing_operators()
     if missing:
         pytest.skip("fix operator modules not present yet (work in progress): %s" % ", ".join(missing))
-    uncovered = [f for f in CAUSAL_FAMILIES if not any(f in op.families for op in map(registry.get, registry.ids()))]
+    covered = [f for f in CAUSAL_FAMILIES if f not in registry.AI_FIX_FAMILIES]
+    uncovered = [f for f in covered if not any(f in op.families for op in map(registry.get, registry.ids()))]
     assert uncovered == [], "causal families without a fix operator: %s" % uncovered
-    for family in CAUSAL_FAMILIES:
+    for family in covered:
         assert registry.for_family(family), family
+    assert set(registry.AI_FIX_FAMILIES) <= set(CAUSAL_FAMILIES)
 
 
 def test_operators_of_the_families_handled_so_far_are_registered():

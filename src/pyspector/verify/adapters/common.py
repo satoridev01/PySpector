@@ -29,17 +29,20 @@ from __future__ import annotations
 
 import ast
 import configparser
+import hashlib
 import json
 import os
 import posixpath
 import re
 import shlex
+import glob
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import InputSpec
 from pyspector.verify.adapters.base import DbInfo
 from pyspector.verify.sandbox.image import DEFAULT_PYTHON
@@ -110,7 +113,7 @@ def parse_python(path: Path) -> Optional[ast.Module]:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")           # invalid escape sequences etc. in repository code
-                tree = ast.parse(text, filename=str(path))
+                tree = parse_source(text, filename=str(path))
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             tree = None
     if len(_AST_CACHE) > 1500:
@@ -203,9 +206,35 @@ PROJECT_MARKERS = (
 )
 
 
+def packaging_setup(path: Path) -> bool:
+    """Whether ``path`` (a ``setup.py``) is a packaging script - it imports setuptools or distutils, imports a
+    ``setup`` function or calls ``setup(...)`` at module level - rather than an application module that happens to
+    be named so: the first-run setup routes of two apps (``obs/api/setup.py``, ``backend/app/routers/setup.py``)
+    made their route directories look like projects of their own.  A file that does not parse stays a marker."""
+    tree = parse_python(Path(path))
+    if tree is None:
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(a.name.split(".")[0] in ("setuptools", "distutils")
+                                                for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and ((node.module or "").split(".")[0] in ("setuptools", "distutils")
+                                                 or any(a.name == "setup" for a in node.names)):
+            return True
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            if (isinstance(func, ast.Name) and func.id == "setup") or (isinstance(func, ast.Attribute)
+                                                                      and func.attr == "setup"):
+                return True
+    return False
+
+
 def project_markers(directory: Path) -> List[str]:
-    """Marker file names present in ``directory`` (sorted by :data:`PROJECT_MARKERS` order)."""
-    found = [m for m in PROJECT_MARKERS if (Path(directory) / m).is_file()]
+    """Marker file names present in ``directory`` (sorted by :data:`PROJECT_MARKERS` order); a ``setup.py`` counts
+    only as a packaging script (:func:`packaging_setup`)."""
+    found = [m for m in PROJECT_MARKERS if (Path(directory) / m).is_file()
+             and (m != "setup.py" or packaging_setup(Path(directory) / m))]
     for p in sorted(Path(directory).glob("requirements*.txt")) if Path(directory).is_dir() else []:
         if p.name not in found:
             found.append(p.name)
@@ -529,10 +558,15 @@ class Requirement:
     active: bool = True                      # marker holds for the sandbox environment
     installable: bool = True                 # False for VCS/path requirements we cannot restate
     raw: str = ""                            # the original line
+    direct: str = ""                         # where the project installs it from instead: a path relative to the
+                                             # app directory (``../core``), see :func:`with_declared_sources`
 
     def to_line(self) -> str:
         extras = "[%s]" % ",".join(self.extras) if self.extras else ""
-        text = "%s%s%s" % (self.name, extras, self.spec.replace(" ", "") if self.spec else "")
+        if self.direct:
+            text = self.direct + extras
+        else:
+            text = "%s%s%s" % (self.name, extras, self.spec.replace(" ", "") if self.spec else "")
         if self.marker:
             text += " ; " + self.marker
         return text
@@ -741,6 +775,159 @@ def parse_pyproject(path: Path, source: str = "pyproject.toml", env: Optional[Di
     return reqs, python
 
 
+def _table(data: Any, *keys: str) -> Any:
+    for key in keys:
+        data = data.get(key) if isinstance(data, dict) else None
+    return data
+
+
+def _project_name(pyproject: Path) -> Optional[str]:
+    data = _toml_load(pyproject)
+    name = _table(data, "project", "name") or _table(data, "tool", "poetry", "name")
+    return normalize_dist_name(name) if isinstance(name, str) and name.strip() else None
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _uv_workspace(start: Path, root: Path) -> Optional[Tuple[Path, Dict[str, Any]]]:
+    """The nearest directory from ``start`` up to ``root`` whose ``pyproject.toml`` declares ``[tool.uv.workspace]``,
+    with that file's data."""
+    d = start
+    while _inside(d, root):
+        pyproject = d / "pyproject.toml"
+        if pyproject.is_file():
+            data = _toml_load(pyproject)
+            if isinstance(_table(data, "tool", "uv", "workspace"), dict):
+                return d, data
+        if d == root:
+            break
+        d = d.parent
+    return None
+
+
+def _workspace_members(ws_root: Path, workspace: Dict[str, Any], root: Path) -> Dict[str, Path]:
+    """Distribution name -> member directory of a uv workspace: its root and the ``members`` globs, without the
+    ``exclude`` ones, inside ``root``."""
+    def expand(patterns: Any) -> List[Path]:
+        found: List[Path] = []
+        for pattern in patterns if isinstance(patterns, list) else []:
+            if not isinstance(pattern, str) or not pattern.strip():
+                continue
+            for hit in sorted(glob.glob(os.path.join(str(ws_root), pattern))):
+                path = Path(hit).resolve()
+                if path.is_dir() and _inside(path, root):
+                    found.append(path)
+        return found
+
+    excluded = set(expand(workspace.get("exclude")))
+    members: Dict[str, Path] = {}
+    for d in [ws_root] + expand(workspace.get("members")):
+        if d in excluded or not (d / "pyproject.toml").is_file():
+            continue
+        name = _project_name(d / "pyproject.toml")
+        if name and name not in members:
+            members[name] = d
+    return members
+
+
+def declared_sources(pyproject: Path, root: Path) -> Dict[str, Optional[Path]]:
+    """Distribution name -> the directory (or file) inside ``root`` the project at ``pyproject`` installs it from,
+    as it declares: ``[tool.uv.sources]`` entries ``{ workspace = true }`` (a member of its uv workspace) and
+    ``{ path = "..." }``, the workspace root's sources overridden by the project's own, and Poetry dependencies
+    ``{ path = "..." }``.  ``None``: a path outside the checkout, which the sandbox does not have, or nothing pip can
+    install there."""
+    root = Path(root).resolve()
+    pyproject = Path(pyproject).resolve()
+    here = pyproject.parent
+    data = _toml_load(pyproject)
+    workspace = _uv_workspace(here, root)
+    tables: List[Tuple[Path, Any]] = []
+    if workspace is not None and workspace[0] != here:
+        tables.append((workspace[0], _table(workspace[1], "tool", "uv", "sources")))
+    tables.append((here, _table(data, "tool", "uv", "sources")))
+    for keys in (("tool", "poetry", "dependencies"), ("tool", "poetry", "group", "main", "dependencies")):
+        deps = _table(data, *keys)
+        if isinstance(deps, dict):
+            tables.append((here, {k: v for k, v in deps.items() if isinstance(v, dict) and "path" in v}))
+    members: Optional[Dict[str, Path]] = None
+    sources: Dict[str, Optional[Path]] = {}
+    for declaring, table in tables:
+        if not isinstance(table, dict):
+            continue
+        for name, value in table.items():
+            if not isinstance(value, dict):
+                continue
+            key = normalize_dist_name(str(name))
+            if value.get("workspace") is True and workspace is not None:
+                if members is None:
+                    members = _workspace_members(workspace[0], _table(workspace[1], "tool", "uv", "workspace"), root)
+                if key in members:
+                    sources[key] = members[key]
+            elif isinstance(value.get("path"), str) and value["path"].strip():
+                target = (declaring / value["path"].strip()).resolve()
+                sources[key] = target if _inside(target, root) and _installable(target) else None
+    return sources
+
+
+def _installable(target: Path) -> bool:
+    """Whether pip can install ``target``: a file (a wheel or an sdist) or a directory with a ``pyproject.toml`` or a
+    ``setup.py`` - not a submodule the checkout left empty (a path source under ``vendor/``)."""
+    return target.is_file() or (target / "pyproject.toml").is_file() or (target / "setup.py").is_file()
+
+
+def _relative_reference(target: Path, base: Path) -> str:
+    """``target`` as pip reads a local path from a requirements file installed from ``base``: ``./x``, ``../x``."""
+    rel = os.path.relpath(str(target), str(base)).replace(os.sep, "/")
+    return rel if rel.startswith(".") else "./" + rel
+
+
+def with_declared_sources(reqs: Sequence[Requirement], pyproject: Path, root: Path, base: Path,
+                          env: Optional[Dict[str, str]] = None) -> List[Requirement]:
+    """``reqs`` (``pyproject``'s) installed from where the project declares them (:func:`declared_sources`) instead
+    of the package index, which does not have a monorepo's own packages: a requirement on ``fact-core``, a member of
+    the uv workspace at ``core/``, becomes ``../core`` for an app in ``api/`` (the synthesized requirements file is
+    installed from the app directory, ``base``).  The local projects' own requirements declared the same way follow,
+    so pip never looks them up either; one from a path outside the checkout is left out."""
+    root = Path(root).resolve()
+    base = Path(base).resolve()
+    out: List[Requirement] = []
+    queue: List[Path] = []
+    sources = declared_sources(pyproject, root)
+    for req in reqs:
+        if req.name in sources:
+            target = sources[req.name]
+            if target is None:
+                req = replace(req, installable=False)
+            else:
+                req = replace(req, direct=_relative_reference(target, base), spec="", installable=True)
+                queue.append(target)
+        out.append(req)
+    have = {r.name for r in out}
+    visited: Set[Path] = set()
+    while queue:
+        target = queue.pop(0)
+        member = target / "pyproject.toml"
+        if target in visited or not member.is_file():
+            continue
+        visited.add(target)
+        member_reqs, _python = parse_pyproject(member, rel_posix(member, root), env)
+        member_sources = declared_sources(member, root)
+        for req in member_reqs:
+            dest = member_sources.get(req.name)
+            if req.name in have or dest is None:
+                continue
+            have.add(req.name)
+            out.append(replace(req, direct=_relative_reference(dest, base), spec="", installable=True))
+            queue.append(dest)
+    return out
+
+
 def parse_pipfile(path: Path, source: str = "Pipfile", env: Optional[Dict[str, str]] = None
                   ) -> Tuple[List[Requirement], Optional[str]]:
     data = _toml_load(path)
@@ -924,6 +1111,8 @@ def collect_dependencies(project_root: Path, app_dir: str = ".", *, env: Optiona
                     continue
                 seen_files.add(rel)
                 reqs, python = parser(p, rel, env)
+                if parser is parse_pyproject:
+                    reqs = with_declared_sources(reqs, p, root, base, env)
                 if reqs or python:
                     info.sources.append(rel)
                 info.requirements.extend(reqs)
@@ -1094,8 +1283,23 @@ def parse_shell_command(text: str, env_defaults: Optional[Dict[str, str]] = None
             return None
         argv.append(expanded)
     env.update(cmd_env)
+    inner = _shell_inner(argv)
+    if inner is not None:
+        nested = parse_shell_command(inner, env)
+        if nested is not None:
+            nested.env = {**cmd_env, **nested.env}
+            nested.workdir = nested.workdir or workdir
+            return nested
     port = port_from_argv(argv)
     return ShellCommand(argv=argv, env={k: v for k, v in cmd_env.items()}, workdir=workdir, port=port)
+
+
+def _shell_inner(argv: Sequence[str]) -> Optional[str]:
+    """The command of ``sh -c "<command>"`` / ``bash -c ...`` (a project's Procfile and Dockerfile:
+    ``sh -c "gunicorn src.api.main:app --worker-class uvicorn.workers.UvicornWorker ..."``), else ``None``."""
+    if len(argv) == 3 and posixpath.basename(argv[0]) in ("sh", "bash") and argv[1] == "-c":
+        return argv[2]
+    return None
 
 
 def port_from_argv(argv: Sequence[str]) -> Optional[int]:
@@ -1127,6 +1331,11 @@ def parse_command_value(value: Any, env_defaults: Optional[Dict[str, str]] = Non
             if expanded is None:
                 return None
             out.append(expanded)
+        inner = _shell_inner(argv)
+        if inner is not None:
+            nested = parse_shell_command(inner, env_defaults)
+            if nested is not None:
+                return nested
         return ShellCommand(argv=out, port=port_from_argv(out))
     if isinstance(value, str):
         return parse_shell_command(value, env_defaults)
@@ -1377,12 +1586,19 @@ def compose_variables(compose_dir: Path) -> Dict[str, str]:
 
 def required_stand_in(name: str) -> str:
     """The sandbox value of a variable the project marks required (``${NAME:?...}``) but leaves to the operator:
-    deterministic per name, so every service of one Compose project gets the same value."""
+    deterministic per name, so every service of one Compose project gets the same value.  A secret of the app's own
+    (a name the strong-secret remedy knows, never a third party's credential) gets 64 hex digits, the strength an
+    app checks before it starts (a signing secret that ``must be set (>= 32 characters)``); a ``_FILE`` variable
+    holds the path of a secret file, never the secret itself."""
     upper = name.upper()
     if upper.endswith("PORT"):
         return "8080"
     if re.search(r"_(?:TIMEOUT|SIZE|COUNT|LIMIT|WORKERS|RETRIES|TTL|SECONDS|MAX|MIN|NUM|INTERVAL)$", upper):
         return "1"
+    from pyspector.verify.start_remedies import _NOT_OURS, _SECRET_NAME
+
+    if _SECRET_NAME.fullmatch(upper) and not _NOT_OURS.search(upper) and not upper.endswith("_FILE"):
+        return hashlib.sha256(("pyspector-stand-in:" + upper).encode("utf-8")).hexdigest()
     return "pyspector"
 
 
@@ -1695,6 +1911,7 @@ _KIND_BY_SCHEME = {
 }
 _DJANGO_ENGINE = re.compile(r"^django\.(?:contrib\.gis\.)?db\.backends\.(\w+)$")
 _DJANGO_KIND = {"sqlite3": "sqlite", "spatialite": "sqlite", "postgresql": "postgres", "postgis": "postgres",
+                "postgresql_psycopg2": "postgres",          # Django's old name of its PostgreSQL backend
                 "mysql": "mysql"}
 
 
@@ -1715,6 +1932,30 @@ def db_from_url(url: str) -> Optional[DbInfo]:
     return DbInfo(kind=kind, detail=scheme, external=True)
 
 
+#: An engine a database variable's own name gives (``DATAGEMS_POSTGRES_HOST``, ``MYSQL_URL``, ``MONGO_URI``).
+_ENV_NAME_KIND = ((re.compile(r"(^|_)(POSTGRES(QL)?|PG|PSQL)(_|$)", re.I), "postgres"),
+                  (re.compile(r"(^|_)(MYSQL|MARIADB)(_|$)", re.I), "mysql"),
+                  (re.compile(r"(^|_)MONGO(DB)?(_|$)", re.I), "mongo"))
+
+
+def _declared_env_kind(name: str, root: Path, base: Path, url_kinds: Set[str]) -> str:
+    """The kind of the database the app reads from variable ``name`` when it declares no driver: the URL its ``.env``
+    example (or committed ``.env``) gives the variable, else the one kind every database URL of the project has, else
+    the kind the variable's name says; ``other`` when nothing tells."""
+    for directory in dict.fromkeys((base, root)):
+        for template in COMPOSE_ENV_TEMPLATES + (".env",):
+            value = parse_dotenv(read_text(directory / template) or "").get(name)
+            info = db_from_url(value) if value else None
+            if info is not None and info.kind not in ("sqlite", "other"):
+                return info.kind
+    if len(url_kinds) == 1:
+        return next(iter(url_kinds))
+    for pattern, kind in _ENV_NAME_KIND:
+        if pattern.search(name):
+            return kind
+    return "other"
+
+
 def detect_databases(project_root: Path, app_dir: str = ".", deps: Optional[DependencyInfo] = None,
                      files: Optional[Sequence[Path]] = None) -> List[DbInfo]:
     """Databases the app uses, from static evidence only.
@@ -1723,7 +1964,12 @@ def detect_databases(project_root: Path, app_dir: str = ".", deps: Optional[Depe
     ``postgresql://...`` -> external), ``sqlite3.connect('file')``, Django ``ENGINE`` strings,
     ``DATABASE_URL``-style environment variables read *without* a default, then (only when nothing else
     was found) compose database services (external) and driver packages (informational, never
-    external).  Non-sqlite results have ``external=True`` (the offline sandbox cannot provide them)."""
+    external).  Non-sqlite results have ``external=True`` (the offline sandbox cannot provide them).
+
+    The project's tests are not the app: a database only a test file reads or names does not make the app need
+    one.  When the app reads its database from a variable and declares no driver, the variable's kind is what the
+    project itself says: the value its ``.env`` example gives it, else the URLs it writes anywhere (its tests'
+    defaults included) when they agree on one kind, else the variable's own name (``..._POSTGRES_HOST``)."""
     root = Path(project_root).resolve()
     base = safe_join(root, app_dir) or root
     found: Dict[Tuple[str, Optional[str]], DbInfo] = {}
@@ -1733,6 +1979,7 @@ def detect_databases(project_root: Path, app_dir: str = ".", deps: Optional[Depe
 
     pyfiles = list(files) if files is not None else iter_python_files(base)
     required_env: List[str] = []
+    url_kinds: Set[str] = set()             # the kinds of every database URL the project writes (tests included)
     for path in pyfiles:
         text = read_text(path)
         if text is None or not _DB_RELEVANT.search(text):
@@ -1740,6 +1987,7 @@ def detect_databases(project_root: Path, app_dir: str = ".", deps: Optional[Depe
         tree = parse_python(path)
         if tree is None:
             continue
+        in_tests = is_test_file(rel_posix(Path(path), root))
         docstrings = _docstring_nodes(tree)
         names = module_level_assignments(tree)
         evaluator = SafeEval(names=names)
@@ -1748,13 +1996,17 @@ def detect_databases(project_root: Path, app_dir: str = ".", deps: Optional[Depe
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
                 if len(node.value) < 400:
                     info = db_from_url(node.value)
-                    if info is not None and not (info.kind == "other" and info.detail in ("redis", "rediss")) \
+                    if info is not None and info.kind not in ("sqlite", "other"):
+                        url_kinds.add(info.kind)
+                    if info is not None and not in_tests and not (info.kind == "other" and info.detail in ("redis", "rediss")) \
                             and (info.kind == "sqlite" or _db_context(node, parents, evaluator)):
                         add(info)
                 em = _DJANGO_ENGINE.match(node.value)
-                if em:
+                if em and em.group(1) != "dummy" and not in_tests:   # Django's dummy backend: no database configured
                     kind = _DJANGO_KIND.get(em.group(1), "other")
                     add(DbInfo(kind=kind, detail="django:" + em.group(1), external=kind != "sqlite"))
+            elif in_tests:
+                continue
             elif isinstance(node, ast.Call):
                 fname = dotted_name(node.func) or ""
                 if fname.endswith("sqlite3.connect") or fname in ("aiosqlite.connect",):
@@ -1781,7 +2033,9 @@ def detect_databases(project_root: Path, app_dir: str = ".", deps: Optional[Depe
                 if kind != "other" or not deps or not deps.has("redis"):
                     add(DbInfo(kind=kind, detail="env:%s" % sorted(set(required_env))[0], external=True))
         else:
-            add(DbInfo(kind="other", detail="env:%s" % sorted(set(required_env))[0], external=True))
+            name = sorted(set(required_env))[0]
+            kind = _declared_env_kind(name, root, base, url_kinds)
+            add(DbInfo(kind=kind, detail="env:%s" % name, external=True))
     if not found:
         for d in {base, root}:
             for cname in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
@@ -1956,6 +2210,59 @@ def module_level_assignments(tree: ast.Module) -> Dict[str, ast.AST]:
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             counts[node.name] = counts.get(node.name, 0) + 2
     return {k: v for k, v in values.items() if counts.get(k) == 1}
+
+
+def _main_guard(test: ast.expr) -> bool:
+    """``__name__ == "__main__"``: the block a module runs as a script, never when it is imported."""
+    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__"
+            and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq) and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "__main__")
+
+
+def _bound_names(node: ast.stmt) -> Iterator[str]:
+    """The names ``node`` itself binds in its scope (not those of the blocks it contains)."""
+    targets: List[ast.AST] = []
+    if isinstance(node, ast.Assign):
+        targets = list(node.targets)
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+        targets = [node.target]
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        targets = [item.optional_vars for item in node.items if item.optional_vars is not None]
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield node.name
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        for alias in node.names:
+            yield alias.asname or alias.name.split(".")[0]
+    for target in targets:
+        for sub in ast.walk(target):
+            if isinstance(sub, ast.Name):
+                yield sub.id
+
+
+def script_only_names(tree: ast.Module) -> Set[str]:
+    """The module-level names ``tree`` binds only inside its ``if __name__ == "__main__":`` block (``app =
+    create_app()`` before ``app.run()``). A launcher imports the module, which never runs that block, so they are
+    not attributes of the imported module: naming one fails with ``has no attribute``."""
+    inside: Set[str] = set()
+    outside: Set[str] = set()
+
+    def walk(body: Sequence[ast.stmt], guarded: bool) -> None:
+        for node in body:
+            (inside if guarded else outside).update(_bound_names(node))
+            if isinstance(node, ast.If):
+                walk(node.body, guarded or _main_guard(node.test))
+                walk(node.orelse, guarded)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                walk(node.body, guarded)
+                walk(getattr(node, "orelse", []) or [], guarded)
+            elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
+                for block in (node.body, node.orelse, node.finalbody):
+                    walk(block, guarded)
+                for handler in node.handlers:
+                    walk(handler.body, guarded)
+
+    walk(tree.body, False)
+    return inside - outside
 
 
 class SafeEval:
@@ -2437,6 +2744,83 @@ class ModuleIndex:
         return (file, ".".join(rest)) if rest else (file, None)
 
 
+def entry_id(candidate: Any) -> str:
+    """An entry candidate's id: its module file and attribute (``api/main.py:app``)."""
+    return "%s:%s" % (candidate.module.rel, candidate.attr)
+
+
+def root_id(key: Any) -> str:
+    """An application object's id as routes record their root (``root_file|root_scope|root_app``)."""
+    return "|".join(str(part) for part in key)
+
+
+_IDENTIFIER = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def launcher_import(index: ModuleIndex, module_path: Path, base: Path) -> Tuple[Optional[str], List[str]]:
+    """The dotted name a generated launcher in ``base`` imports ``module_path`` by (``None``: by its file) and the
+    ``sys.path`` entries it needs, relative to ``base``: the index's roots.  A module that imports relatively is
+    imported as part of its package - from the directory as many levels up as its deepest relative import reaches,
+    further up while that directory is itself a package - so ``from .. import x`` in ``src/pkg/api/main.py``
+    resolves (``pkg.api.main`` from ``src``, not ``main`` from ``src/pkg/api``).  A module of a directory
+    that is no package and that imports its sibling files by their bare names (``app/app.py``: ``from sicherheit
+    import ...``) is imported by its own name with that directory first on the path (``app`` from ``app``)."""
+    paths: List[str] = []
+    for r in index.roots:
+        try:
+            paths.append(posixpath.normpath(Path(os.path.relpath(str(r), str(base))).as_posix()))
+        except ValueError:
+            continue
+    name = index.module_name(module_path)
+    tree = parse_python(Path(module_path))
+    depth = max([node.level for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level]
+                or [0]) if tree is not None else 0
+    if depth:
+        module = Path(module_path).resolve()
+        package_root = module.parent
+        for _ in range(depth):
+            package_root = package_root.parent
+        while (package_root / "__init__.py").is_file() and package_root != index.root:
+            package_root = package_root.parent
+        if package_root == index.root or index.root in package_root.parents:
+            parts = list(module.relative_to(package_root).with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts.pop()
+            if parts and all(_IDENTIFIER.match(p) for p in parts):
+                name = ".".join(parts)
+                rel = posixpath.normpath(Path(os.path.relpath(str(package_root), str(base))).as_posix())
+                if rel not in paths:
+                    paths.insert(0, rel)
+    elif tree is not None:
+        module = Path(module_path).resolve()
+        folder = module.parent
+        if (folder != Path(base).resolve() and not (folder / "__init__.py").is_file()
+                and _imports_a_sibling(tree, folder, module.stem)):
+            # a module whose directory is no package and that imports the other files of that directory by their bare
+            # names runs from that directory, as the projects declare (``gunicorn --chdir app app:app``): with the
+            # directory on sys.path, ``app.app`` cannot be imported, ``app`` being the module itself there (or the
+            # standard library's ``code`` for ``code.api``)
+            name = module.stem
+            rel = posixpath.normpath(Path(os.path.relpath(str(folder), str(base))).as_posix())
+            paths = [rel] + [p for p in paths if p != rel]
+    valid = bool(name and all(_IDENTIFIER.match(p) for p in name.split(".")))
+    return (name if valid else None), paths
+
+
+def _imports_a_sibling(tree: ast.AST, folder: Path, own: str) -> bool:
+    """Whether ``tree`` imports a module of ``folder`` (a file next to it) by its bare name."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            names = [node.module.split(".")[0]]
+        else:
+            continue
+        if any(n != own and (folder / (n + ".py")).is_file() for n in names):
+            return True
+    return False
+
+
 def _defines_name(path: Path, name: str) -> bool:
     tree = parse_python(Path(path))
     if tree is None:
@@ -2748,6 +3132,14 @@ def substitute_path_params(template: str, values: Dict[str, str], syntax: str = 
     return out
 
 
+def route_pattern(template: str, syntax: str = "flask") -> str:
+    """``template`` with every path parameter written ``{name}``: the route as a report names it."""
+    out = template
+    for param in parse_path_params(template, syntax):
+        out = out.replace(param.token, "{%s}" % param.name, 1)
+    return out
+
+
 def choose_method(methods: Sequence[str], variant: str) -> str:
     """The HTTP method to use for ``variant`` among a route's ``methods``: body variants prefer
     POST > PUT > PATCH > DELETE; others prefer GET > POST > ...; falls back to the first method."""
@@ -2871,7 +3263,8 @@ def assemble_request(route: Any, *, tainted_name: str, variant: str, value: str,
 
     spec = RequestSpec(method=method, path=path, query=query, headers=headers, cookies=cookies,
                        encoding=variant if variant in ("query", "form", "json", "multipart", "path", "header",
-                                                       "cookie", "body") else "query")
+                                                       "cookie", "body") else "query",
+                       route=route_pattern(route.path, path_syntax))
     if variant == "body":
         spec.body = value
         headers.setdefault("Content-Type", "text/plain")

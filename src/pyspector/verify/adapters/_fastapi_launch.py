@@ -69,10 +69,14 @@ _NO_VALUE = object()
 
 def _annotated_args(factory, required):
     """Arguments built from the parameters' annotations (``create_app(settings: Settings)`` -> ``Settings()``,
-    which reads its values from the environment), or ``None`` when one cannot be built."""
+    which reads its values from the environment), or ``None`` when a parameter is not annotated with a class.  When a
+    declared class cannot be built, what its constructor raised is raised: the app's own error, which a start remedy
+    can act on (a missing setting), where a conventional config name would only fail on the wrong type."""
     args = []
     for param in required:
         kind = param.annotation
+        if kind is param.empty:
+            return None                   # not annotated: a conventional config name may be what it takes
         if isinstance(kind, str):
             try:
                 kind = eval(kind, dict(getattr(factory, "__globals__", {})))  # noqa: S307 - the app's own annotation
@@ -84,9 +88,10 @@ def _annotated_args(factory, required):
                 if not found:
                     return None
                 kind = found[0]
-        if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple):
+        if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple, object) \
+                or getattr(kind, "__module__", None) == "typing":     # typing.Any is a class since Python 3.11
             return None
-        built = _NO_VALUE
+        built, error = _NO_VALUE, None
         for maker in [kind] + [getattr(kind, n, None) for n in ("resolve", "from_env", "from_environ", "load",
                                                                   "default", "defaults", "create", "get")]:
             if not callable(maker):
@@ -94,10 +99,11 @@ def _annotated_args(factory, required):
             try:
                 built = maker()
                 break
-            except Exception:  # noqa: BLE001 - this constructor needs arguments: try the next one
+            except Exception as exc:  # noqa: BLE001 - this constructor needs arguments: try the next one
+                error = error or exc
                 continue
         if built is _NO_VALUE:
-            return None
+            raise error if error is not None else TypeError("%s cannot be built" % kind.__name__)
         args.append(built)
     return args
 
@@ -110,19 +116,38 @@ def _call_factory(factory):
                     if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
         if not required:
             raise
-        last = first
         built = _annotated_args(factory, required)
         if built is not None:
-            try:
-                return _build(factory, *built)
-            except Exception as inner:  # noqa: BLE001 - try the conventional config names
-                last = inner
+            return _build(factory, *built)       # the objects its annotations declare: its own error, if any, stands
+        last = first
         for value in ("development", "default", "production", "testing"):
             try:
                 return _build(factory, *([value] + [None] * (len(required) - 1)))
             except Exception as inner:  # noqa: BLE001 - try the next conventional config name
                 last = inner
         raise last
+
+
+def _init_schema(app, module):
+    """The project's own schema initialisation, set by a start remedy when the app answered that a table of its own
+    does not exist (``PYSPECTOR_INIT_DB=<module>:<function>``; an empty module is the app's): called once, in the
+    app's context when it has one.  A failure is reported and the server still starts."""
+    spec = os.environ.get("PYSPECTOR_INIT_DB", "")
+    if not spec:
+        return
+    name, _, func_name = spec.partition(":")
+    try:
+        owner = module if not name or name == getattr(module, "__name__", None) else importlib.import_module(name)
+        func = getattr(owner, func_name)
+        context = getattr(app, "app_context", None)
+        if callable(context):
+            with context():
+                func()
+        else:
+            func()
+        sys.stderr.write("pyspector-launch: ran %s\\n" % spec)
+    except Exception as exc:  # noqa: BLE001 - the server starts all the same and answers what it can
+        sys.stderr.write("pyspector-launch: %s failed: %s: %s\\n" % (spec, type(exc).__name__, exc))
 
 
 def _load():
@@ -146,6 +171,7 @@ def _load():
         app.debug = False
     except Exception:  # noqa: BLE001 - plain ASGI callables have no debug flag
         pass
+    _init_schema(app, module)
     return app
 
 

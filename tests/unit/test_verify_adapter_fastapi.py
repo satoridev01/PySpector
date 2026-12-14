@@ -382,6 +382,32 @@ def test_subclassed_app_object_and_get_application_factory(tmp_path: Path):
     assert app.health_path == "/ready"
 
 
+def test_an_app_built_only_under_the_main_guard_is_launched_through_its_factory(tmp_path: Path):
+    write(tmp_path, "requirements.txt", "fastapi\nuvicorn\n")
+    write(tmp_path, "service.py", """
+        from fastapi import FastAPI
+
+
+        def create_app() -> FastAPI:
+            app = FastAPI()
+
+            @app.get("/health")
+            def health():
+                return {"ok": True}
+
+            return app
+
+
+        if __name__ == "__main__":
+            import uvicorn
+
+            app = create_app()
+            uvicorn.run(app, host="0.0.0.0", port=8080)
+    """)
+    app = discover(tmp_path)
+    assert app.entrypoint == "service:create_app()"      # importing service.py never binds ``app``
+
+
 def test_function_returning_starlette_app_directly(tmp_path: Path):
     write(tmp_path, "requirements.txt", "starlette\nuvicorn\n")
     write(tmp_path, "main.py", """
@@ -1060,6 +1086,28 @@ def test_native_uvicorn_command_serves_package_app(tmp_path: Path):
     assert got["/health"][0] == 200
     assert got["/api/v1/tools/ping?host=a"][0] == 200 and got["/tools/ping?host=a"][0] == 200
     assert got["/admin/run"][0] == 405                              # POST-only: the route exists at the discovered path
+
+
+def test_generated_launcher_serves_an_app_module_that_imports_relatively(tmp_path: Path):
+    # the layout of two projects of the online run: backend/src/main.py imports its package relatively
+    write(tmp_path, "backend/requirements.txt", "fastapi\nuvicorn\n")
+    write(tmp_path, "backend/src/__init__.py", "")
+    write(tmp_path, "backend/src/config.py", "settings = {'name': 'x'}\n")
+    write(tmp_path, "backend/src/main.py", """
+        from fastapi import FastAPI
+
+        from .config import settings
+
+        app = FastAPI()
+
+
+        @app.get("/health")
+        def health():
+            return settings
+        """)
+    app = discover(tmp_path)
+    got = _serve(tmp_path, app.launch, ["/health"])
+    assert got["/health"] == (200, '{"name":"x"}')
 
 
 def test_generated_launcher_serves_starlette_tables(tmp_path: Path):

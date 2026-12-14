@@ -81,13 +81,22 @@ _GENERIC_METHODS: Dict[str, Tuple[str, ...]] = {
     "UpdateAPIView": ("put", "patch"), "ListCreateAPIView": ("get", "post"),
     "RetrieveUpdateAPIView": ("get", "put", "patch"), "RetrieveDestroyAPIView": ("get", "delete"),
     "RetrieveUpdateDestroyAPIView": ("get", "put", "patch", "delete"),
+    # the logins of Django apps: django.contrib.auth's form view and simplejwt's token view (run43-30d's Django apps
+    # had no login route while their urls.py routed ``auth_views.LoginView.as_view()``, ``TokenObtainPairView``)
+    "LoginView": ("get", "post"), "TokenObtainPairView": ("post",),
 }
 _VIEWSET_ACTIONS: Dict[str, Tuple[str, ...]] = {
     "ModelViewSet": _STD_ACTIONS, "ReadOnlyModelViewSet": ("list", "retrieve"),
     "ListModelMixin": ("list",), "CreateModelMixin": ("create",), "RetrieveModelMixin": ("retrieve",),
     "UpdateModelMixin": ("update", "partial_update"), "DestroyModelMixin": ("destroy",),
 }
-_EXTERNAL_VIEW_PREFIXES = ("django.views.generic", "rest_framework.")
+_EXTERNAL_VIEW_PREFIXES = ("django.views.generic", "rest_framework.", "django.contrib.auth.views.",
+                           "rest_framework_simplejwt.views.")
+#: an external URLconf ``include()``-d by the project -> the view classes it routes, by path (Django's account views:
+#: ``path("accounts/", include("django.contrib.auth.urls"))`` serves the login at ``accounts/login/``)
+_EXTERNAL_URLCONFS: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
+    "django.contrib.auth.urls": (("login/", "django.contrib.auth.views.LoginView", "login"),),
+}
 #: framework hook -> the HTTP methods / viewset actions on whose behalf the framework calls it (others: all)
 _HOOK_SCOPE: Dict[str, Set[str]] = {
     "perform_create": {"create", "post"}, "perform_update": {"update", "partial_update", "put", "patch"},
@@ -680,7 +689,12 @@ class DjangoModel:
             file = self.symbols.index.file_for_module(arg.value)
             target_mod = self.symbols.module(file) if file is not None else None
             if target_mod is None:
-                return                                          # external app URLconf (admin, auth, third party)
+                # an external app URLconf (admin, auth, third party): the routes of the ones known here
+                for piece, origin, url_name in _EXTERNAL_URLCONFS.get(arg.value, ()):
+                    self._external_view_route(origin, full + piece, DecoratorEffects(),
+                                              {"via": "include", "url_name": url_name, "namespace": ns or None,
+                                               "urlconf": ctx.urlconf}, ctx)
+                return
         elif isinstance(arg, (ast.Name, ast.Attribute)):
             if isinstance(arg, ast.Attribute) and arg.attr == "urls":
                 self._expand_urls_attr(emod, arg, full, ns, ctx)

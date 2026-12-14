@@ -137,3 +137,87 @@ def test_cancellation_stops_fix_tests_before_copy_or_build(tree, tmp_path):
     with pytest.raises(VerificationCancelled):
         executor.run(["python", "-m", "pytest"], tree, {}, 30)
     assert not any(call[0] in ("build", "run") for call in cli.calls)
+
+
+def test_the_test_image_context_holds_the_files_the_launch_generates(tmp_path, fake_image):
+    """The test image's Dockerfile installed /app/pyspector_requirements.txt, the adapter's requirements for a
+    pyproject.toml dependency list, which the test build context lacked."""
+    root = tmp_path / "svc"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('[project]\nname = "svc"\nversion = "0.1"\n'
+                                         'dependencies = ["fastapi", "uvicorn", "httpx"]\n')
+    (root / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+    DockerCommandExecutor(cli=FakeCLI()).run(["python", "-m", "compileall", "-q", "-f", "main.py"], root, {}, 5)
+    assert fake_image["launch"].requirements_files == ["pyspector_requirements.txt"]
+    assert "pyspector_requirements.txt" in fake_image["app_files"]
+
+
+def test_the_test_image_keeps_the_declared_runtime_and_walks_its_alternatives(tmp_path, monkeypatch):
+    """A project declares debian:12-slim plus python3 packages: without the packages the test image had no
+    interpreter ("python -c import sys did not complete"); a runtime that does not install falls back to the
+    alternative the project declares, as the app's own start does."""
+    from pyspector.verify.sandbox.base import LaunchSpec, StartError
+
+    declared = LaunchSpec(command=["python", "app.py"], base_image="debian:12-slim", base_package_tool="apt-get",
+                          base_packages=["python3", "python3-venv", "python3-pip"], runtime_source="Dockerfile:1",
+                          runtime_alternatives=[{"image": "python:3.11-slim", "python": "3.11", "source": "Dockerfile:7",
+                                                 "kind": "dockerfile"}])
+    monkeypatch.setattr(DockerCommandExecutor, "_launch", lambda self, tree: __import__("dataclasses").replace(
+        declared, command=["python", "-c", "pass"]))
+    tried = []
+
+    def ensure(cli, context, launch, limits, run_id, events=None):
+        tried.append((launch.base_image, list(launch.base_packages)))
+        if launch.base_image == "debian:12-slim":
+            raise StartError("dependency-install-failed", 'process "python -c import sys" did not complete')
+        return image_module.ImageInfo("pyspector-verify:test", "h", launch.base_image, True)
+
+    monkeypatch.setattr(image_module, "ensure_project_image", ensure)
+    tree = tmp_path / "box"
+    tree.mkdir()
+    (tree / "app.py").write_text("x = 1\n")
+    res = DockerCommandExecutor(cli=FakeCLI()).run(["python", "-c", "pass"], tree, {}, 5)
+    assert res.returncode == 0
+    assert tried[0] == ("debian:12-slim", ["python3", "python3-venv", "python3-pip"])     # the packages stay
+    assert tried[1][0] == "python:3.11-slim"                                               # then the alternative
+
+
+def test_the_test_image_never_runs_the_apps_setup(tmp_path, monkeypatch):
+    # the build-time migrate that seeds the app ran in the test image without the app's environment, failed, and
+    # each of one project's five fix proofs stopped at "a modified file does not compile"
+    from types import SimpleNamespace
+
+    from pyspector.verify.adapters import detect as detect_module
+    from pyspector.verify.adapters import depinfer, environment
+    from pyspector.verify.sandbox.base import LaunchSpec
+
+    migrate = ["python", "manage.py", "migrate", "--noinput", "--run-syncdb", "--settings=pyspector_build_settings"]
+    launch = LaunchSpec(command=["python", "manage.py", "runserver"], env={"DJANGO_SECRET_KEY": "x"},
+                        setup_commands=[migrate], requirements_files=["requirements.txt"])
+    adapter = SimpleNamespace(discover=lambda tree, detection: SimpleNamespace(launch=launch))
+    monkeypatch.setattr(detect_module, "detect_framework", lambda tree: (adapter, None))
+    monkeypatch.setattr(depinfer, "augment_app_dependencies", lambda app, tree: None)
+    monkeypatch.setattr(environment, "apply_declared_environment", lambda app, tree: None)
+    scoped = DockerCommandExecutor()._launch(tmp_path)
+    assert scoped.setup_commands == [] and scoped.requirements_files == ["requirements.txt"]
+
+
+def test_a_scoped_test_launch_keeps_every_runtime_field(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from pyspector.verify.adapters import detect as detect_module
+    from pyspector.verify.adapters import depinfer, environment
+    from pyspector.verify.sandbox.base import LaunchSpec
+
+    launch = LaunchSpec(command=["python", "app.py"], base_image="debian:12-slim", base_package_tool="apt-get",
+                        base_packages=["python3"], system_packages=["libpq5"], env={"SECRET": "x"},
+                        runtime_alternatives=[{"image": "python:3.11-slim"}])
+    adapter = SimpleNamespace(discover=lambda tree, detection: SimpleNamespace(launch=launch))
+    monkeypatch.setattr(detect_module, "detect_framework", lambda tree: (adapter, None))
+    monkeypatch.setattr(depinfer, "augment_app_dependencies", lambda app, tree: None)
+    monkeypatch.setattr(environment, "apply_declared_environment", lambda app, tree: None)
+    scoped = DockerCommandExecutor()._launch(tmp_path)
+    assert scoped.command == ["python", "-c", "pass"] and scoped.env == {} and scoped.services == []
+    assert (scoped.base_image, scoped.base_package_tool, scoped.base_packages, scoped.system_packages) == (
+        "debian:12-slim", "apt-get", ["python3"], ["libpq5"])
+    assert scoped.runtime_alternatives == [{"image": "python:3.11-slim"}]

@@ -1,0 +1,98 @@
+"""The ``redos`` family verifier: which match calls it can read the pattern of, which it refuses before starting an
+app, and its timing oracle (the attack against a same-length control)."""
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from pyspector.findings.model import ArgumentInfo, FindingDescriptor, Location, SinkInfo
+from pyspector.verify.families.base import EvalContext
+from pyspector.verify.families.redos import VERIFIER, resolve_pattern
+from pyspector.verify.models import ControlSpec, ExploitPlan, OracleSpec, RequestSpec, SinkTarget
+from pyspector.verify.sandbox.base import HttpResult
+
+SOURCE = textwrap.dedent('''
+    import re
+
+    EMAIL = re.compile(r"^([a-zA-Z0-9_.-]+)*@example\\.com$", re.I)
+    NAME = re.compile(prefix + "x")
+
+
+    def check(email, text, name):
+        EMAIL.match(email)
+        re.search(r"(\\d+)+x", text)
+        re.sub(r"(a|aa)+$", "", text)
+        NAME.match(name)
+        re.match(r"^[a-z]+@[a-z]+\\.com$", email)
+''')
+
+
+def line(fragment: str) -> int:
+    return next(i for i, text in enumerate(SOURCE.splitlines(), 1) if fragment in text)
+
+
+def test_a_module_level_compiled_pattern_is_read_with_its_flags():
+    import re
+    assert resolve_pattern(SOURCE, line("EMAIL.match"), "EMAIL.match") == (
+        r"^([a-zA-Z0-9_.-]+)*@example\.com$", re.I, "match")
+
+
+def test_the_pattern_literal_of_a_module_function_is_read():
+    assert resolve_pattern(SOURCE, line("re.search"), "re.search") == (r"(\d+)+x", 0, "search")
+    assert resolve_pattern(SOURCE, line("re.sub"), "re.sub") == (r"(a|aa)+$", 0, "sub")
+
+
+def test_a_pattern_built_at_run_time_is_not_read():
+    assert resolve_pattern(SOURCE, line("NAME.match"), "NAME.match") is None
+
+
+def descriptor(fragment: str, call: str) -> FindingDescriptor:
+    n = line(fragment)
+    return FindingDescriptor(
+        finding_id="pys1-" + "c" * 16, fingerprint="f" * 40, rule_id="REDOS001", family="redos",
+        sink_family="regex", classification="causal",
+        sink=SinkInfo(call=call, location=Location(file="app.py", line=n), argument=ArgumentInfo(index=0)),
+        verifier="redos", file_path="app.py", line_number=n, code=SOURCE.splitlines()[n - 1].strip(),
+        flow_shape="direct", request_encoding="query")
+
+
+@pytest.fixture()
+def root(tmp_path: Path) -> Path:
+    (tmp_path / "app.py").write_text(SOURCE)
+    return tmp_path
+
+
+def test_only_readable_patterns_that_can_backtrack_are_planned(root):
+    assert VERIFIER.static_refusal(descriptor("EMAIL.match", "EMAIL.match"), root) is None
+    assert VERIFIER.static_refusal(descriptor("re.search", "re.search"), root) is None
+    assert "cannot backtrack" in VERIFIER.static_refusal(descriptor("re.match(r\"^[a-z]", "re.match"), root)
+    assert "not a constant" in VERIFIER.static_refusal(descriptor("NAME.match", "NAME.match"), root)
+
+
+def evaluate(elapsed: float, control: bool = False, status: int = 200, error: str = ""):
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="redos", verifier="redos", framework="flask",
+                       sink=SinkTarget(sink_id="s", file="app.py", line=1, call="EMAIL.match"),
+                       request=RequestSpec(), oracle=OracleSpec(kind="backtracking-time", params={"min_effect_s": 1.0}))
+    response = HttpResult(status=status, elapsed_s=elapsed, error=error or None)
+    spec = ControlSpec(name="negative", kind="negative", request=RequestSpec()) if control else None
+    return VERIFIER.evaluate(EvalContext(plan=plan, responses=[response], run=None, control=spec))
+
+
+def test_seconds_of_matching_are_the_effect_and_a_quick_control_is_not():
+    assert evaluate(2.4).effect_observed
+    assert not evaluate(0.03, control=True).effect_observed
+    assert evaluate(1.4, control=True).effect_observed           # a slow control fails the plan
+
+
+def test_a_request_the_app_never_answered_in_time_counts_as_the_effect():
+    out = evaluate(15.0, status=0, error="timeout: timed out")
+    assert out.effect_observed and "timeout" in out.evidence.detail
+
+
+def test_no_response_is_no_effect():
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="redos", verifier="redos", framework="flask",
+                       sink=SinkTarget(sink_id="s", file="app.py", line=1, call="x"), request=RequestSpec(),
+                       oracle=OracleSpec(kind="backtracking-time", params={}))
+    assert not VERIFIER.evaluate(EvalContext(plan=plan, responses=[], run=None)).effect_observed

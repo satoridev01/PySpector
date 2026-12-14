@@ -157,8 +157,8 @@ def test_order_by_allowlist_is_derived_from_the_model_and_proven(order_app, tmp_
     proposal = FixEngine().propose(root, d["order"], verification)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     added = "\n".join(l for l in proposal.diff.splitlines() if l.startswith("+"))
-    assert 'Entry.objects.order_by(_pys_allowed_field(sort, ("id", "rowid", "title"), True))' in added
-    assert "def _pys_allowed_field(" in added and "model Entry" in " ".join(proposal.notes)
+    assert 'Entry.objects.order_by(_allowed_field(sort, ("id", "rowid", "title"), True))' in added
+    assert "def _allowed_field(" in added and "model Entry" in " ".join(proposal.notes)
     assert_proven(prove(root, d["order"], engine, verification, proposal, tmp_path_factory.mktemp("w")), proposal)
 
 
@@ -168,7 +168,7 @@ def test_values_list_allowlist_is_derived_from_the_model_and_proven(order_app, t
     proposal = FixEngine().propose(root, d["values"], verification)
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
     added = "\n".join(l for l in proposal.diff.splitlines() if l.startswith("+"))
-    assert 'Entry.objects.values_list(_pys_allowed_field(field, ("id", "rowid", "title")))' in added
+    assert 'Entry.objects.values_list(_allowed_field(field, ("id", "rowid", "title")))' in added
     assert_proven(prove(root, d["values"], engine, verification, proposal, tmp_path_factory.mktemp("w")), proposal)
 
 
@@ -260,8 +260,8 @@ def test_real_scanner_findings_are_fixed(tmp_path):
     assert [d.sink.call for d in found] == ["Entry.objects.order_by", "Entry.objects.values_list"]
     proposals = [FixEngine().propose(root, d, None) for d in found]
     assert all(isinstance(p, FixProposal) and p.operator == OPERATOR for p in proposals), proposals
-    assert '_pys_allowed_field(sort, ("id", "rowid", "title"), True)' in proposals[0].diff
-    assert '_pys_allowed_field(field, ("id", "rowid", "title"))' in proposals[1].diff
+    assert '_allowed_field(sort, ("id", "rowid", "title"), True)' in proposals[0].diff
+    assert '_allowed_field(field, ("id", "rowid", "title"))' in proposals[1].diff
 
     root = tmp_path / "scan" / "fix_orm_raw"
     shutil.copytree(FIXTURES / "fix_orm_raw", root)

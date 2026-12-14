@@ -112,6 +112,19 @@ def _result(kind: str, params: dict, data=None, stdout="", controls=()):
         reproduction=Reproduction(requests=[request], stdout=stdout), controls=list(controls))
 
 
+def test_the_report_names_the_route_a_path_payload_was_sent_to():
+    request = RequestSpec(path="/api/story//tmp/c/pys7e3005ddc4eabb21_secret", encoding="path",
+                          route="/api/story/{story_id}")
+    result = VerificationResult(
+        finding_id="f", outcome="verified", plan=plan("canary-file", {"tokens": ["pys7e3005ddc4eabb21"],
+                                                                     "canary_dir": "/tmp/c"}, request),
+        oracle=OracleEvidence(kind="canary-file", observed=True, detail="seen", data={}),
+        reproduction=Reproduction(requests=[request], stdout=""))
+    shown = result.to_report_fields()["exploitation"]["plan"]
+    assert shown["path"] == "/api/story/<canary-dir>/pys7e3005ddc4eabb21_secret"
+    assert shown["route"] == "/api/story/{story_id}"
+
+
 def test_observed_effects_are_spelled_out_per_oracle():
     canary = _result("canary-file", {"tokens": ["pysT"], "marker_path": "/canary/pysT_cmd.txt"})
     assert P.observed_effect(canary, "pysT uid=10001(app)\n") == (
@@ -230,11 +243,15 @@ def test_a_value_is_replaced_only_where_the_request_carries_the_input():
 # the optional public reference (Satori's callback collaborator)
 # --------------------------------------------------------------------------------------------
 
+CB_TOKEN = "0123456789abcdef0123456789abcdef"
+CB_HOST = CB_TOKEN + ".callback.satori.ci"
+
+
 class _Response:
     def __init__(self, status=200, body=b""):
         self.status, self._body = status, body
 
-    def read(self):
+    def read(self, *_size):
         return self._body
 
     def __enter__(self):
@@ -247,42 +264,51 @@ class _Response:
 def test_only_the_satori_callback_service_is_ever_configured(monkeypatch):
     monkeypatch.delenv("PYSPECTOR_VERIFY_CALLBACK_URL", raising=False)
     assert P.callback_host() is None
-    for bad in ("http://abc123.callback.satori.ci", "https://evil.example/", "https://abc.callback.satori.ci.evil"):
+    for bad in ("http://%s" % CB_HOST, "https://evil.example/", "https://%s.evil" % CB_HOST,
+                "https://abc123.callback.satori.ci", "https://%s/path" % CB_HOST):
         monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", bad)
         assert P.callback_host() is None, bad
-    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://abc123.callback.satori.ci")
-    assert P.callback_host() == "abc123.callback.satori.ci"
+    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://%s" % CB_HOST)
+    assert P.callback_host() == CB_HOST
 
 
-def test_a_verified_hit_is_mirrored_and_confirmed(monkeypatch):
-    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://abc123.callback.satori.ci")
-    monkeypatch.setenv("SATORI_TOKEN", "secret")
+def test_a_verified_hit_is_mirrored_to_the_payloads_callback_and_confirmed_by_its_canary():
+    """As JSSpector's relay: the request goes to the registered host the payload named, from the verifier's machine,
+    with the metadata Satori keeps; the registered token's canary in the answer confirms the callback recorded it."""
     sent = []
 
     def opener(request):
-        sent.append((request.full_url, dict(request.header_items())))
-        return _Response(200)
+        sent.append((request.full_url, {k.lower(): v for k, v in request.header_items()}))
+        return _Response(200, ("SATORI_CANARY_%s\n" % CB_TOKEN).encode())
 
-    def poll(request):
-        sent.append((request.full_url, dict(request.header_items())))
-        return _Response(200, b'{"items": ["CANARY pysT"]}')
+    out = P.relay_public_callback({"path": "/cb/pysT", "method": "POST", "user_agent": "python-requests/2.32"},
+                                  "pysT", CB_HOST, opener=opener)
+    assert out == {"url": "https://%s/cb/pysT" % CB_HOST, "relayed": True, "confirmed": True,
+                   "what": "the hit was mirrored to"}
+    url, headers = sent[0]
+    assert url == "https://%s/cb/pysT" % CB_HOST
+    assert headers["x-satori-callback-relay"] == "isolated-target"
+    assert headers["x-satori-original-method"] == "POST" and headers["user-agent"] == "python-requests/2.32"
+    # the deployed service spells it ``CANARY <token>``
+    deployed = P.relay_public_callback({"path": "/cb/pysT"}, "pysT", CB_HOST,
+                                       opener=lambda _r: _Response(200, ("CANARY %s\n" % CB_TOKEN).encode()))
+    assert deployed["confirmed"] is True
+    # an answer without the registered canary (an expired token answers 404) is not a confirmation
+    unconfirmed = P.relay_public_callback({"path": "/cb/pysT"}, "pysT", CB_HOST,
+                                          opener=lambda _r: _Response(200, b"unknown or expired token"))
+    assert unconfirmed["relayed"] is True and unconfirmed["confirmed"] is False
+    # a hit that does not carry the token, or a host that is not Satori's callback service, is never relayed
+    assert P.relay_public_callback({"path": "/cb/other"}, "pysT", CB_HOST, opener=opener) is None
+    assert P.relay_public_callback({"path": "/cb/pysT"}, "pysT", "oracle", opener=opener) is None
+    assert len(sent) == 1
 
-    out = P.relay_public_callback({"path": "/cb/pysT", "method": "GET", "user_agent": "Python-urllib"}, "pysT",
-                                  opener=opener, poll=poll)
-    assert out == {"url": "https://abc123.callback.satori.ci/cb/pysT", "relayed": True, "confirmed": True}
-    assert sent[1][0] == "https://api-v2.satori.ci/callbacks/abc123" and sent[1][1]["Authorization"] == "Bearer secret"
-    # a hit that does not carry the token is never relayed
-    assert P.relay_public_callback({"path": "/cb/other"}, "pysT", opener=opener, poll=poll) is None
 
-
-def test_a_relay_failure_is_reported_not_raised(monkeypatch):
-    monkeypatch.setenv("PYSPECTOR_VERIFY_CALLBACK_URL", "https://abc123.callback.satori.ci")
-
+def test_a_relay_failure_is_reported_not_raised():
     def broken(_request):
         raise OSError("network down")
 
-    out = P.relay_public_callback({"path": "/cb/pysT"}, "pysT", opener=broken)
-    assert out["relayed"] is False and out["error"] == "OSError"
+    out = P.relay_public_callback({"path": "/cb/pysT"}, "pysT", CB_HOST, opener=broken)
+    assert out["relayed"] is False and out["confirmed"] is False and out["error"] == "OSError"
 
 
 # --------------------------------------------------------------------------------------------
@@ -307,6 +333,9 @@ def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
                            "documented_usage": {"value": "7*7", "source": "templates/calc.html:1", "status": 200}}
     poc = result.to_report_fields()["poc"]
     assert "1193359" in poc["stdout"] and len(poc["stdout"]) < len(poc["stdout_full"])
+    # the demonstration leads the output: Satori keeps only the start of the evidence text
+    assert poc["stdout"].startswith("== demonstration: the same slot evaluates id ==\nuid=10001(app) gid=10001(app)\n"
+                                    "== HTTP response to the exploit request ==\nHTTP/1.1 200 OK")
     for needle in ("Payload: the form field", "Observed: the response contains 1193359",
                    "Negative control (the same request with a benign value): HTTP 200; no effect",
                    "Demonstration (the same slot evaluates id): uid=10001(app) gid=10001(app)",
@@ -363,3 +392,81 @@ def test_an_out_of_band_effect_leads_the_poc_output():
     in_band = _observed(_result("response-contains", {"tokens": ["pysT"], "product": 12, "operands": [3, 4]},
                                 stdout="HTTP/1.1 200 OK\r\n\r\n12"))
     assert in_band.to_report_fields()["poc"]["stdout"].startswith("HTTP/1.1 200 OK")   # the effect is the response
+
+
+# --------------------------------------------------------------------------------------------
+# a published proof names neither the sandbox's oracle nor its application (as JSSpector's)
+# --------------------------------------------------------------------------------------------
+
+def _argv(command: str):
+    """What ``curl`` would receive from ``command`` in a shell where the reader set ``TARGET_HOST``."""
+    import os
+    import subprocess
+
+    done = subprocess.run(["bash", "-c", command.replace("curl ", "printf '%s\\n' ", 1)], capture_output=True,
+                          text=True, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TARGET_HOST": "victim.example"})
+    assert done.returncode == 0, done.stderr
+    return done.stdout.splitlines()
+
+
+def test_a_published_command_names_target_host_and_callback_host_in_every_quoting_context():
+    request = RequestSpec(method="POST", path="/like", query={"url": ["https://example.com/"]},
+                          form={"next": ["http://%s:9000/r/pysT" % CB_HOST]},
+                          headers={"Origin": "http://app:8000", "X-Note": "it's http://app:8000/z"}, encoding="form")
+    public = P.public_command(request.curl("http://app:8000"), "http://app:8000", [CB_HOST + ":9000"])
+    assert public.startswith('TARGET_HOST="${TARGET_HOST:-127.0.0.1}"; curl ')
+    assert "app:8000" not in public and CB_HOST not in public
+    argv = _argv(public)
+    assert "http://victim.example:8000/like?url=https%3A%2F%2Fexample.com%2F" in argv
+    assert "Origin: http://victim.example:8000" in argv and "X-Note: it's http://victim.example:8000/z" in argv
+    assert "next=http://CALLBACK_HOST/r/pysT" in argv
+    bare = P.public_command(RequestSpec(path="/x").curl("http://app:8000"), "http://app:8000", ["oracle:9000"])
+    assert _argv(bare)[-1] == "http://victim.example:8000/x"
+
+
+def test_published_text_replaces_every_spelling_of_the_private_oracle():
+    text = ("Location 'http://oracle:9000/r/pysT' points at the oracle host oracle:9000; the form field `u` carries "
+            "`http%3A%2F%2Foracle%3A9000%2Fcb%2FpysT`; the app at http://app:8000/x")
+    assert P.public_text(text, "http://app:8000", ["oracle:9000"]) == (
+        "Location 'http://CALLBACK_HOST/r/pysT' points at the oracle host CALLBACK_HOST; the form field `u` carries "
+        "`http%3A%2F%2FCALLBACK_HOST%2Fcb%2FpysT`; the app at http://TARGET_HOST:8000/x")
+    named = "GET /cb/pysT Host: %s:9000 (%s)" % (CB_HOST, CB_HOST)
+    assert P.public_text(named, "", [CB_HOST + ":9000"]) == "GET /cb/pysT Host: CALLBACK_HOST (CALLBACK_HOST)"
+
+
+def test_a_published_redirect_proof_names_placeholders_and_the_satori_callback_that_recorded_it():
+    """An open redirect was published as ``next=http://oracle:9000/r/pys...`` against ``http://app:8000``: addresses
+    that exist only in the sandbox."""
+    from pyspector.verify.models import ProbeObservation
+
+    netloc = CB_HOST + ":9000"
+    request = RequestSpec(method="POST", path="/like", form={"next": ["http://%s/r/pysT" % netloc]}, encoding="form")
+    negative = ControlSpec(name="negative", kind="negative",
+                           request=RequestSpec(method="POST", path="/like", form={"next": ["/allowed/pysC"]},
+                                               encoding="form"))
+    result = VerificationResult(
+        finding_id="f", outcome="verified",
+        plan=plan("redirect-location", {"tokens": ["pysT"], "target_netloc": netloc}, request, [negative]),
+        oracle=OracleEvidence(kind="redirect-location", observed=True,
+                              detail="Location 'http://%s/r/pysT' (status 302) points at the oracle host %s"
+                              % (netloc, netloc), data={"location": "http://%s/r/pysT" % netloc, "status": 302}),
+        reproduction=Reproduction(requests=[request], curl=[request.curl("http://app:8000")], target="http://app:8000",
+                                  stdout="HTTP/1.1 302 FOUND\r\nLocation: http://%s/r/pysT\r\n\r\n" % netloc),
+        controls=[ControlResult(name="negative", kind="negative", passed=True, effect_observed=False, status=302,
+                                detail="Location '/allowed/pysC'")],
+        sink_observation=ProbeObservation(sink_id="s", file="app.py", line=3, call="redirect",
+                                          matched_planned_sink=True, carries_canary=True))
+    result.presentation = {"public_callback": {"url": "https://%s/r/pysT" % CB_HOST, "relayed": True, "confirmed": True,
+                                               "what": "the redirect target was opened at"}}
+    poc = result.to_report_fields()["poc"]
+    published = json.dumps({k: v for k, v in poc.items() if k != "public_callback"})
+    assert "oracle:9000" not in published and "//oracle" not in published and "app:8000" not in published
+    assert CB_HOST not in published.replace("External reference: the redirect target was opened at https://%s/r/pysT"
+                                             % CB_HOST, "")
+    assert "Location: http://CALLBACK_HOST/r/pysT" in poc["stdout"]
+    assert poc["command"].startswith('TARGET_HOST="${TARGET_HOST:-127.0.0.1}"; curl ')
+    assert "next=http://CALLBACK_HOST/r/pysT" in _argv(poc["command"])
+    # first, so that a consumer keeping only the start of the evidence (Satori: 500 characters) keeps it
+    assert poc["evidence"].startswith("External reference: the redirect target was opened at https://%s/r/pysT "
+                                      "(recorded by Satori)\n" % CB_HOST)
+    assert poc["public_callback"]["url"] == "https://%s/r/pysT" % CB_HOST

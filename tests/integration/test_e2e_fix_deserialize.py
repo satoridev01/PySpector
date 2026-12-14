@@ -44,8 +44,8 @@ class RebindingEngine(VerificationEngine):
     this test double regenerates the payloads with the verifier's own builders (see the report's ``requests``).
     """
 
-    def _rebind_canaries(self, plan, factory, running):
-        rebound = super()._rebind_canaries(plan, factory, running)
+    def _rebind_canaries(self, plan, factory, running, verifier=None):
+        rebound = super()._rebind_canaries(plan, factory, running, verifier)
         if plan.shape.get("sink_family") not in ("pickle-loads", "pickle-load"):
             return rebound
         params = rebound.oracle.params
@@ -198,7 +198,8 @@ def test_a_legitimate_control_with_another_class_makes_the_fix_regressed(pickle_
     proposal, result = prove(root, descriptor, verification, tmp_path / "work", controls=[control],
                              engine=rebinding_engine(root), operator=OPERATOR)
     assert result.outcome == "regressed", "%s: %s" % (result.outcome, result.reason)
-    assert "controls broke after the fix" in result.reason and "fraction" in result.reason
+    # the app refuses the other class as invalid input (400): the proof holds the fix to the control's status
+    assert "the legitimate control 'fraction' changed HTTP status after the fix (200 to 400)" in result.reason
 
 
 def test_a_pickle_used_as_a_rich_object_is_refused_not_guessed(tmp_path_factory):

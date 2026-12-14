@@ -313,6 +313,230 @@ vulnerable_parameter_index = 0
 is_method = false
 
 [[taint_sink]]
+id = "SK_REDOS001"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.match() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.match"
+vulnerable_parameter_index = 1
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS002"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.search() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.search"
+vulnerable_parameter_index = 1
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS003"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.fullmatch() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.fullmatch"
+vulnerable_parameter_index = 1
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS004"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.findall() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.findall"
+vulnerable_parameter_index = 1
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS005"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.finditer() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.finditer"
+vulnerable_parameter_index = 1
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS006"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.split() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.split"
+vulnerable_parameter_index = 1
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS007"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.sub() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.sub"
+vulnerable_parameter_index = 2
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS008"
+vulnerability_id = "REDOS001"
+description = "Request data matched by re.subn() against a pattern that may backtrack catastrophically (ReDoS)."
+function_call = "re.subn"
+vulnerable_parameter_index = 2
+is_method = false
+
+[[taint_sink]]
+id = "SK_REDOS009"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .match() that may backtrack catastrophically (ReDoS)."
+function_call = "match"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_REDOS010"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .search() that may backtrack catastrophically (ReDoS)."
+function_call = "search"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_REDOS011"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .fullmatch() that may backtrack catastrophically (ReDoS)."
+function_call = "fullmatch"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_REDOS012"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .findall() that may backtrack catastrophically (ReDoS)."
+function_call = "findall"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_REDOS013"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .finditer() that may backtrack catastrophically (ReDoS)."
+function_call = "finditer"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_REDOS014"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .sub() that may backtrack catastrophically (ReDoS)."
+function_call = "sub"
+vulnerable_parameter_index = 1
+is_method = true
+
+[[taint_sink]]
+id = "SK_REDOS015"
+vulnerability_id = "REDOS001"
+description = "Request data matched by a compiled pattern's .subn() that may backtrack catastrophically (ReDoS)."
+function_call = "subn"
+vulnerable_parameter_index = 1
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL001"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .find_one() (a JSON value can be a query operator)."
+function_call = "find_one"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL002"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .find() (a JSON value can be a query operator)."
+function_call = "find"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL003"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .count_documents() (a JSON value can be a query operator)."
+function_call = "count_documents"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL004"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .update_one() (a JSON value can be a query operator)."
+function_call = "update_one"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL005"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .update_many() (a JSON value can be a query operator)."
+function_call = "update_many"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL006"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .delete_one() (a JSON value can be a query operator)."
+function_call = "delete_one"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL007"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .delete_many() (a JSON value can be a query operator)."
+function_call = "delete_many"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL008"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .replace_one() (a JSON value can be a query operator)."
+function_call = "replace_one"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL009"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .find_one_and_update() (a JSON value can be a query operator)."
+function_call = "find_one_and_update"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL010"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .find_one_and_delete() (a JSON value can be a query operator)."
+function_call = "find_one_and_delete"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_NOSQL011"
+vulnerability_id = "NOSQL001"
+description = "Request data in the filter of a MongoDB collection .find_one_and_replace() (a JSON value can be a query operator)."
+function_call = "find_one_and_replace"
+vulnerable_parameter_index = 0
+is_method = true
+
+[[taint_sink]]
+id = "SK_ZIPSLIP001"
+vulnerability_id = "ZIPSLIP002"
+description = "Uploaded archive extracted with .extractall() without checking its member names (Zip Slip)."
+function_call = "extractall"
+vulnerable_receiver = true
+is_method = true
+
+[[taint_sink]]
+id = "SK_ZIPSLIP002"
+vulnerability_id = "ZIPSLIP002"
+description = "Uploaded archive extracted with .extract() without checking its member names (Zip Slip)."
+function_call = "extract"
+vulnerable_receiver = true
+is_method = true
+
+[[taint_sink]]
 id = "SK001B"
 vulnerability_id = "PY102"
 description = "User-controlled command string passed to asyncio create_subprocess_shell()."
@@ -788,6 +1012,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL passed to httpx async client — SSRF risk."
 function_call = "httpx.AsyncClient.get"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -796,6 +1021,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL passed to httpx async client — SSRF risk."
 function_call = "httpx.AsyncClient.post"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -804,6 +1030,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL passed to aiohttp ClientSession.get() — SSRF risk."
 function_call = "aiohttp.ClientSession.get"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -812,6 +1039,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL passed to aiohttp ClientSession.post() — SSRF risk."
 function_call = "aiohttp.ClientSession.post"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -887,6 +1115,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in httpx.stream() — SSRF: attacker can redirect to internal services or file:// URIs."
 function_call = "httpx.stream"
 vulnerable_parameter_index = 1
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -895,6 +1124,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in httpx.get() — SSRF risk."
 function_call = "httpx.get"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -903,6 +1133,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in httpx.post() — SSRF risk."
 function_call = "httpx.post"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -911,6 +1142,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in httpx.request() — SSRF risk."
 function_call = "httpx.request"
 vulnerable_parameter_index = 1
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -919,6 +1151,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in requests.get() — SSRF risk."
 function_call = "requests.get"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -927,6 +1160,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in requests.post() — SSRF risk."
 function_call = "requests.post"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -935,6 +1169,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in requests.request() — SSRF risk."
 function_call = "requests.request"
 vulnerable_parameter_index = 1
+parameter_name = "url"
 is_method = false
 
 [[taint_sink]]
@@ -943,6 +1178,7 @@ vulnerability_id = "SSRF_001"
 description = "User-controlled URL in urllib.request.urlopen() — SSRF risk."
 function_call = "urllib.request.urlopen"
 vulnerable_parameter_index = 0
+parameter_name = "url"
 is_method = false
 
 # LOG741 taint sinks — only fire when tainted data reaches a logging call.
@@ -2581,7 +2817,7 @@ description = "JWT signature verification disabled — tokens accepted without c
 severity = "High"
 confidence = "High"
 remediation = "Never set verify_signature=False or algorithms=['none'] in jwt.decode(). Without signature verification, any attacker can forge arbitrary JWT claims (user ID, role, expiry). Always verify the signature with the correct key and algorithm."
-pattern = "verify_signature[\"']?\\s*:\\s*False|[\"']none[\"']\\s*.*algorithm|algorithms\\s*=\\s*\\[[\"']none[\"']"
+pattern = "verify_signature[\"']?\\s*:\\s*False|[\"']none[\"']\\s*.*algorithm|algorithms\\s*=\\s*\\[[\"']none[\"']|get_unverified_claims\\s*\\("
 file_pattern = "*.py"
 exclude_pattern = "^\\s*#"
 cwe = "CWE-345"
@@ -2610,6 +2846,33 @@ remediation = "Never resolve external entities for untrusted XML: use defusedxml
 # No pattern - triggered by the taint engine (XML parser sinks SK_XXE*); severity above XXE001 so the taint finding
 # keeps its identity when both describe the same line (CWE-611).
 cwe = "CWE-611"
+
+[[rule]]
+id = "ZIPSLIP002"
+description = "An uploaded archive extracted without checking its member names — a member named ../../x is written outside the extraction directory (Zip Slip / Tar Slip)."
+severity = "Critical"
+remediation = "Extract with tarfile's filter='data' (Python 3.12+), or check every member: resolve os.path.join(dest, name) and refuse it unless it stays under dest; never extract members with absolute paths or '..' components."
+# No pattern - triggered by the taint engine (receiver sinks SK_ZIPSLIP*); severity above ZIPSLIP001 so the taint
+# finding keeps its identity when both describe the same line (CWE-22).
+cwe = "CWE-22"
+
+[[rule]]
+id = "NOSQL001"
+description = "Request data in a MongoDB query filter — a JSON value can be a query operator ({\"$ne\": ...}) instead of a value (NoSQL injection)."
+severity = "High"
+remediation = "Give each filter value the type the field holds before it reaches the query (str(...), int(...), ObjectId(...)), validate the request body with a typed model, or reject objects whose keys start with $."
+# No pattern - triggered by the taint engine (collection call sinks SK_NOSQL*).
+cwe = "CWE-943"
+
+[[rule]]
+id = "REDOS001"
+description = "Request data matched by a regular expression that can backtrack catastrophically — regular expression denial of service (ReDoS)."
+severity = "Medium"
+remediation = "Rewrite the pattern without a repeat inside a repeat or adjacent unbounded repeats ((a+)+, (\\w+\\s?)*, \\d+\\d+), bound the input length before matching, or match with a linear-time engine."
+# No pattern - triggered by the taint engine (regex sinks SK_REDOS*). Medium until verified: most request data a
+# regular expression matches meets a linear pattern (the verifier refuses those). REGEX870 shares the severity and
+# CWE-1333; on a line both describe, the lower rule id keeps the location (REDOS001, with its taint payload).
+cwe = "CWE-1333"
 
 [[rule]]
 id = "XXE001"

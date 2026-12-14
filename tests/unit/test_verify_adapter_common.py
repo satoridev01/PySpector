@@ -289,6 +289,22 @@ def test_parse_shell_command_variants():
     assert C.parse_shell_command("") is None
 
 
+def test_a_command_run_through_sh_c_is_the_command_it_runs():
+    """A project's Procfile and Dockerfile start ``sh -c "gunicorn src.api.main:app ..."``: read as ``sh``, the
+    declared app was never seen and another FastAPI app of the repository was launched."""
+    line = ('sh -c "gunicorn src.api.main:app --workers ${GUNICORN_WORKERS:-2} --worker-class '
+            'uvicorn.workers.UvicornWorker --bind 0.0.0.0:${PORT:-8000} --forwarded-allow-ips \'*\'"')
+    cmd = C.parse_shell_command(line)
+    assert cmd.argv == ["gunicorn", "src.api.main:app", "--workers", "2", "--worker-class",
+                        "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:{port}", "--forwarded-allow-ips", "*"]
+    assert C.command_kind(cmd.argv) == "gunicorn"
+    exec_form = C.parse_command_value(["sh", "-c", "gunicorn src.api.main:app --bind 0.0.0.0:${PORT:-8000}"])
+    assert exec_form.argv == ["gunicorn", "src.api.main:app", "--bind", "0.0.0.0:{port}"]
+    # a script the parser refuses stays what it was
+    script = C.parse_shell_command('sh -c "gunicorn app:app | tee log"')
+    assert script.argv == ["sh", "-c", "gunicorn app:app | tee log"]
+
+
 def test_parse_procfile_and_dockerfile(tmp_path: Path):
     write(tmp_path, "Procfile", """
         release: python migrate.py
@@ -444,6 +460,17 @@ def test_detect_databases_sqlite_vs_external(tmp_path: Path):
     assert ("postgres", "postgresql", True) in kinds
 
 
+@pytest.mark.parametrize("engine,expected", [
+    ("django.db.backends.postgresql_psycopg2", [("postgres", True)]),
+    ("django.db.backends.dummy", []),                                     # no database
+])
+def test_django_backend_names_the_runs_projects_used(tmp_path: Path, engine: str, expected):
+    write(tmp_path, "settings.py", """
+        DATABASES = {"default": {"ENGINE": "%s", "NAME": "x"}}
+    """ % engine)
+    assert [(d.kind, d.external) for d in C.detect_databases(tmp_path)] == expected
+
+
 def test_detect_databases_external_only_and_none(tmp_path: Path):
     a = tmp_path / "a"
     write(a, "settings.py", """
@@ -565,6 +592,34 @@ def test_safe_eval_names_cycles_and_limits():
     assert e.eval(ast.parse("F", mode="eval").body) is C.UNKNOWN
     deep = "'a'" + " + 'a'" * 200
     assert e.eval(ast.parse(deep, mode="eval").body) is C.UNKNOWN or isinstance(e.eval(ast.parse(deep, mode="eval").body), str)
+
+
+def test_script_only_names_are_those_bound_only_under_the_main_guard():
+    tree = ast.parse(textwrap.dedent("""
+        import sys
+        import tempfile
+
+        from backend import create_app, main
+
+        server = create_app()
+
+
+        if __name__ == "__main__":
+            app = create_app()
+            exit_code = main()
+            with tempfile.TemporaryDirectory() as tmp:
+                scratch = create_app(tmp)
+            if len(sys.argv) > 1:
+                pass
+            else:
+                if sys.argv[0] == "serve":
+                    served = create_app()
+            server.run(host="127.0.0.1", port=5000)
+            sys.exit(exit_code)
+    """))
+    assert C.script_only_names(tree) == {"app", "exit_code", "tmp", "scratch", "served"}
+    plain = ast.parse("app = create_app()\n\nif __name__ == '__main__':\n    app.run(port=5000)\n")
+    assert C.script_only_names(plain) == set()
 
 
 def test_project_consts_follow_imports(tmp_path: Path):
@@ -780,6 +835,84 @@ class _Route:
         self.body_kind, self.extras = body_kind, extras or {}
 
 
+# app modules that import relatively, in the layouts of two projects of the online run (
+# backend/src/main.py; a package below src/; a package in a directory whose name is no identifier)
+@pytest.mark.parametrize("files,app_dir,module,name,path", [
+    ({"backend/requirements.txt": "fastapi\n", "backend/src/__init__.py": "",
+      "backend/src/main.py": "from .config import settings\n"}, "backend", "backend/src/main.py", "src.main", "."),
+    ({"src/ledger/__init__.py": "__version__ = '1'\n", "src/ledger/api/__init__.py": "",
+      "src/ledger/api/main.py": "from .. import __version__, actor, features, geo, telemetry\n"},
+     "src/ledger/api", "src/ledger/api/main.py", "ledger.api.main", "../.."),
+    ({"photo-app/photo_app/app.py": "from .pipeline import process\n"}, ".",
+     "photo-app/photo_app/app.py", "photo_app.app", "photo-app"),
+])
+def test_a_module_that_imports_relatively_is_launched_as_part_of_its_package(tmp_path, files, app_dir, module, name,
+                                                                            path):
+    for rel, text in files.items():
+        write(tmp_path, rel, text)
+    index = C.ModuleIndex(tmp_path, app_dir)
+    got, paths = C.launcher_import(index, tmp_path / module, tmp_path / app_dir)
+    assert got == name and path in paths
+
+
+# app modules of the online run's projects whose directory is no package and that import the other files of that
+# directory by their bare names (app/app.py in two projects, run by ``gunicorn --chdir app app:app``; code/api.py)
+@pytest.mark.parametrize("files,module,name,first", [
+    ({"requirements.txt": "flask\n", "app/app.py": "from sicherheit import login_required\nimport webpush\n",
+      "app/sicherheit.py": "", "app/webpush.py": ""}, "app/app.py", "app", "app"),
+    ({"requirements.txt": "fastapi\n", "code/api.py": "from indexer import build_index\n", "code/indexer.py": ""},
+     "code/api.py", "api", "code"),
+])
+def test_a_module_that_imports_its_sibling_files_by_name_is_launched_from_its_directory(tmp_path, files, module, name,
+                                                                                        first):
+    for rel, text in files.items():
+        write(tmp_path, rel, text)
+    index = C.ModuleIndex(tmp_path, ".")
+    got, paths = C.launcher_import(index, tmp_path / module, tmp_path)
+    assert got == name and paths[0] == first and "." in paths
+
+
+@pytest.mark.parametrize("files", [
+    {"app/__init__.py": "", "app/app.py": "from sicherheit import login_required\n", "app/sicherheit.py": ""},
+    {"app/app.py": "from flask import Flask\napp = Flask(__name__)\n", "app/sicherheit.py": ""},
+])
+def test_a_package_module_or_one_without_sibling_imports_keeps_its_dotted_name(tmp_path, files):
+    for rel, text in files.items():
+        write(tmp_path, rel, text)
+    index = C.ModuleIndex(tmp_path, ".")
+    assert C.launcher_import(index, tmp_path / "app/app.py", tmp_path) == ("app.app", ["."])
+
+
+@pytest.mark.parametrize("folder,stem", [("app", "app"), ("code", "api")])
+def test_the_generated_launcher_imports_such_a_module_and_its_siblings(tmp_path, folder, stem):
+    """``app.app`` failed with "'app' is not a package" once ``app`` was on the path, and ``code.api`` with "'code' is
+    not a package" (the standard library's ``code``)."""
+    import subprocess
+    import sys
+
+    from pyspector.verify.adapters import flask
+
+    write(tmp_path, "%s/%s.py" % (folder, stem),
+          "from helpers import GREETING\n\n\ndef app(environ, start_response):\n    return [GREETING]\n")
+    write(tmp_path, "%s/helpers.py" % folder, "GREETING = b'hello'\n")
+    index = C.ModuleIndex(tmp_path, ".")
+    name, paths = C.launcher_import(index, tmp_path / folder / (stem + ".py"), tmp_path)
+    (tmp_path / flask.LAUNCHER_NAME).write_text(
+        flask.render_launcher(name, "%s/%s.py" % (folder, stem), "app", False, paths))
+    probe = ("import runpy; ns = runpy.run_path(%r, run_name='probe'); app = ns['_load'](); "
+             "print(app.__module__, app(None, None)[0].decode())" % flask.LAUNCHER_NAME)
+    done = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == [stem, "hello"]
+
+
+def test_a_module_without_relative_imports_keeps_its_name_and_path(tmp_path):
+    write(tmp_path, "backend/src/main.py", "from fastapi import FastAPI\napp = FastAPI()\n")
+    index = C.ModuleIndex(tmp_path, "backend")
+    assert C.launcher_import(index, tmp_path / "backend/src/main.py", tmp_path / "backend") == (
+        index.module_name(tmp_path / "backend/src/main.py"), [".", "..", "src"])
+
+
 def test_assemble_request_encodings():
     params = [InputSpec("q", "query", True), InputSpec("opt", "query", False, default="x"),
               InputSpec("sid", "cookie", True), InputSpec("X-Token", "header", False),
@@ -797,6 +930,15 @@ def test_assemble_request_encodings():
     assert j.query == {"q": ["sample"]}
     p = C.assemble_request(route, tainted_name="n", variant="path", value="9", path_syntax="flask")
     assert p.path == "/r/9" and p.encoding == "path"
+    assert q.route == p.route == "/r/{n}"
+
+
+def test_a_request_names_the_route_it_targets_even_when_its_path_carries_the_value():
+    route = _Route("/api/story/{story_id:path}", ["GET"], [InputSpec("story_id", "path", True)])
+    r = C.assemble_request(route, tainted_name="story_id", variant="path", value="/tmp/c/pys7e3005ddc4eabb21_secret",
+                           path_syntax="starlette")
+    assert r.path == "/api/story//tmp/c/pys7e3005ddc4eabb21_secret"
+    assert r.route == "/api/story/{story_id}"
 
 
 def test_assemble_request_form_multipart_header_cookie_body():
@@ -826,3 +968,35 @@ def test_assemble_request_no_body_on_get():
     route = _Route("/g", ["GET"], [InputSpec("q", "query", True), InputSpec("j", "json", True)], "json")
     spec = C.assemble_request(route, tainted_name="q", variant="query", value="V", path_syntax="flask")
     assert spec.method == "GET" and spec.json is None and spec.body is None and spec.form is None
+
+
+def _kinds(root, files=None):
+    return [(d.kind, d.detail) for d in C.detect_databases(root, files=files)]
+
+
+def test_a_database_only_the_tests_use_does_not_make_the_app_need_one(tmp_path: Path):
+    write(tmp_path, "app/main.py", "x = 1\n")
+    write(tmp_path, "tests/conftest.py", 'import os\nPG_URL = os.environ.get("SHOP_TEST_DATABASE_URL")\n')
+    write(tmp_path, "tests/test_db.py", 'ENGINE = create_engine("postgresql://test:test@localhost/test")\n')
+    files = sorted(tmp_path.rglob("*.py"))                 # adapters hand their tests over too
+    assert _kinds(tmp_path, files) == []
+
+
+def test_the_kind_of_a_variable_without_a_driver_is_the_one_the_project_declares(tmp_path: Path):
+    reads = 'import os\nengine = create_engine(os.environ["DATABASE_URL"])\n'
+    example = tmp_path / "example"
+    write(example, "app.py", reads)
+    write(example, ".env.example", "DATABASE_URL=postgresql://app:app@db:5432/app\nDEBUG=1\n")
+    assert _kinds(example) == [("postgres", "env:DATABASE_URL")]
+    tested = tmp_path / "tested"
+    write(tested, "app.py", reads)
+    write(tested, "tests/test_app.py", 'URL = "mysql+pymysql://test:test@localhost/shop"\n')
+    assert _kinds(tested, sorted(tested.rglob("*.py"))) == [("mysql", "env:DATABASE_URL")]
+    named = tmp_path / "named"
+    write(named, "api.py", 'import os\nhost = os.getenv("ACME_POSTGRES_HOST")\n')
+    assert _kinds(named) == [("postgres", "env:ACME_POSTGRES_HOST")]
+    unsure = tmp_path / "unsure"
+    write(unsure, "app.py", reads)
+    write(unsure, "tests/test_a.py", 'A = "postgresql://a@x/a"\n')
+    write(unsure, "tests/test_b.py", 'B = "mysql://b@x/b"\n')
+    assert _kinds(unsure, sorted(unsure.rglob("*.py"))) == [("other", "env:DATABASE_URL")]

@@ -41,6 +41,7 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
     EvalContext,
@@ -140,7 +141,7 @@ def analyze_log_context(descriptor: FindingDescriptor, source_text: Optional[str
         lc.style = "direct" if descriptor.flow_shape == "direct" else "unknown"
         return lc
     try:
-        tree = ast.parse(source_text)
+        tree = parse_source(source_text)
     except (SyntaxError, ValueError):
         return lc
     lc.log_files = static_log_files(tree)

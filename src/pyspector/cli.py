@@ -307,7 +307,9 @@ def get_python_file_asts(
             records.append(_AstRecord(py_file, display_path, skipped=True))
             continue
         try:
-            content = py_file.read_text(encoding="utf-8")
+            # utf-8-sig: a leading byte order mark is no part of the source, as Python reads it (12126 files
+            # of run43-30d's repositories could not be parsed for one)
+            content = py_file.read_text(encoding="utf-8-sig")
         except Exception as e:
             records.append(_AstRecord(py_file, display_path, problem=describe_problem(e)))
             continue
@@ -765,6 +767,9 @@ def _build_verify_config(
               help="Enable or disable the rotating contact message shown below the "
                    "banner (--msg=True / --msg=False). The setting persists across "
                    "future runs until changed again, so it only needs to be set once.")
+@click.option('--json', 'json_only', is_flag=True, default=False,
+              help="Write only the JSON report to stdout (as -f json, without the banner or messages), for "
+                   "tools that read the output.")
 @click.option('--verify', 'verify_mode', is_flag=False, flag_value='strict', default=None,
               type=click.Choice(list(_VERIFY_MODES), case_sensitive=False), metavar='[strict|lenient]',
               help="Verify findings by exploiting them in an isolated sandbox. Bare --verify means "
@@ -828,6 +833,7 @@ def run_scan_command(
     show_stats:       bool,
     debug:            bool,
     show_msg:         Optional[bool],
+    json_only:        bool,
     verify_mode:      Optional[str],
     fix:              bool,
     runtime:          Optional[str],
@@ -856,8 +862,11 @@ def run_scan_command(
     exit_code = 0
 
 
-    _print_banner()
-    handle_msg_flag(show_msg)
+    if json_only:
+        report_format = "json"               # stdout carries the report alone: the reader parses all of it
+    else:
+        _print_banner()
+        handle_msg_flag(show_msg)
 
     # --- Wizard Mode ---
     if wizard:
@@ -1526,3 +1535,14 @@ from .evolve.cli import recipes  # noqa: E402
 
 cli.add_command(online_command,    name="online")
 cli.add_command(recipes,           name="recipes")
+
+# --- the attack surface and the meaning of rules and findings (additive registrations) ---
+from .inspect_cli import explain_command, routes_command  # noqa: E402
+
+cli.add_command(routes_command,    name="routes")
+cli.add_command(explain_command,   name="explain")
+
+# --- evolution measured on real findings (additive registration) ---
+from .evolve.evolve_cli import evolve  # noqa: E402
+
+cli.add_command(evolve,            name="evolve")

@@ -80,6 +80,35 @@ def test_a_parser_bound_once_in_the_module_is_hardened_where_it_is_built():
     assert "PARSER = etree.XMLParser(%s)" % HARD in out and "etree.parse(data, PARSER)" in out
 
 
+def _propose(source: str, call: str, needle: Optional[str] = None):
+    from pyspector.fix.engine import FixEngine
+
+    holder = scratch_dir()
+    (holder / "app.py").write_text(source, encoding="utf-8")
+    return FixEngine().propose(holder, make(source, call, needle, family="xxe"))
+
+
+def test_a_parser_bound_on_an_earlier_line_passes_the_engines_target_check():
+    """A CTF box: "parser = etree.XMLParser(resolve_entities=True, no_network=False, load_dtd=True)" then
+    "etree.fromstring(request.data, parser)": the operator edited the parser line but reported the parse call, and
+    FixEngine refused "the edit did not change the targeted code"."""
+    from pyspector.fix.engine import FixProposal
+
+    source = ("from flask import Flask, request\nfrom lxml import etree\n\napp = Flask(__name__)\n\n\n"
+              "@app.route('/import', methods=['POST'])\ndef import_schedule():\n"
+              "    parser = etree.XMLParser(resolve_entities=True, no_network=False, load_dtd=True)\n"
+              "    tree = etree.fromstring(request.data, parser)\n    return tree.tag\n")
+    proposal = _propose(source, "etree.fromstring")
+    assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
+    changed = [l for l in proposal.diff.splitlines() if l.startswith(("+", "-")) and not l.startswith(("+++", "---"))]
+    assert changed == ["-    parser = etree.XMLParser(resolve_entities=True, no_network=False, load_dtd=True)",
+                       "+    parser = etree.XMLParser(%s)" % HARD]
+    # the module-level bound parser goes through the engine's checks too
+    bound = ("from lxml import etree\n\nPARSER = etree.XMLParser(load_dtd=True)\n\n\ndef load(data):\n"
+             "    return etree.parse(data, PARSER)\n")
+    assert isinstance(_propose(bound, "etree.parse"), FixProposal)
+
+
 def test_refusals():
     assert "nothing to harden" in refusal(SAX.replace("    parser.setFeature(feature_external_ges, True)\n", ""),
                                           "parseString", "parseString(data")

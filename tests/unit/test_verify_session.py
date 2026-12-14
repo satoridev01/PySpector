@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import HttpResult
 from pyspector.verify.session import Session, apply, capture, is_auth_challenge
@@ -62,6 +64,70 @@ def test_the_engine_logs_in_and_replays_the_request_when_the_route_wants_a_sessi
     assert plan.controls[0].request.headers["Authorization"].startswith("Bearer ")
 
 
+def test_a_replayed_plan_sends_the_session_its_own_setup_mints_not_the_recorded_one():
+    """A fix proof replayed the exploit with the verification sandbox's JWT, which the new sandbox refused, so "the
+    original exploit did not reproduce on the vulnerable tree"."""
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.models import ControlSpec, ExploitPlan, SinkTarget
+
+    def app_issuing(token):
+        class App:
+            def request(self, spec):
+                if spec.path == "/login":
+                    return response(200, {"token": token})
+                return response(200 if spec.headers.get("Authorization") == "Bearer " + token else 401, {})
+        return App()
+
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="ssrf", verifier="ssrf", framework="fastapi",
+                       sink=SinkTarget(sink_id="s", file="a.py", line=1, call="httpx.get"),
+                       request=RequestSpec(method="POST", path="/api/extract", headers={"X-Trace": "1"}),
+                       controls=[ControlSpec(name="negative", kind="negative",
+                                             request=RequestSpec(method="POST", path="/api/extract"))],
+                       setup=[RequestSpec(method="POST", path="/login")])
+    engine = VerificationEngine(Path("."))
+    engine._carry_session(plan, engine._run_setup(plan.setup, app_issuing("verification-sandbox-token")))
+    assert plan.session == {"headers": ["Authorization"]}
+    stored = ExploitPlan.from_dict(plan.to_dict())                # what the fix proof replays, in another sandbox
+    assert stored.session == {"headers": ["Authorization"]}
+    replay = app_issuing("replay-sandbox-token")
+    engine._drop_carried_session(stored)
+    engine._carry_session(stored, engine._run_setup(stored.setup, replay))
+    assert replay.request(stored.request).status == 200 and replay.request(stored.controls[0].request).status == 200
+    assert stored.request.headers["X-Trace"] == "1"
+
+
+def test_a_value_the_request_sets_itself_is_never_taken_for_a_session_credential():
+    from types import SimpleNamespace
+
+    from pyspector.verify.engine import VerificationEngine
+
+    plan = SimpleNamespace(request=RequestSpec(path="/x", headers={"Authorization": "Basic payload"},
+                                               cookies={"theme": "x"}), controls=[])
+    VerificationEngine._carry_session(plan, Session(cookies={"sid": "s1", "theme": "y"},
+                                                    headers={"Authorization": "Bearer t", "Host": "localhost:8000",
+                                                             "X-Requested-With": "1"}))
+    assert plan.session == {"cookies": ["sid"]}
+    assert plan.request.headers["Authorization"] == "Basic payload"
+    VerificationEngine._drop_carried_session(plan)
+    assert plan.request.cookies == {"theme": "x"} and plan.request.headers["Authorization"] == "Basic payload"
+
+
+def test_what_the_app_answered_to_each_sign_in_request_is_kept():
+    from pyspector.verify.engine import VerificationEngine
+
+    class App:
+        def request(self, spec):
+            if spec.path == "/register":
+                return response(201, {"id": 1})
+            return response(401, {"detail": "Not authenticated"})          # as the run's apps answered
+
+    trace = []
+    steps = [RequestSpec(method="POST", path="/register"), RequestSpec(method="POST", path="/login")]
+    session = VerificationEngine(Path("."))._run_setup(steps, App(), trace)
+    assert not session
+    assert trace == ["POST /register -> 201", 'POST /login -> 401: {"detail": "Not authenticated"}']
+
+
 def test_a_refused_host_is_recognised():
     from pyspector.verify.session import host_refused
 
@@ -85,7 +151,7 @@ def test_the_nearest_route_is_in_the_sink_file_then_in_a_trace_file():
 
 
 def test_a_failing_health_route_falls_back_to_the_root_when_the_server_answers():
-    """psyray/oasis: the health route /admin/ping shells out to ``ping`` (absent in the slim image) and answers 500;
+    """An app's health route /admin/ping shells out to ``ping`` (absent in the slim image) and answers 500;
     the app itself is up, so every finding must not end inconclusive."""
     import json as _json
     from types import SimpleNamespace as NS
@@ -131,7 +197,7 @@ def test_a_test_fixture_app_never_stands_for_findings_outside_its_directory(tmp_
 
 
 def test_the_launchers_build_a_factory_argument_from_its_annotation():
-    """fmmix/sprite_h3: ``create_app(settings: Settings)`` got the string "development" and failed on
+    """A factory ``create_app(settings: Settings)`` got the string "development" and failed on
     ``settings.config_file``; the annotation's class built with no arguments (pydantic settings read the env) works."""
     from pyspector.verify.adapters import _fastapi_launch, flask
 
@@ -150,8 +216,64 @@ def test_the_launchers_build_a_factory_argument_from_its_annotation():
         assert ns["_call_factory"](create_app) == {"config": "config.toml"}, module.__name__
 
 
+def test_a_factory_argument_annotated_any_gets_a_conventional_value_not_an_instance_of_any():
+    """``create_app(config: Any)``: typing.Any is a class since Python 3.11, so the launcher called ``Any()`` and the
+    app never started ("Any cannot be instantiated")."""
+    import typing
+
+    from pyspector.verify.adapters import _fastapi_launch, flask
+
+    def create_app(config):
+        return {"config": config}
+
+    create_app.__annotations__ = {"config": typing.Any}
+
+    for module in (flask, _fastapi_launch):
+        text = module.render_launcher("app", "app.py", "create_app", True, ["."])
+        ns = {"__name__": "pyspector_launch_test", "__file__": "/tmp/pyspector_launch.py"}
+        exec(compile(text, "launcher", "exec"), ns)   # noqa: S102 - our own generated launcher
+        assert ns["_call_factory"](create_app) == {"config": "development"}, module.__name__
+
+
+def test_the_launchers_raise_the_apps_own_error_for_an_argument_its_annotation_declares():
+    """Two apps' ``create_app(settings: Settings)`` was retried with the string "development" and reported ``'str'
+    object has no attribute 'db_path'`` / ``'ledger'``, hiding the error a start remedy could act on: the settings
+    that cannot be built, the database the app cannot open."""
+    import dataclasses
+    import sqlite3
+
+    from pyspector.verify.adapters import _fastapi_launch, flask
+
+    @dataclasses.dataclass
+    class Settings:                       # one app's config.py: fields without defaults
+        roots: dict
+        data_dir: str
+
+    def create_app(settings: Settings):
+        return settings.db_path
+
+    class LedgerSettings:                 # the other's config.py: every field has a default
+        ledger = "/ledger/helios.db"
+
+    def create_ledger_app(settings: LedgerSettings):
+        return sqlite3.connect(settings.ledger)
+
+    create_app.__annotations__ = {"settings": Settings}
+    create_ledger_app.__annotations__ = {"settings": LedgerSettings}
+    for module in (flask, _fastapi_launch):
+        text = module.render_launcher("app", "app.py", "create_app", True, ["."])
+        ns = {"__name__": "pyspector_launch_test", "__file__": "/tmp/pyspector_launch.py"}
+        exec(compile(text, "launcher", "exec"), ns)   # noqa: S102 - our own generated launcher
+        with pytest.raises(TypeError, match="'roots' and 'data_dir'"):
+            ns["_call_factory"](create_app)
+        with pytest.raises(sqlite3.OperationalError, match="unable to open database file"):
+            ns["_call_factory"](create_ledger_app)
+        # a parameter without an annotation still gets the conventional config names
+        assert ns["_call_factory"](lambda config_name: {"development": "dev"}[config_name]) == "dev"
+
+
 def test_a_legitimate_control_refused_as_invalid_input_does_not_block_the_proof():
-    """inferlinkdev/valtron-core: the SSRF callback carried the run's token from the planned sink and the negative
+    """The SSRF callback carried the run's token from the planned sink and the negative
     control was clean, but the legitimate sample URL got 400 - uninformative, not a contradiction."""
     from pyspector.verify.models import ControlResult, VerificationResult
 
@@ -178,6 +300,108 @@ def test_launches_sharing_a_dependency_set_that_timed_out_are_not_rebuilt():
     c = LaunchSpec(command=["python", "a.py"], requirements_files=["requirements.txt"],
                    install_commands=[["pip", "install", "torch"]])
     assert _deps_key(a) == _deps_key(b) and _deps_key(a) != _deps_key(c)
+
+
+@pytest.mark.parametrize("body", [
+    '{"detail":"forbidden host"}', '{"detail":"localhost only"}', '{"error":"unknown host"}',
+    '{"detail":"Unexpected Host header."}', '{"detail":"Lokaler Dienst: ungültiger Host."}',
+    '{"detail":"Chỉ cho phép localhost"}', '{"error":"Host non consentito","success":false}', '{"detail":"Hôte refusé."}',
+    '{"detail":"requests must target the loopback runtime address"}', '{"error":"仅允许SSH回环访问"}',
+    "Refused: Fantasy GM only serves this machine. Open it at http://localhost:8000",
+])
+def test_a_refusal_naming_the_host_in_any_wording_is_a_host_refusal(body):
+    """The answers of run43-30d's local tools, which serve only ``localhost`` (68 repositories)."""
+    from pyspector.verify.session import host_refused
+
+    assert host_refused(403, body.encode())
+    assert not host_refused(403, b'{"detail":"Insufficient permissions"}')
+    assert not host_refused(401, body.encode())                         # a login challenge is not about the host
+
+
+@pytest.mark.parametrize("body", [
+    '{"detail":"Request origin is not allowed"}', '{"code":"origin_not_allowed"}',
+    '{"detail":"Neplatný požadavek (cross-origin)"}',
+    '{"error":{"code":"cross_site","message":"Запрос с чужого сайта отклонён"}}',
+    '{"code":"origin_invalid","message":"请求来源不受信任"}',
+    '{"detail":"Configuration endpoints are restricted to local origins."}',
+])
+def test_a_request_refused_for_not_coming_from_the_apps_own_pages_is_recognised(body):
+    from pyspector.verify.session import origin_refused
+
+    assert origin_refused(403, body.encode())
+    assert not origin_refused(403, b'{"detail":"Not authenticated"}') and not origin_refused(200, body.encode())
+
+
+def test_the_apps_own_origin_is_kept_with_a_stored_plan_never_taken_for_a_credential():
+    from types import SimpleNamespace
+
+    from pyspector.verify.engine import VerificationEngine
+
+    plan = SimpleNamespace(request=RequestSpec(method="POST", path="/api/settings"), controls=[], session=None)
+    page = Session(headers={"Host": "localhost:8000", "Origin": "http://localhost:8000",
+                            "Referer": "http://localhost:8000/"})
+    VerificationEngine._carry_session(plan, page)
+    assert plan.request.headers["Origin"] == "http://localhost:8000"
+    assert not plan.session                     # a replay keeps them: they are the app's address, not a login
+    VerificationEngine._drop_carried_session(plan)
+    assert plan.request.headers["Referer"] == "http://localhost:8000/"
+
+
+def test_the_apps_own_address_is_no_login_so_the_engine_still_signs_in():
+    """After a same-origin retry the session holds Host, Origin and Referer: a route that wants a login must still get
+    the sandbox-only sign-in."""
+    from pyspector.verify.engine import _signed_in
+
+    assert not _signed_in(Session(headers={"Host": "localhost:8000", "Origin": "http://localhost:8000",
+                                           "Referer": "http://localhost:8000/", "X-Requested-With": "1"}))
+    assert _signed_in(Session(headers={"Authorization": "Bearer t"})) and _signed_in(Session(cookies={"sid": "s"}))
+    assert not _signed_in(None) and not _signed_in(Session())
+
+
+def test_a_sign_in_step_the_app_fails_on_records_the_exception_it_logged():
+    from pyspector.verify.engine import VerificationEngine
+
+    class App:
+        def request(self, spec):
+            return response(500, {"detail": "Internal Server Error"})
+
+        def logs(self):
+            return ('INFO: started\nTraceback (most recent call last):\n  File "/app/api/auth.py", line 40, in register\n'
+                    "sqlite3.OperationalError: no such table: users\n")
+
+    trace = []
+    VerificationEngine(Path("."))._run_setup([RequestSpec(method="POST", path="/api/v1/auth/register")], App(), trace)
+    assert trace == ['POST /api/v1/auth/register -> 500: {"detail": "Internal Server Error"} '
+                     "[app: sqlite3.OperationalError: no such table: users]"]
+
+
+def test_a_sign_in_step_refused_for_its_origin_is_sent_again_as_the_apps_own_page():
+    """Two apps: the exploit's GET passed the origin check (it only guards changes) and answered 401; the register
+    and login POSTs were then refused with "request origin rejected"."""
+    from pyspector.verify.engine import VerificationEngine
+
+    own = "http://localhost:8000"
+
+    class App:
+        base_url = "http://app:8000"
+
+        def request(self, spec):
+            if spec.headers.get("Origin") != own:
+                return response(403, {"detail": "request origin rejected"})
+            if spec.path == "/api/v1/auth/login":
+                return response(200, {"access_token": "abcdefghijklmnop"})
+            return response(201, {"id": 1})
+
+        def logs(self):
+            return ""
+
+    trace = []
+    steps = [RequestSpec(method="POST", path="/api/v1/auth/register", json={"u": "x"}),
+             RequestSpec(method="POST", path="/api/v1/auth/login", json={"u": "x"})]
+    session = VerificationEngine(Path("."))._run_setup(steps, App(), trace)
+    assert session.headers["Authorization"] == "Bearer abcdefghijklmnop"
+    assert session.headers["Origin"] == own and session.headers["Host"] == "localhost:8000"
+    assert trace == ["POST /api/v1/auth/register -> 201", "POST /api/v1/auth/login -> 200"]
 
 
 def test_any_421_is_a_host_refusal():

@@ -13,9 +13,11 @@ and decorators for driveable findings. Nodes without positions (operators, ``arg
 from __future__ import annotations
 
 import ast
+import io
 import json
+import tokenize
 import warnings
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 class AstEncoder(json.JSONEncoder):
@@ -75,6 +77,73 @@ def encode_node(node: ast.AST) -> str:
     return json.dumps(node, cls=AstEncoder)
 
 
+# ── Parsing source written for a newer Python ────────────────────────────────
+
+#: what a parser before Python 3.14 says of PEP 758's ``except A, B:``
+UNPARENTHESIZED_EXCEPT = "multiple exception types must be parenthesized"
+_OPEN = ("(", "[", "{")
+_CLOSE = (")", "]", "}")
+
+
+def parenthesize_except_lists(source: str) -> str:
+    """``source`` with each ``except A, B:`` written ``except (A, B):`` - the same handler (PEP 758, Python 3.14
+    drops the parentheses when there is no ``as``) for a parser that still requires them.  Only the parentheses are
+    added, so every line keeps its number; ``source`` comes back unchanged when it does not tokenize."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return source
+    inserts: List[Tuple[Tuple[int, int], str]] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if tok.type != tokenize.NAME or tok.string != "except":
+            continue
+        depth, first, last, comma, alias = 0, None, None, False, False
+        while i < n:
+            t = tokens[i]
+            if t.type == tokenize.NEWLINE or (depth == 0 and t.type == tokenize.OP and t.string == ":"):
+                break
+            if t.type not in (tokenize.NL, tokenize.COMMENT):
+                if t.type == tokenize.OP and t.string in _OPEN:
+                    depth += 1
+                elif t.type == tokenize.OP and t.string in _CLOSE:
+                    depth -= 1
+                elif depth == 0 and t.type == tokenize.OP and t.string == ",":
+                    comma = True
+                elif depth == 0 and t.type == tokenize.NAME and t.string == "as":
+                    alias = True
+                first = first or t
+                last = t
+            i += 1
+        ends_clause = i < n and tokens[i].type == tokenize.OP and tokens[i].string == ":"
+        if comma and not alias and ends_clause and first is not None and last is not None and first.string != "*":
+            inserts.append((first.start, "("))
+            inserts.append((last.end, ")"))
+    if not inserts:
+        return source
+    lines = io.StringIO(source).readlines()
+    for (row, col), text in sorted(inserts, reverse=True):
+        lines[row - 1] = lines[row - 1][:col] + text + lines[row - 1][col:]
+    return "".join(lines)
+
+
+def parse_source(source: Any, filename: str = "<unknown>", **kwargs: Any) -> ast.Module:
+    """:func:`ast.parse`, which also reads a file written for Python 3.14 whose only syntax this interpreter lacks
+    is PEP 758's unparenthesized ``except`` list (10318 files of run43-30d's repositories could not be parsed for
+    it): it is parsed as the equivalent ``except (A, B):``.  Any other syntax error is raised as it is."""
+    try:
+        return ast.parse(source, filename=filename, **kwargs)
+    except SyntaxError as exc:
+        if not isinstance(source, str) or exc.msg != UNPARENTHESIZED_EXCEPT:
+            raise
+        fixed = parenthesize_except_lists(source)
+        if fixed == source:
+            raise
+        return ast.parse(fixed, filename=filename, **kwargs)
+
+
 # ── Parse + encode as one unit of work ───────────────────────────────────────
 
 # What went wrong with one file: (kind, message, line number). `kind` is one of
@@ -106,7 +175,7 @@ def parse_and_encode(path: str, content: str, warnings_as_errors: bool = False) 
         # treat it the same way so the result does not depend on the interpreter version
         warnings.filterwarnings("error" if warnings_as_errors else "ignore", message="invalid escape sequence",
                                 category=DeprecationWarning)
-        tree = ast.parse(content, filename=path)
+        tree = parse_source(content, filename=path)
     return json.dumps(tree, cls=AstEncoder)
 
 

@@ -3,7 +3,8 @@
 Three images, all built through the ``docker build`` CLI from generated Dockerfiles:
 
 * ``pyspector-verify:<hash>`` - the scrubbed project copy (``/app``, root-owned, world-readable) on
-  ``python:<major.minor>-slim`` with the dependencies installed.  Dependency installs and the
+  the base image the project declares (else ``python:<major.minor>-slim``), with the system packages
+  its container definition installs and the dependencies installed.  Dependency installs and the
   project's setup commands run **only at build time** (network allowed); the image is cached by a
   content hash of the Dockerfile plus the project tree.
 * ``pyspector-oracle:<hash>`` - stdlib-only oracle service + HTTP driver (``/oracle``), cached.
@@ -38,8 +39,8 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence
 
 from pyspector.telemetry import EventLog, NullEventLog
-from pyspector.verify.sandbox.base import (ALLOWED_SYSTEM_PACKAGES, LaunchSpec, StartError, VerificationCancelled,
-                                           safe_relative, tail_text)
+from pyspector.verify.sandbox.base import (ALLOWED_SYSTEM_PACKAGES, SYSTEM_PACKAGE_NAME, LaunchSpec, StartError,
+                                           VerificationCancelled, mountable, safe_relative, tail_text)
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.network import DockerCLI, DockerError, label_args
 
@@ -187,12 +188,49 @@ def _suffix(rel: str) -> str:
     return "" if rel == "." else "/" + rel
 
 
+def write_launch_files(app_dir: Path, launch: LaunchSpec) -> None:
+    """The files the launch generates (``extra_files``: an adapter's ``pyspector_requirements.txt``, the Django build
+    settings, a copied example configuration), written into a build context's copy of the project: every image that
+    installs the launch's requirements needs them."""
+    for rel, content in (getattr(launch, "extra_files", None) or {}).items():
+        target = Path(app_dir) / safe_relative(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _clean_requirement_files(app_dir, launch)
+
+
+#: what a shell leaves in a requirements file and pip cannot read: UTF-16 text - PowerShell's ``pip freeze >`` or the
+#: lines it appends with ``>>`` (``-\x00r\x00 \x00r\x00e\x00q``, ``n\x00u\x00m\x00p\x00y`` from line 13) - and
+#: byte order marks inside the file (at line 56): "Invalid requirement" stopped the install
+_REQUIREMENT_NOISE = (b"\x00", b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf")
+
+
+def _clean_requirement_files(app_dir: Path, launch: LaunchSpec) -> None:
+    """The launch's requirements files in a build context's copy of the project, without NUL bytes and byte order
+    marks (requirement lines are ASCII; never a byte of UTF-8 text): nothing else changes, the project never."""
+    for rel in getattr(launch, "requirements_files", None) or []:
+        try:
+            path = Path(app_dir) / safe_relative(rel)
+            data = path.read_bytes()
+        except (OSError, ValueError):
+            continue
+        if b"\x00" not in data and b"\xff\xfe" not in data and b"\xfe\xff" not in data \
+                and b"\xef\xbb\xbf" not in data[3:]:
+            continue
+        for noise in _REQUIREMENT_NOISE:
+            data = data.replace(noise, b"")
+        try:
+            path.write_bytes(data.decode("utf-8", errors="replace").encode("utf-8"))
+        except OSError:
+            continue
+
+
 def seeded_dirs(launch: LaunchSpec) -> List[str]:
     """The LaunchSpec's ``seeded_dirs``, normalised; ones Docker's ``--mount`` cannot name are dropped."""
     out: List[str] = []
     for d in launch.seeded_dirs:
         rel = safe_relative(d)
-        if re.match(r"^(?:\.|[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)$", rel) and rel not in out:
+        if mountable(rel) and rel not in out:
             out.append(rel)
     return out
 
@@ -253,7 +291,11 @@ def _requirements_can_be_layered(app_dir: Path, requirements: Sequence[str]) -> 
                 low = line.lower()
                 if (first in ("-e", "--editable") or first.startswith(("-e=", "--editable="))
                         or "file:" in low or re.search(r"(^|\s)\.{0,2}/", line)
-                        or re.search(r"(^|\s)~(?:/|$)", line)):
+                        or re.search(r"(^|\s)~(?:/|$)", line)
+                        # the project itself, ``.`` or ``.[extra]``, as the adapters' pyspector_requirements.txt lists
+                        # it: installed before the project is copied, pip found nothing there ("Directory '.' is not
+                        # installable" in two repositories)
+                        or re.match(r"\.{1,2}(?:\[|$)", first)):
                     return False
                 if any((word.startswith(("/", "~/", "./", "../"))
                         or ("/" in word and "://" not in word)) for word in words):
@@ -285,6 +327,49 @@ def _source_independent_pip_install(argv: Sequence[str]) -> bool:
     return True
 
 
+#: The runtime user, written straight into the account files: any base image with a shell takes it (Debian's
+#: ``useradd`` and Alpine's ``adduser`` differ).
+_USER_STEP = ["sh", "-c", "echo 'pyspector:x:%d:' >> /etc/group && echo 'pyspector:x:%d:%d::/nonexistent:"
+              "/usr/sbin/nologin' >> /etc/passwd" % (APP_UID, APP_UID, APP_UID)]
+#: The interpreter the dependency installs, the app and the sandbox's own steps run: a base image without it cannot
+#: host the app.
+_PYTHON_CHECK = ["python", "-c", "import sys"]
+
+
+_APK_ADD = "apk add --no-cache"
+_APT_INSTALL = "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends"
+
+
+def system_install_commands(launch: LaunchSpec) -> List[List[str]]:
+    """The build commands that install ``launch``'s system packages: those its declared image's definition installs,
+    with that definition's own tool, then the allowlisted ones a start remedy added (apt).
+
+    The declared ones are installed as far as the distribution still has them: a definition written for an older
+    release names packages its successor dropped (``libgl1-mesa-glx`` on bookworm) or a release whose archive is gone
+    (``python:3.9.0-slim-buster``) - its own build fails there too.  The whole list is tried first, then each package
+    alone; one that does not install is left out with a line in the build log.  A remedy's packages must install."""
+    declared = [p for p in dict.fromkeys(launch.base_packages) if SYSTEM_PACKAGE_NAME.match(str(p))]
+    tool = launch.base_package_tool if declared else ""
+    commands: List[List[str]] = []
+    if tool in ("apk", "apt-get"):
+        names = " ".join(declared)
+        install, prepare, clean = ((_APK_ADD, "", "") if tool == "apk" else
+                                   (_APT_INSTALL, "apt-get update -qq; ", "; rm -rf /var/lib/apt/lists/*"))
+        commands.append(["sh", "-c", "%s%s %s || for p in %s; do %s \"$p\" || echo \"pyspector: the declared "
+                         "package $p did not install\"; done%s" % (prepare, install, names, names, install, clean)])
+    remedies = sorted(p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES)
+    if remedies:
+        commands.append(["sh", "-c", "apt-get update -qq && %s %s && rm -rf /var/lib/apt/lists/*"
+                         % (_APT_INSTALL, " ".join(remedies))])
+    return commands
+
+
+def environment_markers(launch: LaunchSpec) -> List[str]:
+    """The build steps that prepare the base image itself (its system packages, the interpreter check), as a failing
+    build names them: a failure there means the dependencies cannot be installed on that image."""
+    return [" ".join(argv) for argv in system_install_commands(launch) + [_PYTHON_CHECK]]
+
+
 def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False,
                       layer_requirements: bool = False) -> str:
     """The project image Dockerfile (deterministic for a given LaunchSpec build section).
@@ -294,16 +379,15 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     workdir = safe_relative(launch.workdir)
     lines = [
         "FROM %s" % base_image,
+        "USER root",              # the build steps install as root, whatever user the declared image ends with
         "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "
         "PIP_ROOT_USER_ACTION=ignore",
-        "RUN groupadd --gid %d pyspector && useradd --uid %d --gid %d --no-create-home "
-        "--home-dir /nonexistent --shell /usr/sbin/nologin pyspector" % (APP_UID, APP_UID, APP_UID),
+        _exec_form(_USER_STEP),
         "WORKDIR /app",
     ]
-    packages = sorted(p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES)
-    if packages:      # compilers etc. for dependencies built from source (an allowlist, never repository data)
-        lines.append(_exec_form(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
-                                 "-y -qq --no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(packages)]))
+    for argv in system_install_commands(launch):
+        lines.append(_exec_form(argv))
+    lines.append(_exec_form(_PYTHON_CHECK))
     cache = _pip_cache_mount(base_image)
     if layer_requirements:
         for req in launch.requirements_files:
@@ -326,9 +410,13 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     if build_probe and launch.setup_commands:
         lines.append("COPY %s/ %s/" % (BUILD_PROBE_CONTEXT, BUILD_PROBE_DIR_IN_IMAGE))
         lines.append("RUN chmod -R a+rX %s" % BUILD_PROBE_DIR_IN_IMAGE)
+    from pyspector.verify.services import setup_environment
+
+    setup_env = ["%s=%s" % item for item in sorted(setup_environment(launch).items())] if launch.setup_commands else []
     for argv in launch.setup_commands:
-        if build_probe:
-            argv = ["env", "PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] + list(argv)
+        assignments = (["PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] if build_probe else []) + setup_env
+        if assignments:
+            argv = ["env"] + assignments + list(argv)
         lines.append(_exec_form(argv))
     lines.append("RUN chmod -R a+rX /app")
     for rel in seeded_dirs(launch):
@@ -492,7 +580,7 @@ def ensure_project_image(
         hashed += "\0" + tree_hash(context_dir / BUILD_PROBE_CONTEXT)
     digest = hashlib.sha256(hashed.encode("utf-8")).hexdigest()
     tag = "%s:%s" % (VERIFY_REPO, digest[:20])
-    markers = [" ".join(a) for a in launch.install_commands]
+    markers = [" ".join(a) for a in launch.install_commands] + environment_markers(launch)
     with image_lock(tag, cancelled=cancelled):
         if image_exists(cli, tag, cancelled):
             events.emit("sandbox.image.cached", tag=tag)
