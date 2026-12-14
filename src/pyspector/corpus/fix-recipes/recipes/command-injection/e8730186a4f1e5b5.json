@@ -1,0 +1,71 @@
+{
+  "applicability": {
+    "class": "command-injection",
+    "flow_shape": "f-string",
+    "framework": "flask",
+    "sink_family": "subprocess",
+    "source_kind": "http-query"
+  },
+  "evidence": {
+    "events": 1,
+    "holdout_positive_passes": 0,
+    "independent_repositories": 1,
+    "negative_passes": 0,
+    "positive_passes": 1
+  },
+  "gates": {
+    "holdout_passed": false,
+    "negative_fixtures": 0,
+    "peer_reviewed": true,
+    "positive_fixtures": 0,
+    "review_sha256": "e8730186a4f1e5b5b979ff5735fa1dbdea6dc70eb0b32440c6d0be62be28d143"
+  },
+  "id": "e8730186a4f1e5b5",
+  "kind": "fix",
+  "maturity": "guidance",
+  "negative_constraints": [
+    "argument-is-sanitized",
+    "authentication-required",
+    "flow-is-container-element",
+    "flow-is-wrapper-call",
+    "flow-shape-unknown",
+    "framework-unknown",
+    "route-unresolved",
+    "shell-metacharacters-already-quoted",
+    "source-is-cli-or-env"
+  ],
+  "operator": "shell-free-argument-execution",
+  "params": {
+    "preserve_os_system_status": true,
+    "reject_leading_dash": true
+  },
+  "preconditions": [
+    "argument-is-sole-dynamic-part",
+    "constant-command-skeleton",
+    "sink-argument-positional",
+    "sink-call-resolved",
+    "source-is-request-driven"
+  ],
+  "proof": [
+    "benign-control-preserved",
+    "existing-tests-pass",
+    "exploit-reproduced-before",
+    "negative-control-preserved",
+    "original-exploit-blocked",
+    "restore-reproduces-exploit",
+    "source-parses"
+  ],
+  "schema_version": 2,
+  "stats": {
+    "attempted": 1,
+    "docker_minutes": 0.0,
+    "duration_s": 0.0,
+    "false_matches": 0,
+    "fix_materialized": 1,
+    "fix_proven": 1,
+    "independent_shapes": 1,
+    "matched": 1,
+    "regressions": 0,
+    "timed_out": 0
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "applicability": {
+    "class": "open-redirect",
+    "flow_shape": "direct",
+    "framework": "flask",
+    "sink_family": "redirect",
+    "source_kind": "http-form"
+  },
+  "evidence": {
+    "events": 11,
+    "holdout_positive_passes": 3,
+    "independent_repositories": 7,
+    "negative_passes": 0,
+    "positive_passes": 11
+  },
+  "gates": {
+    "holdout_passed": true,
+    "negative_fixtures": 1,
+    "peer_reviewed": true,
+    "positive_fixtures": 1,
+    "review_sha256": "11704081ceba9f99c555c552775a4377bccd1ab6f504356fb8b52066b9c0e8a9"
+  },
+  "id": "11704081ceba9f99",
+  "kind": "fix",
+  "maturity": "stable",
+  "negative_constraints": [
+    "authentication-required",
+    "flow-is-container-element",
+    "flow-is-wrapper-call",
+    "flow-shape-unknown",
+    "framework-unknown",
+    "guard-dominates-sink",
+    "route-unresolved",
+    "source-is-cli-or-env",
+    "value-is-allowlisted"
+  ],
+  "operator": "redirect-destination-policy",
+  "params": {
+    "same_origin": true
+  },
+  "preconditions": [
+    "argument-is-directly-tainted",
+    "existing-fallback-in-scope",
+    "sink-argument-positional",
+    "sink-call-resolved",
+    "source-is-request-driven"
+  ],
+  "proof": [
+    "benign-control-preserved",
+    "existing-tests-pass",
+    "exploit-reproduced-before",
+    "negative-control-preserved",
+    "original-exploit-blocked",
+    "restore-reproduces-exploit",
+    "source-parses"
+  ],
+  "schema_version": 2,
+  "stats": {
+    "attempted": 11,
+    "docker_minutes": 0.0,
+    "duration_s": 460.775,
+    "false_matches": 0,
+    "fix_materialized": 11,
+    "fix_proven": 11,
+    "independent_shapes": 3,
+    "matched": 11,
+    "regressions": 0,
+    "timed_out": 0
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "applicability": {
+    "class": "code-injection",
+    "flow_shape": "direct",
+    "framework": "flask",
+    "sink_family": "eval",
+    "source_kind": "http-json"
+  },
+  "evidence": {
+    "events": 1,
+    "holdout_positive_passes": 0,
+    "independent_repositories": 1,
+    "negative_passes": 0,
+    "positive_passes": 1
+  },
+  "gates": {
+    "holdout_passed": false,
+    "negative_fixtures": 0,
+    "peer_reviewed": true,
+    "positive_fixtures": 0,
+    "review_sha256": "811a1483a54213b01447f55d77f8e53a9376703ff69b1d97bae0a3da06852bbb"
+  },
+  "id": "811a1483a54213b0",
+  "kind": "fix",
+  "maturity": "guidance",
+  "negative_constraints": [
+    "argument-is-sanitized",
+    "argument-type-coerced",
+    "authentication-required",
+    "flow-is-container-element",
+    "flow-is-wrapper-call",
+    "flow-shape-unknown",
+    "framework-unknown",
+    "route-unresolved",
+    "source-is-cli-or-env"
+  ],
+  "operator": "safe-parse-instead-of-eval",
+  "params": {
+    "parser": "auto",
+    "strict_types": true
+  },
+  "preconditions": [
+    "argument-is-directly-tainted",
+    "sink-argument-positional",
+    "sink-call-resolved",
+    "source-is-request-driven",
+    "value-type-inferable"
+  ],
+  "proof": [
+    "benign-control-preserved",
+    "existing-tests-pass",
+    "exploit-reproduced-before",
+    "negative-control-preserved",
+    "original-exploit-blocked",
+    "restore-reproduces-exploit",
+    "source-parses"
+  ],
+  "schema_version": 2,
+  "stats": {
+    "attempted": 1,
+    "docker_minutes": 0.0,
+    "duration_s": 0.0,
+    "false_matches": 0,
+    "fix_materialized": 1,
+    "fix_proven": 1,
+    "independent_shapes": 1,
+    "matched": 1,
+    "regressions": 0,
+    "timed_out": 0
+  }
+}
