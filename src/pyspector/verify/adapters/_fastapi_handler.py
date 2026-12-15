@@ -168,6 +168,31 @@ class _State:
     dep_funcs: List[Tuple[ModuleScan, C.FuncInfo, Set[str]]] = field(default_factory=list)
 
 
+#: Methods of a Pydantic model a handler calls on it (``req.model_dump()``): no field of the request.
+_MODEL_METHODS = frozenset({"dict", "json", "copy", "model_dump", "model_dump_json", "model_copy", "model_validate",
+                            "model_fields_set", "model_fields", "model_config", "parse_obj", "schema"})
+
+
+def _read_model(t: "TypeInfo", func: Any, param: str, rel: str) -> "TypeInfo":
+    """``t`` (a class the index cannot see: another package of a monorepo, ``schemas.LoginRequest``) as the request
+    model FastAPI makes of it, when the handler reads fields of ``param`` (``data.login``, ``data.password``): its
+    JSON body with those fields.  FastAPI refuses a form body for a model (422 "Input should be a valid dictionary
+    or object" on the sign-in routes of five repositories of run43-30d, sent as a form for want of the model).  A
+    parameter read only for ``.value`` is an enum; one whose fields are not read stays as it was."""
+    called = {id(n.func) for n in ast.walk(func) if isinstance(n, ast.Call)}       # req.model_dump(): a method
+    fields: List[str] = []
+    for node in ast.walk(func):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == param \
+                and isinstance(node.ctx, ast.Load) and id(node) not in called and not node.attr.startswith("_") \
+                and node.attr not in _MODEL_METHODS and node.attr not in fields:
+            fields.append(node.attr)
+    if not fields or fields == ["value"]:
+        return t
+    model = ModelInfo(name=t.name, file=rel, fields=[FieldInfo(name=f, pyname=f, type=TypeInfo("scalar", hint="str"))
+                                                     for f in fields])
+    return TypeInfo("model", model=model, name=t.name)
+
+
 def _is_annotated(node: Any) -> bool:
     """``Annotated[...]`` (``typing.Annotated`` / ``typing_extensions.Annotated``)."""
     return isinstance(node, ast.Subscript) and (C.dotted_name(node.value) or "").split(".")[-1] == "Annotated"
@@ -549,6 +574,8 @@ class HandlerAnalyzer:
                 else:
                     plain_default = default
             t = self.type_of(t_mod, t_scope, t_node, 0)
+            if marker is None and t.kind == "scalar" and t.name not in _SCALARS and t.name[:1].isupper():
+                t = _read_model(t, fi.node, name, mod.rel)
             if marker is not None and marker.kind in ("Depends", "Security"):
                 dep_mod, dep_scope = (mod, scope) if default is not None and dm is not None else (t_mod, t_scope)
                 st.pending.append((DepRef(mod=dep_mod, scope=dep_scope, node=marker.call, origin="parameter",

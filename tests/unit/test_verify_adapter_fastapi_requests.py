@@ -273,6 +273,42 @@ def test_an_input_of_unknown_origin_goes_in_the_json_body_a_route_declares(tmp_p
     assert ADAPTER.variants(app, route_for(app, "/notify"), d)[0] == "query"          # no body declared: as before
 
 
+def test_a_request_model_the_index_cannot_see_is_the_json_body_whose_fields_the_handler_reads(tmp_path: Path):
+    # as on the online run's sign-in routes: the model lives in another package of the monorepo
+    from pyspector.verify.session import login_steps
+
+    root = tmp_path / "accounts"
+    root.mkdir()
+    (root / "requirements.txt").write_text("fastapi\nuvicorn\n")
+    (root / "main.py").write_text(textwrap.dedent("""\
+        from fastapi import FastAPI
+
+        from shared_schemas.auth import LoginRequest, OrderStatus
+
+        app = FastAPI()
+
+
+        @app.post("/api/auth/login")
+        async def login(data: LoginRequest):
+            return {"user": data.login, "ok": check(data.login, data.password), "dump": data.model_dump()}
+
+
+        @app.get("/orders")
+        def orders(status: OrderStatus):
+            return {"status": status.value}
+
+
+        def check(login, password):
+            return bool(login and password)
+        """))
+    app = discover(root)
+    login = route_for(app, "/api/auth/login")
+    assert login.body_kind == "json" and login.extras["body_template"].keys() == {"login", "password"}
+    step = login_steps(app)[0]
+    assert step.encoding == "json" and set(step.json) == {"login", "password"}       # the account, as JSON
+    assert route_for(app, "/orders").body_kind != "json"                            # read for .value: an enum
+
+
 def test_form_and_multipart_routes(tmp_path: Path):
     root = fixture(tmp_path, "inputs_app")
     app = discover(root)
