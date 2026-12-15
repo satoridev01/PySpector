@@ -1007,3 +1007,130 @@ def test_control_json_holds_the_verification_slots_and_leaves_the_job_limit_alon
     assert (slots["ceiling"], slots["final"], slots["min"], slots["max"], slots["manual"]) == (2, 1, 1, 2, True)
     assert slots["changes"] == {"manual": 1} and slots["governed"] is False
     assert "disk_floor" not in summary.resources                    # test seams: no floor unless disk_free is given
+
+
+# --------------------------------------------------------------------------------------------
+# deliveries: one account state for the pass, resumed syncs, retried reviews
+# --------------------------------------------------------------------------------------------
+
+@pytest.fixture()
+def no_image_removal(monkeypatch):
+    """A pass that is not --local-only removes its work images at the end: these passes never reach Docker."""
+    import pyspector.verify.sandbox.image as image
+
+    monkeypatch.setattr(image, "remove_work_images", lambda *a, **kw: [])
+
+
+def satori_options(root, names, **kw):
+    """A pass that synchronizes with a (fake) Satori: remote repository specs, since --satori-sync refuses
+    --local-only (and a --repos file of local paths needs it)."""
+    remote = root / "remote-repos.txt"
+    remote.write_text("".join("%s\n" % name for name in names))
+    base = dict(local_only=False, satori_sync=True, analyze_reported=True)
+    base.update(kw)
+    return options(root, remote, **base)
+
+
+def test_the_account_refusal_is_shared_by_every_job_and_lane_of_the_pass(plain, no_image_removal):
+    from pyspector.online.pipeline import _satori_sync
+    from pyspector.online.satori import SatoriClient
+    from pyspector.online.tui import DashboardState
+    from test_online_satori import FakeSatori, document, finding
+
+    fake = FakeSatori(refuse_local=403)
+    both_running = threading.Barrier(2, timeout=10)
+
+    def job_fn(row, ctx):
+        both_running.wait()
+        if row.full_name == "o/two":
+            assert ctx.satori_refused.wait(10)            # set by the other job's sync, through its own context
+        result = done(row, verified=1, revision="a" * 40)
+        approved = finding(fp="fp-" + row.full_name.split("/")[1])
+        _satori_sync(ctx, plain, plain / "checkout", row.full_name, result, document(approved), [approved])
+        return result
+
+    job = Job(job_fn)
+    opts = satori_options(plain, ["o/one", "o/two"], satori_client=SatoriClient(runner=fake, env={"PATH": "/bin"}))
+    summary = controller(opts, job).run()
+    assert {ctx.lane for ctx in job.contexts} == {"ai", "deterministic"}
+    assert job.contexts[0].satori_refused is job.contexts[1].satori_refused
+    assert len([c for c in fake.calls if c[1:3] == ["--json", "local"]]) == 1          # only the first job asked
+    events = events_of(plain)
+    [refused] = [e for e in events if e["event"] == "satori.account_refused"]
+    assert "HTTP 403" in refused["reason"] and refused["repo"] == "o/one" and refused["status"] == 403
+    ends = {e["repo"]: e for e in events if e["event"] == "repo.end"}
+    assert ends["o/one"]["satori"] is False and ends["o/two"]["satori"] is False
+    satori = summary.delivery["satori"]
+    assert "HTTP 403" in satori["account_refused"]
+    assert (satori["failed"], satori["skipped"], satori["synced"], satori["pending"]) == (1, 1, 0, 2)
+    assert "the account was refused" in summary.render()
+    assert json.loads((plain / "state" / "summary.json").read_text())["delivery"] == summary.delivery
+    view = DashboardState()
+    for event in events:
+        view.apply(event)
+    assert "Satori account refused" in view.summary_line()
+    assert any(line.startswith("satori: account refused (") for line in view.improvement_lines())
+
+
+def test_a_pass_resumes_the_syncs_an_earlier_pass_left_pending(plain, no_image_removal):
+    from pyspector.online.satori import SatoriClient, SyncState, synchronize
+    from test_online_satori import FakeSatori, document, finding
+
+    fake = FakeSatori(materialize_after=10_000)
+    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
+    # an earlier pass stopped while Satori was still materializing the issue: the sync stayed pending
+    stopping = []
+    approved = finding()
+    early = synchronize(document(approved), [approved], repository="o/app", revision="a" * 40, client=client,
+                        state=SyncState(plain / "state" / "satori-sync.json"), checkout=Path("/work/checkout"),
+                        sleep=lambda s: stopping.append(1), cancelled=lambda: bool(stopping))
+    assert early.pending and fake.made("local") == 1
+    fake.materialize_after = 0
+    summary = controller(satori_options(plain, ["o/other"], satori_client=client), Job()).run()
+    events = events_of(plain)
+    [start] = [e for e in events if e["event"] == "online.deliveries"]
+    assert start["syncs_pending"] == 1
+    [resumed] = [e for e in events if e["event"] == "satori.sync"]
+    assert resumed["origin"] == "resume" and resumed["success"] and resumed["repo"] == "o/app" and resumed["resumed"]
+    assert fake.made("local") == 1                                  # the execution of the first attempt
+    satori = summary.delivery["satori"]
+    assert (satori["synced"], satori["resumed"], satori["pending"]) == (1, 1, 0)
+    assert early.key in json.loads((plain / "state" / "satori-sync.json").read_text())["synced"]
+
+
+def test_a_review_a_job_deferred_is_retried_later_in_the_pass_and_its_finding_filed(plain, no_image_removal):
+    from pyspector.online.peer_review import (PeerReviewConfig, PeerReviewRun, normalize_controller_fields,
+                                              validate_verdict)
+    from pyspector.online.satori import SatoriClient
+    from test_online_peer_review import verdict
+    from test_online_pipeline import make_clone, verified_pipeline
+    from test_online_satori import FakeSatori
+
+    asked = []
+
+    def reviewer(bundle):
+        asked.append(bundle.artifact_sha256)
+        if len(asked) == 1:
+            return PeerReviewRun(bundle=bundle, error="peer-review: the model call timed out after 600s",
+                                 transient=True)
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    fake = FakeSatori()
+    opts = satori_options(plain, ["o/app"], peer_reviewer=reviewer, ai_exploit=False, ai_fix=False,
+                          satori_client=SatoriClient(runner=fake, env={"PATH": "/bin"}))
+    c = OnlineController(opts, context_hooks={"clone": make_clone(), "pipeline": verified_pipeline()},
+                         install_signals=False, host=HOST)
+    c.delivery_poll_s = 0.05
+    summary = c.run()
+    events = events_of(plain)
+    [end] = [e for e in events if e["event"] == "repo.end"]
+    assert end["verified"] == 1 and end["peer_review"] == {"deferred": 1} and end["satori"] is None
+    [retry] = [e for e in events if e["event"] == "peer_review.retry"]
+    assert retry["outcome"] == "approved" and retry["decision"] == "publish_fixed" and retry["repo"] == "o/app"
+    [synced] = [e for e in events if e["event"] == "satori.sync"]
+    assert synced["origin"] == "review-retry" and synced["success"] and len(fake.reports) == 1
+    assert len(asked) == 2 and asked[0] == asked[1]                 # the same staged evidence, asked again
+    assert summary.delivery["peer_review_retries"] == {"deferred": 1, "approved": 1, "reviewed": 0, "failed": 0,
+                                                       "gave_up": 0, "obsolete": 0, "pending": 0}
+    assert summary.delivery["satori"]["synced"] == 1 and summary.delivery["satori"]["pending"] == 0

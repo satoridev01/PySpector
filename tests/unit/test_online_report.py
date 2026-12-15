@@ -217,6 +217,21 @@ def test_the_summary_tells_what_the_verification_governor_and_the_disk_floor_did
     assert "verification slots" not in OnlineSummary().render()          # older summaries hold no resources
 
 
+def test_the_summary_shows_the_deliveries_and_why_satori_refused_the_account():
+    s = OnlineSummary(delivery={
+        "satori": {"synced": 2, "resumed": 1, "failed": 1, "skipped": 3, "gave_up": 0, "pending": 4,
+                   "account_refused": "satori local --sync failed: HTTP 403: PRO plan or better is required"},
+        "peer_review_retries": {"deferred": 1, "approved": 1, "reviewed": 0, "failed": 0, "gave_up": 0,
+                                "obsolete": 0, "pending": 0}})
+    assert OnlineSummary.from_dict(json.loads(s.to_json())).to_dict() == s.to_dict()
+    text = s.render()
+    for needle in ("satori: 2 synced (1 resumed), 1 failed, 3 skipped, 0 given up; 4 pending",
+                   "the account was refused (satori local --sync failed: HTTP 403", "no further sync was attempted",
+                   "peer-review retries: 1 deferred, 1 approved"):
+        assert needle in text, needle
+    assert "satori:" not in OnlineSummary().render()
+
+
 def test_format_duration():
     assert report.format_duration(None) == "n/a"
     assert report.format_duration(12.34) == "12.3s"

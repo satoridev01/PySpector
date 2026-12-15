@@ -12,13 +12,18 @@ Explicit opt-in only (``pyspector online --satori-sync``).  For one repository i
    verdict, the reproduction and the proven fix, so the issues are marked exploitable.  Nothing is re-run or
    weakened.  ``satori-v2`` clones the default branch; the playbook first
    checks out the reviewed revision (or a given branch) so the issues refer to the verified code;
-4. waits until Satori has materialized every finding for the repository, promotes them to ``TP`` (the dashboard
-   inbox defaults to true positives) and confirms the status with a fresh read before recording the sync.
+4. waits until Satori has materialized every finding for the repository and marked each one ``EXPLOITABLE`` (as
+   JSSpector's sync), only then promotes them to ``TP`` (the dashboard inbox defaults to true positives) and confirms
+   the status with a fresh read before recording the sync.
 
-The sync is recorded in a JSON state file (pending before the external mutation, synced after confirmation), so a
-crash between the two resumes instead of duplicating.  A refused account (HTTP 401/402/403) stops every later
-sync of the run.  Besides the sync, an online run lists the repositories Satori already holds an issue or
-advisory for (:class:`ReportedRepositories`) and does not analyze them again.
+The sync is recorded in ``satori-sync.json`` (:class:`SyncState`): pending, with the payload to redo it, from before
+the first Satori call until the TP confirmation, then synced.  A sync that did not complete (a stop, a crash, a
+transient error, a timeout) is resumed later in the pass and at the next pass start (:func:`resume_pending`), a
+bounded number of times; the idempotency key makes a resumed sync find the execution it already created.  A refused
+account (HTTP 401/402/403) stops every later sync of the run (:class:`~pyspector.online.delivery.AccountRefusal`,
+shared by the whole run); the syncs stay pending for the next pass.  Besides the sync, an online run lists the
+repositories Satori already holds an issue or advisory for (:class:`ReportedRepositories`) and does not analyze them
+again.
 
 Python 3.9 compatible.
 """
@@ -35,12 +40,21 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
+from pyspector.online.delivery import AccountRefusal, RetryLedger
 from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
 from pyspector.satori_format import jsspector_findings
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
+#: The exploitability Satori gives an issue its verification-aware parser found proven (``satori-v2 issues``).
+EXPLOITABLE = "EXPLOITABLE"
+#: Counted failures of one sync before it is given up (it then stays in ``failed``, with its payload).
+MAX_SYNC_ATTEMPTS = 5
+#: How long ``satori-v2 local --sync`` may run.  A sync whose execution was being created less than this ago (by a
+#: process a crash or a hard stop ended) is not resumed yet: that ``satori-v2`` may still be creating it.
+LOCAL_SYNC_TIMEOUT_S = 600.0
+BUSY = "busy: the same evidence is being synchronized"
 _EMPTY_LISTING = re.compile(r"^No [A-Za-z ]+ found\.?$")
 _BOX_ERROR = re.compile(r"╭─ Error ─+╮\n(.*?)╰", re.S)
 CAMPAIGN = "verified_research"
@@ -183,7 +197,7 @@ class SatoriClient:
         for key, value in tags:
             args += ["--tag", key, value]
         args.append("--sync")
-        done = self.run(args, timeout_s=600.0)
+        done = self.run(args, timeout_s=LOCAL_SYNC_TIMEOUT_S)
         if done.returncode:
             status, message = satori_error(done.stdout or "", done.stderr or "")
             raise SatoriError("satori local --sync failed: %s" % (message or "exit %d" % done.returncode), status)
@@ -330,48 +344,40 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
 # state
 # --------------------------------------------------------------------------------------------
 
-#: one lock per state file, shared by every ``SyncState`` of it: the syncs of a pass and its advisory drafts each make
-#: their own instance, and their read-modify-write updates must not overwrite one another
-_STATE_LOCKS: Dict[str, threading.Lock] = {}
-_STATE_LOCKS_GUARD = threading.Lock()
+class SyncState(RetryLedger):
+    """``satori-sync.json``: ``{"pending": {key: entry}, "synced": {key: entry}, "failed": {key: entry}}`` (thread
+    safe; one lock per file, shared by every instance of it), with the payload of each pending sync in
+    ``satori-sync/<key>.json`` (:class:`~pyspector.online.delivery.RetryLedger`).  A sync is pending from before its
+    first Satori call until Satori confirmed its issues as TP; ``failed`` keeps the syncs given up after
+    :data:`MAX_SYNC_ATTEMPTS` failures."""
 
+    SECTIONS = ("pending", "synced", "failed")
 
-def _state_lock(path: Path) -> threading.Lock:
-    with _STATE_LOCKS_GUARD:
-        return _STATE_LOCKS.setdefault(os.path.realpath(str(path)), threading.Lock())
-
-
-class SyncState:
-    """``{"pending": {key: entry}, "synced": {key: entry}}`` in one JSON file (thread safe)."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-        self.lock = _state_lock(self.path)
-
-    def load(self) -> Dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        data.setdefault("pending", {})
-        data.setdefault("synced", {})
-        return data
-
-    def update(self, fn: Callable[[Dict[str, Any]], None]) -> None:
-        with self.lock:
-            data = self.load()
-            fn(data)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(str(tmp), str(self.path))
+    def __init__(self, path: Path, *, max_attempts: int = MAX_SYNC_ATTEMPTS, backoff_s: Optional[float] = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        super().__init__(path, max_attempts=max_attempts, backoff_s=backoff_s, clock=clock)
 
     def synced(self, key: str) -> Optional[Dict[str, Any]]:
         with self.lock:
             entry = self.load()["synced"].get(key)
         return entry if isinstance(entry, dict) and entry.get("confirmed_status") == "TP" else None
+
+    def creating(self, key: str, started: bool) -> None:
+        """Mark that ``satori-v2 local --sync`` of the pending ``key`` runs (``started``) or returned."""
+        now = self.clock()
+
+        def put(data: Dict[str, Any]) -> None:
+            entry = data["pending"].get(key)
+            if isinstance(entry, dict):
+                if started:
+                    entry["creating_since"] = round(now, 3)
+                else:
+                    entry.pop("creating_since", None)
+        self.update(put)
+
+    def ready(self, entry: Mapping[str, Any], now: float) -> bool:
+        since = entry.get("creating_since")
+        return not isinstance(since, (int, float)) or now - float(since) >= LOCAL_SYNC_TIMEOUT_S + 60.0
 
 
 @dataclass
@@ -385,6 +391,10 @@ class SyncResult:
     error: Optional[str] = None
     account_refused: bool = False
     exploitability: Dict[str, int] = field(default_factory=dict)
+    skipped: bool = False                 # not attempted: Satori refused the account earlier in the run
+    pending: bool = False                 # left pending in satori-sync.json: retried later
+    attempts: int = 0                     # counted failed attempts of this sync so far
+    gave_up: bool = False                 # attempts exhausted: moved to satori-sync.json's ``failed``
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v not in (None, {}, [], False, "") or k == "success"}
@@ -397,6 +407,18 @@ class SyncResult:
 def _materialized(issues: Sequence[Mapping[str, Any]], repository: str, expected: int) -> bool:
     return len(issues) == expected and all(
         i.get("source") == "TOOL" and i.get("repository") == repository for i in issues)
+
+
+def _exploitable(issue: Mapping[str, Any]) -> bool:
+    return issue.get("exploitability") == EXPLOITABLE
+
+
+def _exploitability(issues: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for issue in issues:
+        value = str(issue.get("exploitability") or "UNKNOWN")
+        counts[value] = counts.get(value, 0) + 1
+    return counts
 
 
 #: The replay's name: Satori picks its verification-aware (JSSpector-format) parser for ``... jsspector ... --json``
@@ -456,14 +478,43 @@ def _stage(report: Mapping[str, Any], stage: Path, ref: Optional[str] = None) ->
     (stage / "report.json").write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
 
 
+#: what a sync keeps of its report besides the approved findings (``sync_report`` drops the rest)
+_REPORT_ONLY = ("issues", "findings", "scan_root", "root")
+#: one lock per sync key: a job and the resume of a pending sync never synchronize the same evidence at once
+_KEY_LOCKS: Dict[str, threading.RLock] = {}
+_KEY_LOCKS_GUARD = threading.Lock()
+
+
+def _key_lock(key: str) -> threading.RLock:
+    with _KEY_LOCKS_GUARD:
+        return _KEY_LOCKS.setdefault(key, threading.RLock())
+
+
+def _acquire(lock: threading.RLock, wait: bool, cancelled: Callable[[], bool]) -> bool:
+    if not wait:
+        return lock.acquire(blocking=False)
+    while not cancelled():
+        if lock.acquire(timeout=1.0):
+            return True
+    return False
+
+
 def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any]], *, repository: str,
                 revision: str, client: SatoriClient, state: SyncState, checkout: Optional[Path] = None,
                 ref: Optional[str] = None,
                 extra_tags: Sequence[Tuple[str, str]] = (), materialize_timeout_s: float = 180.0,
                 confirm_timeout_s: float = 60.0, poll_s: float = 3.0,
                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-                cancelled: Callable[[], bool] = lambda: False) -> SyncResult:
-    """Create (or resume) one private Satori execution for the approved findings and confirm them as TP."""
+                cancelled: Callable[[], bool] = lambda: False, refusal: Optional[AccountRefusal] = None,
+                wait: bool = True) -> SyncResult:
+    """Create (or resume) one private Satori execution for the approved findings and confirm them as TP once Satori
+    marked every one EXPLOITABLE.
+
+    The sync is pending in ``state``, with the payload to redo it, from before the first Satori call until that
+    confirmation; a failure leaves it pending for a later retry (:func:`resume_pending`).  ``refusal`` is the run's
+    account state: once set nothing reaches Satori (the sync stays pending for the next pass, ``skipped``), and an
+    HTTP 401/402/403 answered here sets it.  ``wait=False`` returns at once (:data:`BUSY`) when another thread is
+    synchronizing the same evidence."""
     try:
         approved = approved_findings(findings)
     except SatoriError as exc:
@@ -473,84 +524,173 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
     if not repository or not revision:
         return SyncResult(success=False, error="a repository and a pinned revision are required")
     key = sync_key(repository, revision, approved)
-    if state.synced(key) is not None:
-        return SyncResult(success=True, key=key, duplicate=True, issues=len(approved))
-    report = sync_report(document, approved, checkout)
-    result = SyncResult(success=False, key=key)
+    lock = _key_lock(key)
+    if not _acquire(lock, wait, cancelled):
+        return SyncResult(success=False, key=key, pending=True, error="cancelled" if cancelled() else BUSY)
     try:
-        existing = client.reports_for_key(key)
-        if existing:
-            result.resumed = True
-        else:
-            def mark_pending(data: Dict[str, Any]) -> None:
-                data["pending"][key] = {"repository": repository, "revision": revision,
-                                        "fingerprints": sorted(str(f.get("fingerprint")) for f in approved),
-                                        "queued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-            state.update(mark_pending)
-            tags = [("campaign", CAMPAIGN), ("tool", "pyspector"), ("repo", repository), ("revision", revision),
-                    ("sync_key", key), ("peer_review_policy", PEER_REVIEW_POLICY)] + list(extra_tags)
-            if ref:
-                tags.append(("ref", ref))
+        if state.synced(key) is not None:
+            state.forget([key])
+            return SyncResult(success=True, key=key, duplicate=True, issues=len(approved))
+        fingerprints = sorted(str(f.get("fingerprint")) for f in approved)
+        entry = state.queue(key, {"repository": repository, "revision": revision, "fingerprints": fingerprints},
+                            {"document": {k: v for k, v in document.items() if k not in _REPORT_ONLY},
+                             "findings": approved, "checkout": str(checkout) if checkout is not None else None,
+                             "ref": ref, "extra_tags": [[str(k), str(v)] for k, v in extra_tags]})
+        if refusal is not None and refusal.is_set():
+            return SyncResult(success=False, key=key, skipped=True, pending=True,
+                              attempts=int(entry.get("attempts") or 0),
+                              error="skipped: Satori refused the account earlier in this run (%s)"
+                                    % (getattr(refusal, "reason", "") or "refused"))
+        report = sync_report(document, approved, checkout)
+        result = SyncResult(success=False, key=key)
+        status: Optional[int] = None
+        try:
+            _deliver(report, approved, key=key, repository=repository, revision=revision, client=client, state=state,
+                     ref=ref, extra_tags=extra_tags, materialize_timeout_s=materialize_timeout_s,
+                     confirm_timeout_s=confirm_timeout_s, poll_s=poll_s, sleep=sleep, clock=clock,
+                     cancelled=cancelled, result=result)
+        except SatoriError as exc:
+            result.error, result.account_refused, status = str(exc), exc.account_refused, exc.status
+        if result.error is None:
+            state.finish(key, "synced", {"repository": repository, "revision": revision,
+                                         "execution_id": result.execution_id, "fingerprints": fingerprints,
+                                         "confirmed_status": "TP",
+                                         "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            result.success = True
+            return result
+        counted = not result.account_refused and result.error != "cancelled"
+        if result.account_refused and refusal is not None:
+            # the account, not this sync: it waits for the next pass without spending an attempt, and no other
+            # sync of the run reaches Satori any more
+            refuse = getattr(refusal, "refuse", None)
+            if callable(refuse):
+                refuse(result.error, status, repository)
+            else:
+                refusal.set()
+        left = state.failed_attempt(key, result.error, counted=counted)
+        result.attempts = int(left.get("attempts") or 0)
+        result.gave_up = bool(left.get("gave_up"))
+        result.pending = not result.gave_up
+        return result
+    finally:
+        lock.release()
+
+
+def _deliver(report: Mapping[str, Any], approved: Sequence[Mapping[str, Any]], *, key: str, repository: str,
+             revision: str, client: SatoriClient, state: SyncState, ref: Optional[str],
+             extra_tags: Sequence[Tuple[str, str]], materialize_timeout_s: float, confirm_timeout_s: float,
+             poll_s: float, sleep: Callable[[float], None], clock: Callable[[], float], cancelled: Callable[[], bool],
+             result: SyncResult) -> None:
+    """The Satori side of a sync (``result.error`` stays ``None`` only when every issue is confirmed TP)."""
+    existing = client.reports_for_key(key)
+    if existing:
+        result.resumed = True
+    else:
+        tags = [("campaign", CAMPAIGN), ("tool", "pyspector"), ("repo", repository), ("revision", revision),
+                ("sync_key", key), ("peer_review_policy", PEER_REVIEW_POLICY)] + list(extra_tags)
+        if ref:
+            tags.append(("ref", ref))
+        state.creating(key, True)
+        try:
             with tempfile.TemporaryDirectory(prefix="pyspector-satori-sync-") as tmp:
                 _stage(report, Path(tmp), ref)
                 client.local_sync(Path(tmp), repository, tags)
-        # wait for Satori to materialize every finding of this execution
-        deadline = clock() + materialize_timeout_s
-        execution_id: Optional[str] = None
-        issues: List[Dict[str, Any]] = []
-        while not cancelled():
-            for rep in client.reports_for_key(key):
-                rid = rep.get("id")
-                if isinstance(rid, str) and rid:
-                    found = client.issues(rid)
-                    if _materialized(found, repository, len(approved)):
+        finally:
+            state.creating(key, False)
+    # wait until Satori has materialized every finding of this execution and marked each one EXPLOITABLE
+    deadline = clock() + materialize_timeout_s
+    execution_id: Optional[str] = None
+    issues: List[Dict[str, Any]] = []
+    seen: List[Dict[str, Any]] = []
+    while not cancelled():
+        for rep in client.reports_for_key(key):
+            rid = rep.get("id")
+            if isinstance(rid, str) and rid:
+                found = client.issues(rid)
+                if _materialized(found, repository, len(approved)):
+                    seen = found
+                    if all(_exploitable(i) for i in found):
                         execution_id, issues = rid, found
                         break
-            if execution_id is not None or clock() >= deadline:
-                break
-            sleep(poll_s)
-        if execution_id is None:
-            result.error = "Satori did not materialize the %d finding(s) in time" % len(approved)
-            return result
-        result.execution_id, result.issues = execution_id, len(issues)
-        for issue in issues:
-            ex = str(issue.get("exploitability") or "UNKNOWN")
-            result.exploitability[ex] = result.exploitability.get(ex, 0) + 1
-        ids = set()
-        for issue in issues:
-            iid = issue.get("id")
-            if not isinstance(iid, str) or not iid:
-                raise SatoriError("a materialized Satori issue has no id")
-            ids.add(iid)
-            if issue.get("status") != "TP":
-                client.set_status(iid, "TP")
-        deadline = clock() + confirm_timeout_s
-        while not cancelled():
-            current = client.issues(execution_id)
-            if {i.get("id") for i in current if i.get("status") == "TP"} >= ids:
-                break
-            if clock() >= deadline:
-                result.error = "Satori did not confirm the TP status in time"
-                return result
-            sleep(1.0)
-        else:
+        if execution_id is not None or clock() >= deadline:
+            break
+        sleep(poll_s)
+    if execution_id is None:
+        result.exploitability = _exploitability(seen)
+        if cancelled():
             result.error = "cancelled"
-            return result
-    except SatoriError as exc:
-        result.error = str(exc)
-        result.account_refused = exc.account_refused
-        return result
+        elif seen:
+            result.error = "Satori did not mark the %d finding(s) %s in time (%s)" % (
+                len(approved), EXPLOITABLE, ", ".join("%s %d" % kv for kv in sorted(result.exploitability.items())))
+        else:
+            result.error = "Satori did not materialize the %d finding(s) in time" % len(approved)
+        return
+    result.execution_id, result.issues = execution_id, len(issues)
+    result.exploitability = _exploitability(issues)
+    ids = set()
+    for issue in issues:
+        iid = issue.get("id")
+        if not isinstance(iid, str) or not iid:
+            raise SatoriError("a materialized Satori issue has no id")
+        ids.add(iid)
+        if issue.get("status") != "TP":
+            client.set_status(iid, "TP")
+    deadline = clock() + confirm_timeout_s
+    while not cancelled():
+        current = client.issues(execution_id)
+        if {i.get("id") for i in current if i.get("status") == "TP" and _exploitable(i)
+                and i.get("source") == "TOOL" and i.get("repository") == repository} >= ids:
+            return
+        if clock() >= deadline:
+            result.error = "Satori did not confirm the TP status in time"
+            return
+        sleep(1.0)
+    result.error = "cancelled"
 
-    def mark_synced(data: Dict[str, Any]) -> None:
-        data["pending"].pop(key, None)
-        data["synced"][key] = {"repository": repository, "revision": revision, "execution_id": result.execution_id,
-                               "fingerprints": sorted(str(f.get("fingerprint")) for f in approved),
-                               "confirmed_status": "TP",
-                               "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    state.update(mark_synced)
-    result.success = True
-    return result
+
+def resume_pending(state: SyncState, client: SatoriClient, *, due_only: bool = False,
+                   refusal: Optional[AccountRefusal] = None, cancelled: Callable[[], bool] = lambda: False,
+                   stop: Optional[Callable[[], bool]] = None,
+                   **options: Any) -> Iterator[Tuple[str, Dict[str, Any], SyncResult]]:
+    """Retry the syncs ``state`` holds pending, oldest first: every one at the start of a pass, those whose backoff
+    has passed later in it (``due_only``).  Each is redone from its payload (the resumed sync finds the execution it
+    may already have created, by its key) and yields ``(key, entry, result)``.  No further sync starts once the
+    account is refused or ``stop`` (default ``cancelled``) says so; ``cancelled`` also ends the one in flight, which
+    stays pending.  A sync another thread is running now is left to it.  ``options`` go to :func:`synchronize`."""
+    stop = stop or cancelled
+    for key, entry in state.due(due_only=due_only):
+        if stop() or (refusal is not None and refusal.is_set()):
+            return
+        payload = state.payload(key)
+        findings = payload.get("findings") if payload is not None else None
+        problem = None
+        if not isinstance(findings, list) or not isinstance(payload.get("document"), dict):
+            problem = "the pending sync has no payload to resume from"
+        else:
+            try:
+                if sync_key(str(entry.get("repository") or ""), str(entry.get("revision") or ""),
+                            approved_findings(findings)) != key:
+                    problem = "the pending sync's findings do not match its key"
+            except SatoriError as exc:
+                problem = "the pending sync's findings cannot be synchronized: %s" % exc
+        if problem is not None:
+            left = state.failed_attempt(key, problem, final=True)
+            yield key, entry, SyncResult(success=False, key=key, error=problem, gave_up=bool(left.get("gave_up")),
+                                         attempts=int(left.get("attempts") or 0))
+            continue
+        checkout = payload.get("checkout")
+        tags = [(str(t[0]), str(t[1])) for t in payload.get("extra_tags") or []
+                if isinstance(t, (list, tuple)) and len(t) == 2]
+        result = synchronize(payload["document"], findings, repository=str(entry["repository"]),
+                             revision=str(entry["revision"]), client=client, state=state,
+                             checkout=Path(checkout) if isinstance(checkout, str) and checkout else None,
+                             ref=payload.get("ref") if isinstance(payload.get("ref"), str) else None,
+                             extra_tags=tags, cancelled=cancelled, refusal=refusal, wait=False, **options)
+        if result.error == BUSY:
+            continue
+        yield key, entry, result
 
 
-__all__ = ["SatoriClient", "SatoriError", "SyncResult", "SyncState", "approved_findings", "satori_error", "sync_key",
-           "sync_report", "synchronize"]
+__all__ = ["AccountRefusal", "EXPLOITABLE", "MAX_SYNC_ATTEMPTS", "SatoriClient", "SatoriError", "SyncResult",
+           "SyncState", "approved_findings", "resume_pending", "satori_error", "sync_key", "sync_report",
+           "synchronize"]

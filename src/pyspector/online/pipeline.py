@@ -60,11 +60,12 @@ from pyspector.evolve import anonymize, attestation as att_mod, corpus as corpus
 from pyspector.evolve import promote as promote_mod, regressions
 from pyspector.evolve.canonical import canonical_sha256
 from pyspector.evolve.stats import OutcomeEvent, StatsStore, independent_shape_count
+from pyspector.online.delivery import AccountRefusal
 from pyspector.online.github import CloneError, clone_repo
 from pyspector.online.governor import DEFAULT_MIN_FREE_GIB, DISK_WAIT_PHASE
-from pyspector.online.report import RepoResult, is_startup_reason, reason_code, write_repo_result
+from pyspector.online.report import RepoResult, is_startup_reason, read_repo_result, reason_code, write_repo_result
 from pyspector.online.resources import (Budget, DockerLimits, JobSlots, ResourcePlan, parse_memory, plan_resources)
-from pyspector.online.state import RunDir, atomic_write_json
+from pyspector.online.state import RunDir, atomic_write_json, read_json
 from pyspector.online.timeparse import parse_since, parse_timestamp
 from pyspector.telemetry import EventLog
 from pyspector.verify.sandbox.base import VerificationCancelled
@@ -73,12 +74,16 @@ __all__ = [
     "OnlineOptions", "OnlineOptionsError", "RepoContext", "ScanOutcome", "EvolutionPlan", "Evolver",
     "scan_repository", "process_repo", "plan_evolution", "build_verify_options", "build_recipe_book",
     "outcome_events", "repository_facts", "source_tree_fingerprint", "scan_path_hazards", "summarize_pipeline",
-    "RepoResult",
+    "RepoResult", "apply_deferred_review", "sync_approved", "REVIEW_RETRIES", "SYNC_STATE",
 ]
 
 DEFAULT_STATE_DIR = "runs/pyspector-online"
 FIX_EXAMPLES_DIR = "fix-examples"         # below <state>/evolve: the private replay store of proven model fixes
 MAX_PEER_FIX_RETRIES = 3
+#: The Satori syncs that did not complete (``online.satori.SyncState``) and the deferred peer reviews
+#: (``online.peer_review.DeferredReviews``), in the state directory.
+SYNC_STATE = "satori-sync.json"
+REVIEW_RETRIES = "peer-review-retries.json"
 #: Families an online run records but does not exploit: in every online run so far they were most causal findings
 #: (file operations alone 40%) and none was ever exploitable over HTTP, while their builds held the job slots.
 LOW_VALUE_FAMILIES = frozenset({"file-operation", "dynamic-attribute", "orm-injection", "log-injection",
@@ -168,7 +173,7 @@ class OnlineOptions:
     peer_reviewer: Optional[Any] = None         # callable(ReviewBundle) -> PeerReviewRun replacing Claude Opus
     satori_client: Optional[Any] = None         # online.satori.SatoriClient replacing the satori-v2 CLI
     allow_local_remote: bool = False
-    retry_backoff_s: Optional[float] = None
+    retry_backoff_s: Optional[float] = None     # first retry wait of the queue, deferred reviews and pending syncs
     lease_ttl_s: float = 300.0
     repo_timeout_s: Optional[float] = None
     regression_check: Optional[Callable[..., Sequence[str]]] = None
@@ -1116,7 +1121,8 @@ class RepoContext:
     pipeline: Optional[Callable[..., Any]] = None        # default: verify.pipeline.run_pipeline
     attempt: int = 1
     keep_checkout: bool = False
-    satori_refused: threading.Event = field(default_factory=threading.Event)   # the account refused a sync: stop
+    # Satori refused the account: no later sync of the run reaches Satori (the controller shares one for the run)
+    satori_refused: AccountRefusal = field(default_factory=AccountRefusal)
     lane: str = "ai"                       # "ai" (AI exploit lanes on) or "deterministic" (native plans only)
     phase: str = "queued"                  # what the job is doing now (shown live by the online dashboard)
     github: Optional[Any] = None           # GitHub client for the maintainers' contacts (None: checkout only)
@@ -1704,9 +1710,11 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
                  report_path: Path, *, bundle_namespace: Optional[str] = None
                  ) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
     """Opus peer review of every verified finding (``online.peer_review``): each verdict (or error) is written
-    into ``report.json`` and the findings it allows to publish into ``approved.json``.  Returns the reviewed
-    document and the approved findings (``None`` when nothing was reviewed)."""
-    from pyspector.online.peer_review import PrecedentStore, ReviewCache, review_report
+    into ``report.json`` and the findings it allows to publish into ``approved.json``.  A review that failed for a
+    transient reason is kept in ``peer-review-retries.json`` and asked again later by the controller (the finding is
+    not approved meanwhile).  Returns the reviewed document and the approved findings (``None`` when nothing was
+    reviewed)."""
+    from pyspector.online.peer_review import DeferredReviews, PrecedentStore, ReviewCache, review_report
 
     reviewer = ctx.options.reviewer()
     if reviewer is None:
@@ -1735,6 +1743,11 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     atomic_write_json(report_path, document)
     atomic_write_json(repo_dir / "approved.json", {"repository": name, "revision": result.revision,
                                                    "findings": summary.approved})
+    deferred = DeferredReviews(ctx.run_dir.root / REVIEW_RETRIES,
+                               backoff_s=getattr(ctx.options, "retry_backoff_s", None))
+    deferred.forget(summary.reviewed)          # a verdict now settles an earlier deferral of the same evidence
+    for item in summary.deferred:
+        deferred.defer(item, report=report_path, checkout=checkout)
     return document, summary.approved
 
 
@@ -1753,27 +1766,48 @@ def _peer_review_feedback(document: Mapping[str, Any]) -> Dict[str, Mapping[str,
 
 def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
                  document: Dict[str, Any], approved: List[Dict[str, Any]]) -> None:
-    """Synchronize the peer-approved findings to Satori (``online.satori``); a refused account stops every later
-    sync of the run (the approved findings stay in ``approved.json``)."""
-    from pyspector.online.satori import SyncState, synchronize
+    """Synchronize the peer-approved findings to Satori (:func:`sync_approved`) into ``result.satori``."""
+    synced = sync_approved(ctx.options, ctx.run_dir, name, result.revision, checkout, result.contacts, document,
+                           approved, cancelled=ctx.cancelled, refusal=getattr(ctx, "satori_refused", None),
+                           reported=getattr(ctx, "reported", None))
+    if synced is not None:
+        result.satori = synced.to_dict()
 
-    if ctx.satori_refused.is_set():
-        result.satori = {"success": False, "error": "skipped: Satori refused the account earlier in this run"}
-        return
-    client = ctx.options.satori()
+
+def sync_approved(options: Any, run_dir: Any, name: str, revision: str, checkout: Path,
+                  contacts: Optional[Mapping[str, Any]], document: Mapping[str, Any], approved: List[Dict[str, Any]],
+                  *, cancelled: Callable[[], bool], refusal: Optional[AccountRefusal] = None,
+                  reported: Optional[Any] = None) -> Optional[Any]:
+    """Synchronize the peer-approved findings of one repository to Satori (``online.satori``): the
+    :class:`~pyspector.online.satori.SyncResult`, or ``None`` when the sync is off.  The sync stays pending in
+    ``satori-sync.json`` until Satori confirmed it, so one that does not complete is resumed later; ``refusal`` is the
+    run's account state (once Satori refused the account, no later sync of the run reaches it)."""
+    from pyspector.online.satori import SyncResult, SyncState, synchronize
+
+    client = options.satori()
     if client is None:
-        return
-    if not result.revision:
-        result.satori = {"success": False, "error": "no pinned revision"}
-        return
-    # how to reach the maintainers travels with the report and as tags (as JSSpector's sync); Satori shows the
-    # LinkedIn action from the repository_contact_socials tag
+        return None
+    if not revision:
+        return SyncResult(success=False, error="no pinned revision")
+    document, tags = _satori_payload(document, contacts)
+    synced = synchronize(document, approved, repository=name, revision=revision, client=client,
+                         state=SyncState(run_dir.root / SYNC_STATE, backoff_s=getattr(options, "retry_backoff_s", None)),
+                         checkout=checkout, ref=revision, extra_tags=tags, cancelled=cancelled, refusal=refusal)
+    if synced.success and reported is not None:
+        reported.add(name)
+    return synced
+
+
+def _satori_payload(document: Mapping[str, Any], contacts: Optional[Mapping[str, Any]]
+                    ) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+    """The report a sync sends and its extra tags: how to reach the maintainers travels with the report and as tags
+    (as JSSpector's sync); Satori shows the LinkedIn action from the repository_contact_socials tag."""
     from pyspector.online.contacts import socials_for_satori
 
-    contacts = result.contacts or {}
+    document = dict(document)
+    contacts = contacts or {}
     tags: List[Tuple[str, str]] = []
     if contacts:
-        document = dict(document)
         document["security_advisories"] = contacts.get("security_advisories", "unknown")
         document["security_policy_url"] = contacts.get("security_policy_url")
         document["repository_contact_emails"] = list(contacts.get("contact_emails") or [])
@@ -1787,14 +1821,68 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
         if document["repository_contact_socials"]:
             tags.append(("repository_contact_socials",
                          json.dumps(document["repository_contact_socials"], separators=(",", ":"))))
-    synced = synchronize(document, approved, repository=name, revision=result.revision, client=client,
-                         state=SyncState(ctx.run_dir.root / "satori-sync.json"), checkout=checkout,
-                         ref=result.revision, extra_tags=tags, cancelled=ctx.cancelled)
-    result.satori = synced.to_dict()
-    if synced.account_refused:
-        ctx.satori_refused.set()
-    elif getattr(ctx, "reported", None) is not None and result.satori.get("success"):
-        ctx.reported.add(name)
+    return document, tags
+
+
+def apply_deferred_review(run_dir: RunDir, entry: Mapping[str, Any], payload: Mapping[str, Any], run: Any
+                          ) -> Tuple[str, List[Dict[str, Any]]]:
+    """Record the verdict a deferred review finally got in its repository's evidence (``report.json``,
+    ``approved.json``, ``result.json``): ``("approved", findings to publish)``; ``("reviewed", [])`` for a verdict
+    that publishes nothing; ``("obsolete", [])`` when ``report.json`` no longer holds the finding unreviewed as it
+    was staged (the repository was processed again since).  A ``retry_fix`` verdict publishes the confirmed exploit
+    without a fix, as :func:`process_repo` does when no replacement fix can be tried."""
+    from pyspector.online.peer_review import (
+        _relativize, checkout_prefixes, held_exploits, precedent_agreement, reviewed_finding,
+    )
+
+    verdict = run.verdict
+    report_path = Path(str(payload.get("report") or ""))
+    try:
+        if run_dir.runs_dir.resolve() not in report_path.resolve().parents:
+            return "obsolete", []
+        document = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "obsolete", []
+    evidence = payload.get("evidence") if isinstance(payload.get("evidence"), Mapping) else {}
+    prefixes = checkout_prefixes(Path(str(payload.get("checkout") or "")))
+    issue: Optional[Dict[str, Any]] = None
+    for candidate in (document.get("issues") or []) if isinstance(document, dict) else []:
+        if not isinstance(candidate, dict) or candidate.get("fingerprint") != verdict.fingerprint:
+            continue
+        review = candidate.get("peer_review")
+        if not isinstance(review, Mapping) or not review.get("error") or review.get("decision"):
+            continue
+        if _relativize({k: v for k, v in candidate.items() if k != "peer_review"}, prefixes) == evidence.get("finding"):
+            issue = candidate
+            break
+    if issue is None:
+        return "obsolete", []
+    issue["peer_review"] = dict(verdict.raw, cached=run.cached, deferred=True)
+    agreement = precedent_agreement(evidence.get("precedents") or [], verdict.decision, run.bundle.fix_diff_sha256)
+    if agreement is not None:
+        issue["peer_review"]["precedent"] = agreement
+    published = reviewed_finding(issue, verdict)
+    approved = [published] if published is not None else (
+        held_exploits({"issues": [issue]}, retries=0) if verdict.decision == "retry_fix" else [])
+    atomic_write_json(report_path, document)
+    repo_dir = report_path.parent
+    if approved:
+        current = read_json(repo_dir / "approved.json", None)
+        current = current if isinstance(current, dict) else {}
+        added = {f.get("fingerprint") for f in approved}
+        kept = [f for f in current.get("findings") or [] if isinstance(f, dict) and f.get("fingerprint") not in added]
+        atomic_write_json(repo_dir / "approved.json", {"repository": entry.get("repository"),
+                                                       "revision": entry.get("revision"), "findings": kept + approved})
+    stored = read_repo_result(repo_dir)
+    if stored is not None:
+        counts = dict(stored.peer_review)
+        if counts.get("deferred"):
+            counts["deferred"] = int(counts["deferred"]) - 1
+        decision = "publish_unfixed" if approved and verdict.decision == "retry_fix" else verdict.decision
+        counts[decision] = int(counts.get(decision, 0) or 0) + 1
+        stored.peer_review = {k: v for k, v in counts.items() if v}
+        write_repo_result(repo_dir, stored)
+    return ("approved" if approved else "reviewed"), approved
 
 
 _GITHUB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")

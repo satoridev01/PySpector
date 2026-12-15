@@ -75,11 +75,14 @@ def test_decode_json_reply():
 def test_usage_limit_pauses_every_caller_until_reset():
     runner = Runner(_envelope("You've hit your limit · resets 3pm", is_error=True), _envelope("{}"))
     cli = ClaudeCLI(runner=runner, env={})
-    with pytest.raises(LLMUnavailable):
+    with pytest.raises(LLMUnavailable) as first:
         cli.ask_json("p")
-    with pytest.raises(LLMUnavailable):
+    with pytest.raises(LLMUnavailable) as gated:
         cli.ask_json("p")                       # gated: the CLI is not run again
     assert len(runner.calls) == 1 and GATE.paused_until > 0
+    # a usage limit says nothing about the request: it may be asked again once the limit resets
+    for exc in (first.value, gated.value):
+        assert exc.transient and exc.retry_at == GATE.paused_until
 
 
 def test_usage_limit_reset_time():
@@ -93,8 +96,9 @@ def test_usage_limit_reset_time():
 def test_budget_exhausted_disables_model_calls():
     runner = Runner((1, "", "API Error: 402 budget"), _envelope("{}"))
     cli = ClaudeCLI(runner=runner, env={})
-    with pytest.raises(LLMUnavailable, match="budget"):
+    with pytest.raises(LLMUnavailable, match="budget") as exc:
         cli.ask_json("p")
+    assert not exc.value.transient
     with pytest.raises(LLMUnavailable, match="budget"):
         cli.ask_json("p")
     assert len(runner.calls) == 1
@@ -105,8 +109,30 @@ def test_other_failures_raise_llm_error_without_gating():
     cli = ClaudeCLI(runner=runner, env={})
     with pytest.raises(LLMError) as exc:
         cli.ask_json("p")
-    assert not isinstance(exc.value, LLMUnavailable)
+    assert not isinstance(exc.value, LLMUnavailable) and not exc.value.transient
     assert cli.ask_json("p").value == {"ok": 1}
+
+
+def test_a_server_error_and_a_cli_process_that_died_are_transient():
+    for answer in (_envelope("API Error: 500 Internal server error", is_error=True, api_error_status=500),
+                   (-9, "", ""),                                  # killed: no reply at all
+                   (1, "", "API Error: 500 Internal server error")):
+        with pytest.raises(LLMError) as exc:
+            ClaudeCLI(runner=Runner(answer), env={}).ask_json("p")
+        assert exc.value.transient and not isinstance(exc.value, LLMUnavailable), answer
+    with pytest.raises(LLMError) as refused:
+        ClaudeCLI(runner=Runner((1, "", "API Error: 401 Invalid API key")), env={}).ask_json("p")
+    assert not refused.value.transient
+
+
+def test_a_model_call_that_times_out_is_transient(monkeypatch, tmp_path):
+    import os
+    import sys
+
+    monkeypatch.undo()          # the suite's guard replaces the runner; this runs a Python sleep, never a model
+    with pytest.raises(LLMError) as exc:
+        claude._run([sys.executable, "-c", "import time; time.sleep(30)"], "", dict(os.environ), str(tmp_path), 0.5)
+    assert exc.value.transient and "timed out" in str(exc.value)
 
 
 def test_oversized_prompt_is_refused_before_running(monkeypatch):

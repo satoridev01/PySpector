@@ -8,7 +8,10 @@ cases reads the run's ``events.jsonl`` (plus the child's own output lines).  Eve
 * run state, elapsed time and the ``--run-minutes`` budget;
 * the two lanes (Sonnet exploit lanes / deterministic): repositories, findings, causal, verified, fixed and
   Docker minutes for each;
-* totals: verified and fixed issues per hour, peer-review decisions, Satori syncs;
+* totals: verified and fixed issues per hour, peer-review decisions, Satori syncs (those resumed from an earlier
+  attempt included), and why Satori refused the account when it did;
+* the deliveries: peer reviews retried after a transient failure and Satori syncs resumed, with what was pending
+  when the pass started;
 * "where to improve": why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck
   (all slots busy with work queued, discovery, draining, ...);
 * the recipes: the corpus the run learns into by kind and maturity (guidance, candidate, stable, quarantined) with
@@ -69,6 +72,8 @@ HELP = """[b]Keys[/b]
                (and its floor: under it no new clone, build or verification starts) and the BuildKit cache
                (measured, never pruned), sampled every 5 s
                verification slots = Docker verifications at once, and the signal that holds them under the ceiling
+               satori/deliveries = why Satori refused the account (no sync until it is fixed), peer reviews
+               retried after a transient failure, Satori syncs resumed, and what was pending at the start
   Recipes      the corpus the run learns into, by kind and maturity (+ what this pass added), the findings
                that consulted a recipe, the exploits and fixes a recipe won, and what was learned
   Active       the running jobs with their lane, phase and time"""
@@ -114,6 +119,10 @@ class DashboardState:
     canary_at_sink: int = 0
     budget_decisions: Counter = field(default_factory=Counter)   # what the time budgets decided (verify.budget)
     synced: int = 0
+    resumed: int = 0                                              # ... of them completed from an earlier attempt
+    satori_refused: str = ""                                      # why Satori refused the account in this pass
+    retries: Counter = field(default_factory=Counter)             # review retries by outcome, failed resumed syncs
+    pending: Dict[str, int] = field(default_factory=dict)         # deliveries pending when the pass started
     slots: Dict[str, int] = field(default_factory=dict)
     verification_slots: Dict[str, int] = field(default_factory=dict)
     queue: Dict[str, int] = field(default_factory=dict)
@@ -159,6 +168,10 @@ class DashboardState:
         self.canary_at_sink = 0
         self.budget_decisions.clear()
         self.synced = 0
+        self.resumed = 0
+        self.satori_refused = ""
+        self.retries.clear()
+        self.pending.clear()
         self.slots.clear()
         self.verification_slots.clear()
         self.queue.clear()
@@ -234,6 +247,21 @@ class DashboardState:
             self._repo_end(event)
         elif kind == "evolve.promoted":
             self.note("★ recipes promoted: %s (%s)" % (event.get("recipes"), event.get("tier") or "corpus"))
+        elif kind == "online.deliveries":
+            self.pending = {k: int(v or 0) for k, v in event.items() if k.endswith("_pending")}
+            if any(self.pending.values()):
+                self.note("pending from earlier: %d peer review(s), %d Satori sync(s)" % (
+                    self.pending.get("reviews_pending", 0), self.pending.get("syncs_pending", 0)))
+        elif kind == "satori.account_refused":
+            self.satori_refused = str(event.get("reason") or "refused")
+            self.note("⚠ Satori refused the account (%s): no further sync in this pass" % self.satori_refused)
+        elif kind == "satori.sync":
+            self._sync(event)
+        elif kind == "peer_review.retry":
+            outcome = str(event.get("outcome") or "?")
+            self.retries[outcome] += 1
+            self.note("↻ %s: peer review retried: %s%s" % (event.get("repo"), outcome,
+                                                          " (%s)" % event["decision"] if event.get("decision") else ""))
         elif kind == "run.error":
             self.note("run error: %s" % event.get("error"))
         elif kind == "run.stop_requested":
@@ -307,6 +335,34 @@ class DashboardState:
                                                                       event.get("causal") or 0))
         else:
             self.note("✗ %s %s: %s" % (repo, outcome, str(event.get("reason") or "")[:120]))
+
+    def _sync(self, event: Dict[str, Any]) -> None:
+        """A Satori sync outside a job: a pending one resumed, or the findings a retried review approved."""
+        repo, origin = event.get("repo"), str(event.get("origin") or "")
+        if event.get("success"):
+            if not event.get("duplicate"):
+                self.synced += 1
+                self.resumed += int(origin == "resume")
+            self.note("↻ %s: synced to Satori (%s)" % (repo, origin))
+        elif event.get("skipped"):
+            self.note("· %s: Satori sync waits for the next pass (account refused)" % repo)
+        else:
+            self.retries["sync_failed"] += 1
+            self.note("✗ %s: Satori sync failed again (%s)%s" % (repo, str(event.get("error") or "")[:120],
+                                                                  ", given up" if event.get("gave_up") else ""))
+
+    def delivery_lines(self) -> List[str]:
+        lines: List[str] = []
+        if self.satori_refused:
+            lines.append("satori: account refused (%s): no sync until it is fixed; the approved findings wait in "
+                         "satori-sync.json" % self.satori_refused)
+        reviews = {k: n for k, n in self.retries.items() if k != "sync_failed"}
+        if reviews or self.resumed or self.retries.get("sync_failed") or any(self.pending.values()):
+            lines.append("deliveries: reviews retried %s; syncs resumed %d, failed %d; pending at start: %d review(s), "
+                         "%d sync(s)" % (", ".join("%s %d" % kv for kv in sorted(reviews.items())) or "none",
+                                         self.resumed, self.retries.get("sync_failed", 0),
+                                         self.pending.get("reviews_pending", 0), self.pending.get("syncs_pending", 0)))
+        return lines
 
     def set_corpus(self, counts: Dict[str, Dict[str, int]]) -> None:
         """The corpus counts read now (:func:`corpus_counts`); the first ones of a pass are its baseline."""
@@ -424,6 +480,7 @@ class DashboardState:
         outcomes = ", ".join("%s %d" % (k, n) for k, n in sorted(self.outcomes.items()))
         if outcomes:
             lines.append("repositories: %s" % outcomes)
+        lines.extend(self.delivery_lines())
         lines.append("bottleneck: %s" % self.bottleneck())
         verification = self.verification_line()
         if verification:
@@ -529,9 +586,11 @@ class DashboardState:
     def summary_line(self, now: Optional[float] = None) -> str:
         t = self.totals()
         reviews = ", ".join("%s %d" % (k, n) for k, n in sorted(self.reviews.items())) or "none"
-        return ("repositories %d · findings %d · causal %d · verified %d · fixed %d · %s · peer review: %s · "
-                "synced %d" % (t.repos, t.findings, t.causal, t.verified, t.fixed, self.rate(now), reviews,
-                               self.synced))
+        synced = "synced %d%s" % (self.synced, " (%d resumed)" % self.resumed if self.resumed else "")
+        if self.satori_refused:
+            synced += " · Satori account refused"
+        return ("repositories %d · findings %d · causal %d · verified %d · fixed %d · %s · peer review: %s · %s"
+                % (t.repos, t.findings, t.causal, t.verified, t.fixed, self.rate(now), reviews, synced))
 
     def lane_rows(self) -> List[List[str]]:
         rows = []

@@ -12,7 +12,9 @@ stale key in the environment would otherwise take precedence).  Keys are never l
 
 Failure handling: a usage limit pauses every caller of the process until its reset time (callers skip,
 they do not wait); an HTTP 402 (no budget/credit) disables model calls for the rest of the process.
-Any other failure raises :class:`LLMError` and the caller falls back to its deterministic result.
+Any other failure raises :class:`LLMError` and the caller falls back to its deterministic result.  An error is
+``transient`` when it says nothing about the request - the call timed out, a usage limit (``retry_at``: its reset),
+the API answered 5xx, the CLI process ended without a reply - so a caller that can wait may ask again later.
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ _STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_UR
 _USAGE_LIMIT_RE = re.compile(r"(usage limit|rate limit|limit reached|hit your limit|out of extra usage)", re.I)
 _RESET_RE = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
 _BUDGET_RE = re.compile(r"(API Error: 402|\"budget_exhausted\"|api_error_status\"?:\s*402)")
+_API_ERROR_RE = re.compile(r"API Error: (\d{3})\b")
 MAX_PROMPT_CHARS = 400_000
 
 #: The only inherited variables (as in JSSpector's peer reviewer): Claude's own login (HOME / CLAUDE_CONFIG_DIR,
@@ -52,7 +55,14 @@ SAFE_ENV_NAMES = frozenset({
 
 
 class LLMError(Exception):
-    """A model call failed; the caller keeps its deterministic result."""
+    """A model call failed; the caller keeps its deterministic result.  ``transient``: the failure says nothing about
+    the request (see the module docstring), the same call may succeed later - not before ``retry_at`` (epoch seconds)
+    when it is set."""
+
+    def __init__(self, message: str = "", *, transient: bool = False, retry_at: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.transient = transient
+        self.retry_at = retry_at
 
 
 class LLMUnavailable(LLMError):
@@ -82,7 +92,8 @@ class _Gate:
                 raise LLMUnavailable("the AI budget is exhausted")
             if time.time() < self.paused_until:
                 raise LLMUnavailable("the model usage limit is reached until %s"
-                                     % datetime.fromtimestamp(self.paused_until, timezone.utc).isoformat())
+                                     % datetime.fromtimestamp(self.paused_until, timezone.utc).isoformat(),
+                                     transient=True, retry_at=self.paused_until)
 
     def pause(self, until: float) -> None:
         with self.lock:
@@ -171,7 +182,7 @@ def _run(argv: List[str], prompt: str, env: Dict[str, str], cwd: str, timeout_s:
         except OSError:
             proc.kill()
         proc.communicate()
-        raise LLMError("the model call timed out after %ds" % timeout_s)
+        raise LLMError("the model call timed out after %ds" % timeout_s, transient=True)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
@@ -249,11 +260,18 @@ class ClaudeCLI:
             reset = usage_limit_reset(detail if isinstance(envelope, dict) else text)
             if reset is not None:
                 GATE.pause(reset)
-                raise LLMUnavailable("the model usage limit is reached")
+                raise LLMUnavailable("the model usage limit is reached", transient=True, retry_at=reset)
             if isinstance(envelope, dict) and envelope.get("api_error_status") == 402:
                 GATE.exhaust()
                 raise LLMUnavailable("the AI budget is exhausted")
-            raise LLMError("the model call failed: %s" % detail.strip())
+            status = envelope.get("api_error_status") if isinstance(envelope, dict) else None
+            if not isinstance(status, int) or isinstance(status, bool):
+                found = _API_ERROR_RE.search(text)
+                status = int(found.group(1)) if found else None
+            # an API 5xx, or a CLI process that ended without any reply (it crashed or was killed)
+            transient = (status is not None and 500 <= status <= 599) or (
+                status is None and not isinstance(envelope, dict) and res.returncode != 0)
+            raise LLMError("the model call failed: %s" % detail.strip(), transient=transient)
         cost = envelope.get("total_cost_usd")
         return envelope, LLMReply(value=None, model=model, duration_s=round(duration, 3),
                                   cost_usd=float(cost) if isinstance(cost, (int, float)) else None,

@@ -104,6 +104,27 @@ def test_the_model_shows_a_budget_stop_as_a_drain():
     assert s.activity[-1] == "stopping safely: run budget (--run-minutes)"
 
 
+def test_the_deliveries_and_a_refused_account_are_shown():
+    s = DashboardState()
+    s.apply(ev("run.start", 1.0, run="r"))
+    s.apply(ev("online.deliveries", 2.0, reviews_pending=1, syncs_pending=2))
+    s.apply(ev("satori.sync", 3.0, repo="o/a", origin="resume", success=True, resumed=True))
+    s.apply(ev("peer_review.retry", 4.0, repo="o/b", outcome="approved", decision="publish_fixed"))
+    s.apply(ev("satori.sync", 5.0, repo="o/b", origin="review-retry", success=False, error="HTTP 500: boom",
+               pending=True))
+    assert s.synced == 1 and s.resumed == 1 and "synced 1 (1 resumed)" in s.summary_line()
+    assert s.delivery_lines() == ["deliveries: reviews retried approved 1; syncs resumed 1, failed 1; pending at "
+                                  "start: 1 review(s), 2 sync(s)"]
+    s.apply(ev("satori.account_refused", 6.0, reason="HTTP 403: PRO plan or better is required", status=403,
+               repo="o/c"))
+    assert s.summary_line().endswith("· Satori account refused")
+    assert s.delivery_lines()[0] == ("satori: account refused (HTTP 403: PRO plan or better is required): no sync "
+                                     "until it is fixed; the approved findings wait in satori-sync.json")
+    assert any(line.startswith("⚠ Satori refused the account") for line in s.activity)
+    s.apply(ev("run.start", 10.0, run="next"))
+    assert not s.satori_refused and s.resumed == 0 and not s.retries and s.delivery_lines() == []
+
+
 def test_a_resumed_pass_does_not_mix_the_previous_pass_into_the_dashboard():
     s = DashboardState()
     s.apply(ev("run.start", 1.0, run="old", runtime="docker", concurrency=2))

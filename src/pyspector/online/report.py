@@ -451,6 +451,9 @@ class OnlineSummary:
     notes: List[str] = field(default_factory=list)
     config: Dict[str, Any] = field(default_factory=dict)
     resources: Dict[str, Any] = field(default_factory=dict)   # verification slots, disk floor, BuildKit cache
+    # the Satori syncs ("satori": synced, resumed, failed, skipped, gave_up, pending, account_refused) and the peer
+    # reviews retried after a transient failure ("peer_review_retries") of the pass
+    delivery: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -460,6 +463,7 @@ class OnlineSummary:
             "counts": dict(sorted(self.counts.items())), "queue": dict(sorted(self.queue.items())),
             "metrics": self.metrics.to_dict(), "repos": list(self.repos), "evolution": self.evolution,
             "notes": list(self.notes), "config": self.config, "resources": self.resources,
+            "delivery": self.delivery,
         }
 
     def to_json(self, indent: Optional[int] = 2) -> str:
@@ -476,7 +480,8 @@ class OnlineSummary:
             queue={str(k): int(v) for k, v in (data.get("queue") or {}).items()},
             metrics=Metrics.from_dict(data.get("metrics") or {}), repos=list(data.get("repos") or []),
             evolution=dict(data.get("evolution") or {}), notes=[str(n) for n in (data.get("notes") or [])],
-            config=dict(data.get("config") or {}), resources=dict(data.get("resources") or {}))
+            config=dict(data.get("config") or {}), resources=dict(data.get("resources") or {}),
+            delivery=dict(data.get("delivery") or {}))
 
     def render(self) -> str:
         m = self.metrics
@@ -519,8 +524,30 @@ class OnlineSummary:
             else:
                 lines.append("  evolution: disabled (%s)" % ev.get("reason", "n/a"))
         lines.extend("  " + line for line in resource_lines(self.resources))
+        lines.extend(_delivery_lines(self.delivery))
         lines.extend("  note: " + n for n in self.notes)
         return "\n".join(lines)
+
+
+def _delivery_lines(delivery: Mapping[str, Any]) -> List[str]:
+    lines: List[str] = []
+    sync = delivery.get("satori") if isinstance(delivery, Mapping) else None
+    if isinstance(sync, Mapping):
+        n = {k: int(_num(sync.get(k))) for k in ("synced", "resumed", "failed", "skipped", "gave_up", "pending")}
+        lines.append("  satori: %d synced (%d resumed), %d failed, %d skipped, %d given up; %d pending"
+                     % (n["synced"], n["resumed"], n["failed"], n["skipped"], n["gave_up"], n["pending"]))
+        if sync.get("account_refused"):
+            lines.append("  satori: the account was refused (%s): no further sync was attempted in this pass; the "
+                         "approved findings wait in satori-sync.json for the next one" % sync["account_refused"])
+    reviews = delivery.get("peer_review_retries") if isinstance(delivery, Mapping) else None
+    if isinstance(reviews, Mapping):
+        n = {k: int(_num(reviews.get(k))) for k in ("deferred", "approved", "reviewed", "failed", "gave_up",
+                                                     "obsolete", "pending")}
+        lines.append("  peer-review retries: %d deferred, %d approved, %d reviewed otherwise, %d failed again, "
+                     "%d given up, %d obsolete; %d pending" % (n["deferred"], n["approved"], n["reviewed"],
+                                                               n["failed"], n["gave_up"], n["obsolete"],
+                                                               n["pending"]))
+    return lines
 
 
 # --------------------------------------------------------------------------------------------

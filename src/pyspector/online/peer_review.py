@@ -18,6 +18,11 @@ The controller, never the model, authors the evidence digest, the reviewer ident
 hash of an approved fix.  This module has no Satori, GitHub or recipe-store capability: callers act only on a
 validated :class:`PeerReviewVerdict`.
 
+A review whose model call failed for a transient reason (it timed out, hit a usage limit, the API answered 5xx, the
+CLI process died without a reply) is deferred, not dropped: :class:`DeferredReviews` keeps its staged evidence, and
+the controller asks again later in the pass and at the next pass (:func:`rerun_review`), a bounded number of times.
+The finding is not published until a verdict allows it.
+
 Python 3.9 compatible.
 """
 from __future__ import annotations
@@ -33,7 +38,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from pyspector.online.delivery import RetryLedger
+
 POLICY = "pyspector-peer-review"
+#: Counted failed attempts of one review (the first one included) before its finding is left unreviewed.
+MAX_REVIEW_ATTEMPTS = 3
 DECISIONS = frozenset({"publish_fixed", "publish_unfixed", "retry_fix", "hold_inconclusive",
                        "delete_false_positive"})
 PUBLISHABLE = frozenset({"publish_fixed", "publish_unfixed"})
@@ -125,6 +134,8 @@ class PeerReviewRun:
     error: Optional[str] = None
     cost_usd: Optional[float] = None
     cached: bool = False
+    transient: bool = False               # the error says nothing about the finding: asking again may succeed
+    retry_at: Optional[float] = None      # a usage limit: not before this epoch time
 
 
 # --------------------------------------------------------------------------------------------
@@ -286,6 +297,14 @@ def _relativize(value: Any, prefixes: Tuple[str, ...]) -> Any:
     return value
 
 
+def checkout_prefixes(subject: Path) -> Tuple[str, ...]:
+    """The spellings of a checkout path that :func:`_relativize` strips (longest first).  They do not need the
+    checkout itself: once the directory is gone (its parents unchanged) they are the same."""
+    real = os.path.realpath(str(subject))
+    return tuple(sorted({real.rstrip("/") + "/", str(Path(subject).resolve()).rstrip("/") + "/",
+                         str(subject).rstrip("/") + "/"}, key=len, reverse=True))
+
+
 def _locations(finding: Mapping[str, Any]) -> List[Tuple[str, List[str], List[int]]]:
     found: Dict[str, Dict[str, set]] = {}
 
@@ -400,10 +419,7 @@ def prepare_review_bundle(*, subject: Path, repository: str, revision: str, find
         raise ValueError("peer review requires a repository and a pinned revision")
     if not Path(subject).is_dir():
         raise ValueError("the peer-review subject checkout is missing")
-    real = os.path.realpath(str(subject))
-    prefixes = tuple(sorted({real.rstrip("/") + "/", str(Path(subject).resolve()).rstrip("/") + "/",
-                             str(subject).rstrip("/") + "/"}, key=len, reverse=True))
-    selected = _relativize(dict(finding), prefixes)
+    selected = _relativize(dict(finding), checkout_prefixes(subject))
     fix = selected.get("fix") if isinstance(selected.get("fix"), dict) else None
     diff = fix.get("diff") if fix else None
     fix_diff_sha256 = text_sha256(diff) if isinstance(diff, str) and diff else None
@@ -568,7 +584,8 @@ def run_peer_review(bundle: ReviewBundle, config: Optional[PeerReviewConfig] = N
         reply = cli.ask_structured(bundle.prompt, verdict_schema(), model=config.model,
                                    effort=config.reasoning_effort, timeout_s=config.timeout_s)
     except LLMError as exc:
-        return PeerReviewRun(bundle=bundle, elapsed_s=round(clock() - started, 3), error="peer-review: %s" % exc)
+        return PeerReviewRun(bundle=bundle, elapsed_s=round(clock() - started, 3), error="peer-review: %s" % exc,
+                             transient=bool(getattr(exc, "transient", False)), retry_at=getattr(exc, "retry_at", None))
     elapsed = round(clock() - started, 3)
     try:
         value = normalize_controller_fields(reply.value, bundle, config, elapsed)
@@ -768,16 +785,30 @@ Reviewer = Callable[[ReviewBundle], PeerReviewRun]
 
 
 @dataclass
+class DeferredReview:
+    """A review whose model call failed for a transient reason: asked again later from the same staged evidence."""
+
+    bundle: ReviewBundle
+    finding: Dict[str, Any]               # the finding as it was staged (without its ``peer_review``)
+    error: str
+    retry_at: Optional[float] = None
+
+
+@dataclass
 class ReviewSummary:
     decisions: Dict[str, int] = field(default_factory=dict)
-    failed: int = 0
+    failed: int = 0                       # every review without a verdict, the deferred ones included
     cost_usd: float = 0.0
     approved: List[Dict[str, Any]] = field(default_factory=list)
+    deferred: List[DeferredReview] = field(default_factory=list)
+    reviewed: List[str] = field(default_factory=list)      # evidence digests a verdict settled
 
     def counts(self) -> Dict[str, int]:
         out = dict(self.decisions)
-        if self.failed:
-            out["failed"] = self.failed
+        if self.failed - len(self.deferred):
+            out["failed"] = self.failed - len(self.deferred)
+        if self.deferred:
+            out["deferred"] = len(self.deferred)
         return out
 
 
@@ -786,7 +817,8 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
                   bundles_dir: Optional[Path] = None, cancelled: Callable[[], bool] = lambda: False,
                   precedents: Optional[PrecedentStore] = None) -> ReviewSummary:
     """Review every verified finding of a JSON v2 ``document`` (its ``issues``; mutated: each reviewed finding gets
-    ``peer_review``, the verdict or the error) and collect the publishable findings."""
+    ``peer_review``, the verdict or the error) and collect the publishable findings.  A review that failed for a
+    transient reason is in ``deferred`` (its ``peer_review`` says ``"retry": "deferred"``) to be asked again later."""
     summary = ReviewSummary()
     findings = next((document[k] for k in ("issues", "findings") if isinstance(document.get(k), list)), [])
     for index, finding in enumerate(findings):
@@ -817,8 +849,15 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
         summary.cost_usd = round(summary.cost_usd + (run.cost_usd or 0.0), 6)
         if run.verdict is None:
             summary.failed += 1
+            staged = {k: v for k, v in finding.items() if k != "peer_review"}
             finding["peer_review"] = {"error": run.error or "peer-review-failed", "policy": POLICY}
+            if run.transient:
+                finding["peer_review"]["retry"] = "deferred"
+                summary.deferred.append(DeferredReview(bundle=bundle, finding=staged,
+                                                       error=run.error or "peer-review-failed",
+                                                       retry_at=run.retry_at))
             continue
+        summary.reviewed.append(bundle.artifact_sha256)
         summary.decisions[run.verdict.decision] = summary.decisions.get(run.verdict.decision, 0) + 1
         finding["peer_review"] = dict(run.verdict.raw, cached=run.cached)
         agreement = precedent_agreement(earlier, run.verdict.decision, bundle.fix_diff_sha256)
@@ -832,9 +871,69 @@ def review_report(document: Dict[str, Any], *, subject: Path, repository: str, r
     return summary
 
 
-__all__ = ["held_exploits", 
-    "DECISIONS", "POLICY", "PUBLISHABLE", "PeerReviewConfig", "PeerReviewRun", "PeerReviewVerdict", "ReviewBundle",
-    "PrecedentStore", "ReviewCache", "ReviewSummary", "normalize_controller_fields", "precedent_agreement",
-    "prepare_review_bundle", "review_prompt",
+# --------------------------------------------------------------------------------------------
+# deferred reviews
+# --------------------------------------------------------------------------------------------
+
+class DeferredReviews(RetryLedger):
+    """``peer-review-retries.json``: the reviews deferred by a transient failure, by evidence digest, each with its
+    payload (the staged evidence, the finding, its repository's ``report.json`` and checkout path) in
+    ``peer-review-retries/<digest>.json`` (:class:`~pyspector.online.delivery.RetryLedger`).  ``failed`` keeps the
+    reviews given up after :data:`MAX_REVIEW_ATTEMPTS` failed attempts or a failure that is not transient."""
+
+    def __init__(self, path: Path, *, max_attempts: int = MAX_REVIEW_ATTEMPTS, backoff_s: Optional[float] = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        super().__init__(path, max_attempts=max_attempts, backoff_s=backoff_s, clock=clock)
+
+    def defer(self, item: DeferredReview, *, report: Path, checkout: Path) -> Dict[str, Any]:
+        """Keep a deferred review (its failed attempt counted unless it was a usage limit); the entry says
+        ``gave_up`` when it is not retried again."""
+        bundle = item.bundle
+        finding = json.loads(json.dumps(item.finding, default=str))
+        self.queue(bundle.artifact_sha256,
+                   {"repository": bundle.repository, "revision": bundle.revision, "fingerprint": bundle.fingerprint,
+                    "finding_id": str(finding.get("finding_id") or "")},
+                   {"evidence": bundle.evidence, "finding": finding, "report": str(report),
+                    "checkout": str(checkout)})
+        return self.failed_attempt(bundle.artifact_sha256, item.error, counted=item.retry_at is None,
+                                   retry_at=item.retry_at)
+
+
+def bundle_from_evidence(evidence: Mapping[str, Any], root: Optional[Path] = None) -> ReviewBundle:
+    """The review bundle of evidence staged earlier (its digest and prompt are derived from it again)."""
+    staged = json.loads(json.dumps(evidence))
+    bundle = ReviewBundle(repository=str(staged.get("repository") or ""), revision=str(staged.get("revision") or ""),
+                          fingerprint=str(staged.get("finding_fingerprint") or ""), artifact_sha256=sha256_of(staged),
+                          fix_diff_sha256=staged.get("fix_diff_sha256"), evidence=staged, prompt="", root=root)
+    return ReviewBundle(**{**bundle.__dict__, "prompt": review_prompt(bundle)})
+
+
+def rerun_review(payload: Mapping[str, Any], key: str, *, reviewer: Reviewer, config: PeerReviewConfig,
+                 cache: Optional[ReviewCache] = None, precedents: Optional[PrecedentStore] = None) -> PeerReviewRun:
+    """Ask again for the verdict of a deferred review, from the evidence staged the first time (``key`` is its
+    digest).  A validated cached verdict of the same evidence is reused."""
+    evidence = payload.get("evidence")
+    if not isinstance(evidence, Mapping):
+        raise ValueError("the deferred review has no staged evidence")
+    bundle = bundle_from_evidence(evidence)
+    if bundle.artifact_sha256 != key or not bundle.fingerprint or not bundle.revision:
+        raise ValueError("the deferred review's evidence does not match its digest")
+    cached = cache.get(bundle, config) if cache is not None else None
+    if cached is not None:
+        return PeerReviewRun(bundle=bundle, verdict=cached, cached=True)
+    run = reviewer(bundle)
+    if cache is not None:
+        cache.put(run)
+    finding_id = str((payload.get("finding") or {}).get("finding_id") or "")
+    if run.verdict is not None and precedents is not None:
+        precedents.put(bundle.repository, finding_id, run)
+    return run
+
+
+__all__ = ["held_exploits",
+    "DECISIONS", "MAX_REVIEW_ATTEMPTS", "POLICY", "PUBLISHABLE", "DeferredReview", "DeferredReviews",
+    "PeerReviewConfig", "PeerReviewRun", "PeerReviewVerdict", "ReviewBundle",
+    "PrecedentStore", "ReviewCache", "ReviewSummary", "bundle_from_evidence", "checkout_prefixes",
+    "normalize_controller_fields", "precedent_agreement", "prepare_review_bundle", "rerun_review", "review_prompt",
     "review_report", "reviewed_finding", "run_peer_review", "source_contexts", "validate_verdict", "verdict_schema",
 ]

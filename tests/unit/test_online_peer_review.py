@@ -282,6 +282,128 @@ def test_review_report_reviews_verified_findings_once_and_collects_publishable_o
                   cache=cache)
 
 
+def test_a_review_failing_for_a_transient_reason_is_deferred_and_its_finding_not_approved(checkout, tmp_path):
+    document = {"issues": [finding(checkout), finding(checkout, fix=False, fingerprint="fp-3")]}
+
+    def reviewer(bundle):
+        if bundle.fingerprint == "fp-3":
+            return PeerReviewRun(bundle=bundle, error="peer-review: the model call timed out after 600s",
+                                 transient=True)
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 2.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    summary = review_report(document, subject=checkout, repository="o/r", revision=REV, config=PeerReviewConfig(),
+                            reviewer=reviewer, bundles_dir=tmp_path / "bundles")
+    assert summary.counts() == {"publish_fixed": 1, "deferred": 1}
+    assert [f["fingerprint"] for f in summary.approved] == ["fp-1"]
+    held = document["issues"][1]["peer_review"]
+    assert held["retry"] == "deferred" and "timed out" in held["error"]
+    [deferred] = summary.deferred
+    assert deferred.bundle.fingerprint == "fp-3" and "peer_review" not in deferred.finding
+    assert summary.reviewed == [prepare_review_bundle(subject=checkout, repository="o/r", revision=REV,
+                                                      finding=finding(checkout)).artifact_sha256]
+
+
+def test_only_the_model_failures_that_say_nothing_about_the_finding_are_transient(checkout):
+    import subprocess
+
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+
+    def answering(rc, stdout, stderr=""):
+        return ClaudeCLI(runner=lambda argv, prompt, env, cwd, timeout_s: subprocess.CompletedProcess(
+            argv, rc, stdout, stderr))
+
+    server = json.dumps({"type": "result", "is_error": True, "result": "API Error: 500 Internal server error",
+                         "api_error_status": 500})
+    assert run_peer_review(bundle, PeerReviewConfig(), answering(1, server)).transient
+    assert run_peer_review(bundle, PeerReviewConfig(), answering(-9, "")).transient        # the CLI process died
+    invalid = run_peer_review(bundle, PeerReviewConfig(), ClaudeCLI(runner=envelope_runner(
+        verdict(bundle, exploit__oracle_kind="generic"), [])))
+    assert invalid.verdict is None and not invalid.transient                              # a verdict, wrong
+    refused = json.dumps({"type": "result", "is_error": True, "result": "Invalid API key", "api_error_status": 401})
+    assert not run_peer_review(bundle, PeerReviewConfig(), answering(1, refused)).transient
+
+
+def test_a_deferred_review_is_asked_again_from_the_evidence_staged_the_first_time(checkout, tmp_path):
+    staged = finding(checkout)
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=staged,
+                                   root=tmp_path / "b1")
+    ledger = PR.DeferredReviews(tmp_path / "peer-review-retries.json", backoff_s=60.0)
+    entry = ledger.defer(PR.DeferredReview(bundle=bundle, finding=staged, error="peer-review: timed out"),
+                         report=tmp_path / "report.json", checkout=checkout)
+    assert entry["attempts"] == 1 and not entry["gave_up"]
+    limited = ledger.defer(PR.DeferredReview(bundle=bundle, finding=staged, error="usage limit", retry_at=9e9),
+                           report=tmp_path / "report.json", checkout=checkout)
+    assert limited["attempts"] == 1 and limited["next_attempt_at"] == 9e9    # a usage limit spends no attempt
+    (checkout / "app.py").unlink()                     # the checkout is gone by the time the review is asked again
+    asked: List[Any] = []
+
+    def reviewer(again):
+        asked.append(again)
+        raw = normalize_controller_fields(verdict(again), again, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=again, verdict=validate_verdict(raw, again, PeerReviewConfig()))
+
+    cache = ReviewCache(tmp_path / "reviews.json")
+    payload = ledger.payload(bundle.artifact_sha256)
+    run = PR.rerun_review(payload, bundle.artifact_sha256, reviewer=reviewer, config=PeerReviewConfig(), cache=cache)
+    assert run.verdict.decision == "publish_fixed" and asked[0].artifact_sha256 == bundle.artifact_sha256
+    assert asked[0].prompt == bundle.prompt
+    again = PR.rerun_review(payload, bundle.artifact_sha256, reviewer=reviewer, config=PeerReviewConfig(), cache=cache)
+    assert again.cached and len(asked) == 1
+    payload["evidence"]["revision"] = "b" * 40
+    with pytest.raises(ValueError):
+        PR.rerun_review(payload, bundle.artifact_sha256, reviewer=reviewer, config=PeerReviewConfig())
+
+
+def test_a_finding_whose_review_was_deferred_is_filed_once_a_later_attempt_approves_it(tmp_path_factory):
+    from test_online_pipeline import make_ctx, row, verified_pipeline
+    from test_online_satori import FakeSatori
+    from pyspector.online.pipeline import REVIEW_RETRIES, apply_deferred_review, process_repo, sync_approved
+    from pyspector.online.satori import SatoriClient
+
+    plain = tmp_path_factory.mktemp("deferred")
+    calls: List[Any] = []
+
+    def reviewer(bundle):
+        calls.append(bundle)
+        if len(calls) == 1:
+            return PeerReviewRun(bundle=bundle, error="peer-review: the model call timed out after 600s",
+                                 transient=True)
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    fake = FakeSatori()
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), peer_reviewer=reviewer,
+                   satori_client=SatoriClient(runner=fake, env={"PATH": "/bin"}))
+    ctx.options.satori_sync = True                # the fake options allow local_only; the sync itself is faked
+    result = process_repo(row(), ctx)
+    repo_dir = ctx.run_dir.repo_dir("local/app-1")
+    assert result.outcome == "done" and result.peer_review == {"deferred": 1} and result.satori == {}
+    assert fake.calls == [] and json.loads((repo_dir / "approved.json").read_text())["findings"] == []
+    ledger = PR.DeferredReviews(ctx.run_dir.root / REVIEW_RETRIES)
+    [(key, entry)] = ledger.due(due_only=False)
+    payload = ledger.payload(key)
+    # what the controller does later in the pass (or at the next pass start)
+    run = PR.rerun_review(payload, key, reviewer=reviewer, config=PeerReviewConfig())
+    outcome, approved = apply_deferred_review(ctx.run_dir, entry, payload, run)
+    ledger.finish(key)
+    assert outcome == "approved" and [f["peer_review"]["decision"] for f in approved] == ["publish_fixed"]
+    synced = sync_approved(ctx.options, ctx.run_dir, entry["repository"], entry["revision"],
+                           Path(payload["checkout"]), None, json.loads((repo_dir / "report.json").read_text()),
+                           approved, cancelled=lambda: False)
+    assert synced.success and len(fake.reports) == 1
+    staged = fake.staged["report"]["issues"][0]
+    assert staged["peer_review"]["decision"] == "publish_fixed" and not staged["file_path"].startswith("/")
+    report = json.loads((repo_dir / "report.json").read_text())
+    review = report["issues"][0]["peer_review"]
+    assert review["decision"] == "publish_fixed" and review["deferred"] is True
+    assert json.loads((repo_dir / "approved.json").read_text())["findings"][0]["fingerprint"] == entry["fingerprint"]
+    assert json.loads((repo_dir / "result.json").read_text())["peer_review"] == {"publish_fixed": 1}
+    assert ledger.counts() == {"pending": 0, "failed": 0}
+    # recorded once: the same verdict again finds the finding reviewed
+    assert apply_deferred_review(ctx.run_dir, entry, payload, run) == ("obsolete", [])
+
+
 # ---- online wiring ---------------------------------------------------------------------------------------------
 
 def test_online_peer_review_defaults_and_conflicts(monkeypatch):

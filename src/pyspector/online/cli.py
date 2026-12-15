@@ -50,8 +50,10 @@ resource limits and a structured timing log.
 \b
 State lives in --state-dir: online.lock, state.json, queue.sqlite, events.jsonl, summary.json and
 runs/<owner>__<repo>/ (the PRIVATE evidence of each repository).  Re-running the same command resumes: completed
-repositories are skipped and interrupted ones are retried.  Create <state-dir>/stop.flag, or press Ctrl-C once, for a
-graceful stop (in-flight work drains for --run-drain-minutes); a second Ctrl-C stops hard.
+repositories are skipped and interrupted ones are retried.  satori-sync.json keeps each Satori sync until Satori
+confirmed it and peer-review-retries.json the peer reviews a transient model failure deferred: both are retried
+later in the pass and at the start of the next one, a bounded number of times.  Create <state-dir>/stop.flag, or press
+Ctrl-C once, for a graceful stop (in-flight work drains for --run-drain-minutes); a second Ctrl-C stops hard.
 
 \b
 --local-only   no remote effects at all: no GitHub API, no network clone (only local paths in --repos), no push.
@@ -202,8 +204,10 @@ def _echo_err(message: str) -> None:
               help="Model of the peer review (default claude-opus-5-5).")
 @click.option("--satori-sync", "satori_sync", is_flag=True, default=False,
               help="Explicit opt-in: synchronize the peer-approved findings of each repository to Satori as one "
-                   "private execution (idempotent per repository, revision and evidence) and confirm them as TP.  "
-                   "Needs the peer review and the satori-v2 CLI.")
+                   "private execution (idempotent per repository, revision and evidence) and confirm them as TP once "
+                   "Satori marked them EXPLOITABLE.  A sync that does not complete is resumed later; once Satori "
+                   "refuses the account, no further sync is attempted in the run.  Needs the peer review and the "
+                   "satori-v2 CLI.")
 @click.option("--satori-profile", "satori_profile", type=str, default=None,
               help="Satori credential profile of the sync (default: $SATORI_PROFILE, else `default`).")
 @click.option("--no-tui", "no_tui", is_flag=True, default=False,

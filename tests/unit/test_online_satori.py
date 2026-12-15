@@ -12,9 +12,10 @@ import pytest
 
 from cvss import CVSS4
 
+from pyspector.online.delivery import AccountRefusal
 from pyspector.online.satori import (
-    SatoriClient, SatoriError, SyncState, approved_findings, build_label, playbook_commands, satori_error, sync_key,
-    sync_report, synchronize,
+    LOCAL_SYNC_TIMEOUT_S, MAX_SYNC_ATTEMPTS, SatoriClient, SatoriError, SyncState, approved_findings, build_label,
+    playbook_commands, resume_pending, satori_error, sync_key, sync_report, synchronize,
 )
 
 REV = "a" * 40
@@ -22,10 +23,12 @@ REPO = "owner/app"
 
 
 class FakeSatori:
-    """Just enough of satori-v2: ``local --sync`` ingests the staged report's ``issues`` by running the replay."""
+    """Just enough of satori-v2: ``local --sync`` ingests the staged report's ``issues`` by running the replay.  An
+    issue is marked EXPLOITABLE (as Satori's verification-aware parser does for a finding whose exploitation is
+    verified) ``exploitable_after`` listings after it materialized, or never with ``exploitable=False``."""
 
     def __init__(self, *, refuse_local: Optional[int] = None, materialize_after: int = 0,
-                 refuse_advisory: Optional[int] = None) -> None:
+                 refuse_advisory: Optional[int] = None, exploitable_after: int = 0, exploitable: bool = True) -> None:
         self.calls: List[List[str]] = []
         #: issue id -> its security advisory (Satori creates one draft per issue)
         self.advisories: Dict[str, Dict[str, Any]] = {}
@@ -34,6 +37,8 @@ class FakeSatori:
         self.issues: Dict[str, List[Dict[str, Any]]] = {}
         self.refuse_local = refuse_local
         self.materialize_after = materialize_after
+        self.exploitable_after = exploitable_after
+        self.exploitable = exploitable
         self.staged: Dict[str, Any] = {}
         self.envs: List[Dict[str, str]] = []
 
@@ -46,6 +51,8 @@ class FakeSatori:
         ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")  # noqa: E731
         if args[0] == "whoami":
             return ok("Profile: default\nName: Tester\n")
+        if args[:2] == ["config", "token"]:
+            return subprocess.CompletedProcess(argv, 1, "", "No token configured\n")
         if args[0] == "local":
             if self.refuse_local:
                 return subprocess.CompletedProcess(argv, 1, json.dumps(
@@ -72,6 +79,8 @@ class FakeSatori:
             located = report.get("findings") or []
             self.issues[rid] = [{"id": "%s-i%d" % (rid, n), "source": "TOOL", "repository": repo, "status": "OPEN",
                                  "exploitability": "UNKNOWN", "rule": i["rule_id"],
+                                 "verified": n < len(located) and (located[n].get("exploitation") or {}).get(
+                                     "outcome") == "verified",
                                  "snapshot": ({"filePath": located[n]["file"], "lineNumber": located[n]["line"]}
                                               if n < len(located) else {})}
                                 for n, i in enumerate(report["issues"])]
@@ -85,6 +94,10 @@ class FakeSatori:
             report = next(r for r in self.reports if r["id"] == rid)
             report["polls"] += 1
             items = self.issues[rid] if report["polls"] > self.materialize_after else []
+            for issue in items:
+                if (self.exploitable and issue["verified"]
+                        and report["polls"] > self.materialize_after + self.exploitable_after):
+                    issue["exploitability"] = "EXPLOITABLE"
             return ok(json.dumps({"total": len(items), "items": items}))
         if args[0] == "issue" and args[2] == "advisory":
             if self.refuse_advisory:
@@ -161,7 +174,7 @@ def test_one_private_execution_is_created_confirmed_as_tp_and_never_duplicated(s
     fake = FakeSatori(materialize_after=1)
     out = sync(fake, state, finding(), finding("fp-2", "publish_unfixed"))
     assert out.success and out.execution_id == "rep-1" and out.issues == 2 and not out.duplicate
-    assert out.exploitability == {"UNKNOWN": 2}
+    assert out.exploitability == {"EXPLOITABLE": 2}
     args = fake.staged["args"]
     assert args[args.index("--visibility") + 1] == "private" and args[-1] == "--sync"
     assert args[args.index("--repo") + 1] == REPO
@@ -174,6 +187,7 @@ def test_one_private_execution_is_created_confirmed_as_tp_and_never_duplicated(s
     assert fake.envs[0]["SATORI_PROFILE"] == "research"
     data = json.loads(state.path.read_text())
     assert data["pending"] == {} and data["synced"][out.key]["confirmed_status"] == "TP"
+    assert not state.payload_path(out.key).exists()                 # a confirmed sync keeps no payload
     again = sync(fake, state, finding(), finding("fp-2", "publish_unfixed"))
     assert again.success and again.duplicate and len(fake.reports) == 1
 
@@ -241,6 +255,141 @@ def test_a_refused_account_is_reported_and_the_work_stays_pending(state):
     out = sync(fake, state, finding())
     assert not out.success and out.account_refused and "HTTP 403" in out.error
     assert out.key in json.loads(state.path.read_text())["pending"]
+    assert out.pending and out.attempts == 0                       # the account, not this sync: no attempt spent
+
+
+def test_a_refused_account_stops_every_later_sync_of_the_run(tmp_path):
+    """As JSSpector's sync: after Satori refused the account, no other sync of the run reaches Satori; the approved
+    findings wait in satori-sync.json and the next pass resumes them once the account works."""
+    reported = []
+    refusal = AccountRefusal(on_refused=lambda reason, status, repo: reported.append((reason, status, repo)))
+    state = SyncState(tmp_path / "satori-sync.json")
+    fake = FakeSatori(refuse_local=403)
+    first = sync(fake, state, finding(), refusal=refusal)
+    assert first.account_refused and refusal.is_set() and refusal.status == 403 and "HTTP 403" in refusal.reason
+    assert reported == [(refusal.reason, 403, REPO)]
+    asked = len(fake.calls)
+    second = sync(fake, state, finding("fp-2"), refusal=refusal)
+    assert not second.success and second.skipped and second.pending and "refused the account" in second.error
+    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
+    assert list(resume_pending(state, client, refusal=refusal)) == []
+    assert len(fake.calls) == asked and reported == [(refusal.reason, 403, REPO)]
+    pending = json.loads(state.path.read_text())["pending"]
+    assert set(pending) == {first.key, second.key} and all(e["attempts"] == 0 for e in pending.values())
+    fake.refuse_local = None                                       # the account was fixed before the next pass
+    resumed = [r for _key, _entry, r in resume_pending(state, client, refusal=AccountRefusal(), sleep=lambda s: None)]
+    assert [r.success for r in resumed] == [True, True] and len(fake.reports) == 2
+    assert json.loads(state.path.read_text())["pending"] == {}
+
+
+def test_an_issue_is_confirmed_as_tp_only_once_satori_marks_it_exploitable(state):
+    """As JSSpector's sync: Satori materializes the issue, its verification-aware parser marks it EXPLOITABLE, and
+    only then is it promoted to TP."""
+    fake = FakeSatori(exploitable_after=2)
+    out = sync(fake, state, finding())
+    assert out.success and out.exploitability == {"EXPLOITABLE": 1}
+    promoted = next(n for n, c in enumerate(fake.calls) if c[1:2] == ["issue"] and "status" in c)
+    # two listings still said UNKNOWN, the third EXPLOITABLE: the promotion came after it
+    assert sum(1 for c in fake.calls[:promoted] if c[1:3] == ["--json", "issues"]) == 3
+
+
+def test_an_issue_satori_never_marks_exploitable_is_not_confirmed_and_stays_pending(state):
+    fake = FakeSatori(exploitable=False)
+    ticks = iter(range(0, 10_000, 50))
+    out = sync(fake, state, finding(), clock=lambda: float(next(ticks)), materialize_timeout_s=120)
+    assert not out.success and "did not mark the 1 finding(s) EXPLOITABLE" in out.error
+    assert out.exploitability == {"UNKNOWN": 1}
+    assert not [c for c in fake.calls if "status" in c]                 # never promoted to TP
+    data = json.loads(state.path.read_text())
+    assert data["synced"] == {} and data["pending"][out.key]["attempts"] == 1 and out.pending
+
+
+class Crash(BaseException):
+    """The process ends in the middle of a sync (a kill, a crash): nothing after it runs."""
+
+
+def test_a_sync_interrupted_by_a_crash_is_resumed_from_its_record_without_a_second_execution(tmp_path):
+    """As JSSpector's: the reviewed sync is recorded before Satori is touched and survives a restart; resumed, it
+    finds the execution it created by its key instead of creating another."""
+    fake = FakeSatori()
+    armed = [True]
+
+    def crashing(argv, env, timeout_s):
+        if armed[0] and argv[1:3] == ["--json", "issues"]:
+            armed[0] = False
+            raise Crash()
+        return fake(argv, env, timeout_s)
+
+    path = tmp_path / "satori-sync.json"
+    with pytest.raises(Crash):
+        sync(crashing, SyncState(path), finding(), finding("fp-2", "publish_unfixed"))
+    assert fake.made("local") == 1 and fake.issues["rep-1"][0]["status"] == "OPEN"
+    restarted = SyncState(path)
+    [(key, entry, out)] = list(resume_pending(restarted, SatoriClient(runner=fake, env={"PATH": "/bin"}),
+                                              sleep=lambda s: None))
+    assert out.success and out.resumed and out.key == key and entry["repository"] == REPO
+    assert fake.made("local") == 1 and all(i["status"] == "TP" for i in fake.issues["rep-1"])
+    data = json.loads(path.read_text())
+    assert data["pending"] == {} and data["synced"][key]["execution_id"] == "rep-1"
+    assert not restarted.payload_path(key).exists()
+    assert list(resume_pending(restarted, SatoriClient(runner=fake, env={"PATH": "/bin"}))) == []
+
+
+def test_a_sync_cut_short_by_a_stop_spends_no_attempt_and_is_completed_later(state):
+    fake = FakeSatori(materialize_after=10_000)
+    stopping = []
+    out = sync(fake, state, finding(), sleep=lambda s: stopping.append(1), cancelled=lambda: bool(stopping))
+    assert not out.success and out.error == "cancelled" and out.pending and out.attempts == 0
+    fake.materialize_after = 0
+    [(_key, _entry, later)] = list(resume_pending(state, SatoriClient(runner=fake, env={"PATH": "/bin"}),
+                                                  sleep=lambda s: None))
+    assert later.success and later.resumed and fake.made("local") == 1
+
+
+def test_pending_syncs_wait_their_backoff_and_are_given_up_after_the_last_attempt(tmp_path):
+    now = [1000.0]
+    state = SyncState(tmp_path / "satori-sync.json", backoff_s=60.0, clock=lambda: now[0])
+    fake = FakeSatori(materialize_after=10_000)                       # Satori never materializes the issue
+    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
+    slow = dict(clock=iter(range(0, 10 ** 6, 50)).__next__, materialize_timeout_s=120, sleep=lambda s: None)
+    out = sync(fake, state, finding(), **slow)
+    assert out.attempts == 1 and out.pending and "did not materialize" in out.error
+    assert state.due(due_only=True) == []                              # later in the pass: after its backoff
+    assert [k for k, _ in state.due(due_only=False)] == [out.key]      # at the next pass start: whatever its backoff
+    now[0] += 60.0
+    assert [k for k, _ in state.due(due_only=True)] == [out.key]
+    for attempt in range(2, MAX_SYNC_ATTEMPTS + 1):
+        [(_key, _entry, again)] = list(resume_pending(state, client, **slow))
+        assert again.attempts == attempt and not again.success
+    assert again.gave_up and not again.pending
+    data = json.loads(state.path.read_text())
+    assert data["pending"] == {} and data["failed"][out.key]["attempts"] == MAX_SYNC_ATTEMPTS
+    assert state.payload(out.key) is not None                          # kept for the record
+    assert list(resume_pending(state, client, **slow)) == [] and fake.made("local") == 1
+
+
+def test_a_pending_sync_whose_findings_no_longer_match_its_key_is_given_up_untouched(state):
+    fake = FakeSatori(materialize_after=10_000)
+    out = sync(fake, state, finding(), clock=iter(range(0, 10 ** 6, 50)).__next__, materialize_timeout_s=120)
+    payload = state.payload(out.key)
+    payload["findings"][0]["peer_review"]["decision"] = "hold_inconclusive"
+    state.payload_path(out.key).write_text(json.dumps(payload))
+    asked = len(fake.calls)
+    [(_key, _entry, again)] = list(resume_pending(state, SatoriClient(runner=fake, env={"PATH": "/bin"})))
+    assert again.gave_up and "approved peer review" in again.error and len(fake.calls) == asked
+
+
+def test_a_sync_whose_execution_may_still_be_created_elsewhere_is_not_resumed_yet(tmp_path):
+    """A process that a kill ended during ``satori-v2 local --sync`` leaves that command running: resuming before it
+    could have finished would create a second execution."""
+    now = [1000.0]
+    state = SyncState(tmp_path / "satori-sync.json", clock=lambda: now[0])
+    key = "b" * 64
+    state.queue(key, {"repository": REPO, "revision": REV}, {"document": {}, "findings": []})
+    state.creating(key, True)
+    assert state.due(due_only=False) == []
+    now[0] += LOCAL_SYNC_TIMEOUT_S + 60.0
+    assert [k for k, _ in state.due(due_only=False)] == [key]
 
 
 def test_materialization_is_bounded_in_time(state):

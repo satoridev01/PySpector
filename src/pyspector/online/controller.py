@@ -17,6 +17,13 @@
 7. final summary (counts + metrics), ``summary.json``, ``state.json``, and (``--publish``) the guarded
    recipe-only push at the very end.
 
+Deliveries: beside the workers, one thread retries the peer reviews deferred by a transient model failure
+(``peer-review-retries.json``) and one resumes the Satori syncs that did not complete (``satori-sync.json``): every
+pending one at the start of the pass, those whose backoff has passed every :data:`DELIVERY_POLL_S` while the pass
+runs and once more when its workers are done; no new one starts once the pass stops.  Each is bounded (see
+:mod:`pyspector.online.delivery`).  One :class:`~pyspector.online.delivery.AccountRefusal` is shared by every job,
+lane and delivery of the pass: once Satori refuses the account, no further sync is attempted in the pass.
+
 Invariants
     * **Failure isolation**: an exception or timeout inside one repository is recorded (``repo.end``,
       ``result.json``, queue ``fail``) and never stops the pass.  A job that overruns its repository timeout
@@ -39,10 +46,12 @@ Invariants
     * ``--local-only``: no GitHub API, no network clone (only local ``--repos`` paths), no publish.
     * Events (``events.jsonl``): ``run.start``, ``discover.end``, ``docker.janitor``, ``repo.start``,
       ``repo.end`` (``duration_s``, ``docker_s``, ``outcome``, ``verified``, ``fixed`` ...: the shape
-      :mod:`pyspector.online.estimate` reads), ``run.stop_requested``, ``publish.end``, ``run.end``; while the
-      workers run ``online.status``, ``online.resources`` (every governor sample: CPU, memory, PSI, downloads, free
-      disk, both slot pools), ``online.slots`` / ``online.verification_slots`` (each change and the signal behind
-      it), ``online.disk_floor`` (each crossing of the floor) and ``online.docker_cache``.  They hold counters,
+      :mod:`pyspector.online.estimate` reads), ``online.deliveries`` (what is pending when the pass starts),
+      ``peer_review.retry``, ``satori.sync`` (a sync outside a job), ``satori.account_refused``,
+      ``run.stop_requested``, ``publish.end``, ``run.end`` (with the summary's ``delivery``); while the workers run
+      ``online.status``, ``online.resources`` (every governor sample: CPU, memory, PSI, downloads, free disk, both
+      slot pools), ``online.slots`` / ``online.verification_slots`` (each change and the signal behind it),
+      ``online.disk_floor`` (each crossing of the floor) and ``online.docker_cache``.  They hold counters,
       names and timings only - never payloads, routes or code.
 
 Python 3.9 compatible.
@@ -56,26 +65,29 @@ import signal
 import threading
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from pyspector.online.delivery import AccountRefusal
 from pyspector.online.discover import (Coverage, DiscoveryOptions, RepoCandidate, discover_github, discovery_query,
                                        import_repos_file)
 from pyspector.online.estimate import Estimate, estimate, load_history
 from pyspector.online.github import GitHubClient, get_token
-from pyspector.online.pipeline import (VERIFICATION_WAIT_PHASES, EvolutionPlan, Evolver, OnlineOptions,
-                                       OnlineOptionsError, RepoContext, plan_evolution, process_repo,
-                                       scan_path_hazards)
+from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_WAIT_PHASES, EvolutionPlan,
+                                       Evolver, OnlineOptions, OnlineOptionsError, RepoContext, plan_evolution,
+                                       process_repo, scan_path_hazards)
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
 from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
 from pyspector.online.governor import (DISK_WAIT_PHASE, DiskFloor, Governor, UsageReader, VerificationControl,
                                        buildkit_cache_usage, governed_ceiling)
 from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan, docker_root_dir, free_disk_gib
-from pyspector.online.state import (EVENTS_NAME, LockHeldError, QUEUE_NAME, RunDir, atomic_write_json, snapshot_config)
+from pyspector.online.state import (EVENTS_NAME, LockHeldError, QUEUE_NAME, RunDir, atomic_write_json, read_json,
+                                    snapshot_config)
 from pyspector.online.timeparse import parse_since, parse_timestamp
 from pyspector.telemetry import EventLog
 
@@ -89,6 +101,8 @@ POLL_S = 0.2
 JOB_GRACE_S = 2.0
 #: Every this often, verify/probe images older than :data:`IMAGE_MAX_AGE_S` are removed (whatever built them).
 IMAGE_SWEEP_S = 600.0
+#: Every this often while a pass runs, the deferred reviews and pending syncs whose backoff has passed are retried.
+DELIVERY_POLL_S = 60.0
 #: The GitHub ``pushed:`` windows discovery has walked (:class:`~pyspector.online.discover.Coverage`).
 DISCOVERY_COVERAGE = "discovery.json"
 IMAGE_MAX_AGE_S = 3600.0
@@ -357,6 +371,7 @@ class OnlineController:
         self.clock = clock
         self.sleep = sleep
         self.poll_s = POLL_S
+        self.delivery_poll_s = DELIVERY_POLL_S
         # runtime state of the current pass
         self._stop = threading.Event()
         self._hard = threading.Event()
@@ -373,6 +388,8 @@ class OnlineController:
         self._source_trees: Dict[str, str] = {}
         self._source_trees_lock = threading.Lock()
         self._reported: Optional[Any] = None             # repositories Satori already holds (not analyzed again)
+        self._satori_refusal = AccountRefusal()          # one for the pass: every job, lane and delivery shares it
+        self._delivery: Counter = Counter()              # syncs and review retries of the pass (the summary's)
         self._max_active = 0
         self._resources: Dict[str, Any] = {}           # what the governors and the disk floor did (the summary's)
         self.summary: Optional[OnlineSummary] = None
@@ -482,6 +499,8 @@ class OnlineController:
         self._attempts = []
         self._latest = {}
         self._source_trees = {}
+        self._satori_refusal = AccountRefusal()
+        self._delivery = Counter()
         self._max_active = 0
         self._resources = {}
         run_dir.clear_stop()           # we hold the lock: a stop flag found now is stale
@@ -586,6 +605,8 @@ class OnlineController:
             events.emit("run.start", resumed=resumed, concurrency=plan.concurrency, local_only=opts.local_only,
                         evolve=evolution.enabled, dry_run=opts.dry_run, runtime=opts.runtime,
                         run_minutes=opts.run_minutes, config=snapshot_config(opts.to_config()))
+            self._satori_refusal.on_refused = lambda reason, status, repo: self._account_refused(
+                events, reason, status, repo)
             if opts.satori_sync and not opts.dry_run:
                 self._install_callbacks(events)
             self._reported = self._reported_repositories(events)
@@ -894,6 +915,7 @@ class OnlineController:
         hb.start()
         st = threading.Thread(target=status, name="online-status", daemon=True)
         st.start()
+        deliveries = self._start_deliveries(run_dir, events, budget, drain_s, done)
         governor: Optional[Governor] = None
         if governing:
             def report(payload: Dict[str, Any]) -> None:
@@ -927,6 +949,10 @@ class OnlineController:
                     t.join(0.2)
         finally:
             done.set()
+            # a delivery in flight finishes (its own timeouts bound it) unless the pass is cut short
+            for t in deliveries:
+                while t.is_alive() and not self._hard_deadline_passed(budget, drain_s):
+                    t.join(0.2)
             hb.join(timeout=2.0)
             st.join(timeout=2.0)
             if governor is not None:
@@ -987,6 +1013,7 @@ class OnlineController:
         ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget, github=github,
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
                           verification_slots=verification_slots, disk_floor=disk_floor, reported=self._reported,
+                          satori_refused=self._satori_refusal,
                           source_trees=self._source_trees, source_trees_lock=self._source_trees_lock,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
@@ -1090,13 +1117,205 @@ class OnlineController:
             after = status or "lease-lost"
         else:
             after = "requeue"               # stopped: recover_inflight() returns it to pending at the end
+        self._count_sync(result.satori, "job")
         with self._lock:
             self._attempts.append(result)
             self._latest[result.repo] = result
+            self._delivery["review_deferred"] += int(result.peer_review.get("deferred") or 0)
         events.emit("repo.end", queue_status=after, **result.to_event_fields())
         self.progress("%s: %s (verified %d, fixed %d, %.1fs)%s" % (
             result.repo, result.outcome, result.verified, result.fixes_proven, result.duration_s,
             (" - " + result.reason) if result.reason and result.outcome != "done" else ""))
+
+    # -- deliveries -------------------------------------------------------------------------
+    def _start_deliveries(self, run_dir: RunDir, events: EventLog, budget: Any, drain_s: float,
+                          done: threading.Event) -> List[threading.Thread]:
+        """The threads that retry the deferred peer reviews and resume the pending Satori syncs (see the module
+        docstring): a round at the start of the pass, one every ``delivery_poll_s`` while it runs and a last one
+        once its workers are done.  No round starts once the pass stops; a hard stop or the end of the drain window
+        cancels the one in flight (it stays pending)."""
+        from pyspector.online.peer_review import DeferredReviews
+        from pyspector.online.satori import SyncState
+
+        opts = self.options
+        rounds: List[Tuple[str, Callable[..., None]]] = []
+        pending: Dict[str, int] = {}
+        if opts.peer_review_wanted():
+            rounds.append(("online-review-retries", self._review_round))
+            pending["reviews_pending"] = DeferredReviews(run_dir.root / REVIEW_RETRIES).counts()["pending"]
+        if opts.satori_sync:
+            rounds.append(("online-satori-resume", self._sync_round))
+            pending["syncs_pending"] = SyncState(run_dir.root / SYNC_STATE).counts()["pending"]
+        if not rounds:
+            return []
+        events.emit("online.deliveries", **pending)
+
+        def cancelled() -> bool:
+            return self._hard_deadline_passed(budget, drain_s)
+
+        def stop() -> bool:
+            return self._stop.is_set() or cancelled()
+
+        def loop(round_fn: Callable[..., None]) -> None:
+            due_only = False                       # the first round, at the start of the pass, retries every one
+            while not stop():
+                ended = done.is_set()
+                try:
+                    round_fn(run_dir, events, due_only=due_only, stop=stop, cancelled=cancelled)
+                except Exception as exc:  # noqa: BLE001 - a delivery failure never stops the pass
+                    events.emit("online.deliveries.error", error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
+                due_only = True
+                if ended:
+                    return
+                done.wait(self.delivery_poll_s)
+
+        threads = [threading.Thread(target=loop, args=(fn,), name=name, daemon=True) for name, fn in rounds]
+        for t in threads:
+            t.start()
+        return threads
+
+    def _repository_active(self, name: str) -> bool:
+        with self._lock:
+            return any(job.row.full_name == name for job in self._active.values())
+
+    def _sync_round(self, run_dir: RunDir, events: EventLog, *, due_only: bool, stop: Callable[[], bool],
+                    cancelled: Callable[[], bool]) -> None:
+        """Resume the Satori syncs that did not complete (``satori.resume_pending``)."""
+        from pyspector.online.satori import SyncState, resume_pending
+
+        opts = self.options
+        state = SyncState(run_dir.root / SYNC_STATE, backoff_s=opts.retry_backoff_s)
+        if not state.due(due_only=due_only):
+            return
+        client = opts.satori()
+        if client is None:
+            return
+        for _key, entry, result in resume_pending(state, client, due_only=due_only, refusal=self._satori_refusal,
+                                                  cancelled=cancelled, stop=stop):
+            name = str(entry.get("repository") or "")
+            if result.success and self._reported is not None:
+                self._reported.add(name)
+            self._note_sync(events, name, result, "resume")
+
+    def _review_round(self, run_dir: RunDir, events: EventLog, *, due_only: bool, stop: Callable[[], bool],
+                      cancelled: Callable[[], bool]) -> None:
+        """Ask again for the verdicts the jobs deferred (``peer_review.rerun_review``), record them in their
+        repository's evidence and synchronize what they approve."""
+        from pyspector.online.peer_review import DeferredReviews, PrecedentStore, ReviewCache, rerun_review
+        from pyspector.online.pipeline import apply_deferred_review, sync_approved
+
+        opts = self.options
+        ledger = DeferredReviews(run_dir.root / REVIEW_RETRIES, backoff_s=opts.retry_backoff_s)
+        due = ledger.due(due_only=due_only)
+        if not due:
+            return
+        reviewer = opts.reviewer()
+        if reviewer is None:                 # no model in this pass: they wait for a pass that has one
+            return
+        config = opts.peer_review_config()
+        for key, entry in due:
+            if stop():
+                return
+            name = str(entry.get("repository") or "")
+            if self._repository_active(name):        # a job is processing it again: it reviews its own evidence
+                continue
+            payload = ledger.payload(key) or {}
+            try:
+                run = rerun_review(payload, key, reviewer=reviewer, config=config,
+                                   cache=ReviewCache(run_dir.root / "peer-reviews.json"), precedents=PrecedentStore())
+            except ValueError as exc:                # the staged evidence is gone or altered: nothing to ask
+                left = ledger.failed_attempt(key, str(exc), final=True)
+                self._note_review(events, name, "gave_up", attempts=left.get("attempts"), error=str(exc))
+                continue
+            except Exception as exc:  # noqa: BLE001 - counted: retried a bounded number of times
+                error = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+                left = ledger.failed_attempt(key, error)
+                self._note_review(events, name, "gave_up" if left.get("gave_up") else "failed",
+                                  attempts=left.get("attempts"), error=error)
+                continue
+            if run.verdict is None:
+                error = run.error or "peer-review-failed"
+                left = ledger.failed_attempt(key, error, counted=run.retry_at is None, retry_at=run.retry_at,
+                                             final=not run.transient)
+                self._note_review(events, name, "gave_up" if left.get("gave_up") else "failed",
+                                  attempts=left.get("attempts"), error=error)
+                continue
+            if self._repository_active(name):        # the verdict is cached: recorded at the next round
+                continue
+            try:
+                outcome, approved = apply_deferred_review(run_dir, entry, payload, run)
+            except Exception as exc:  # noqa: BLE001 - the verdict is cached: recorded again at a later round
+                error = "cannot record the verdict: %s: %s" % (type(exc).__name__, str(exc)[:200])
+                left = ledger.failed_attempt(key, error)
+                self._note_review(events, name, "gave_up" if left.get("gave_up") else "failed",
+                                  attempts=left.get("attempts"), error=error)
+                continue
+            ledger.finish(key)
+            self._note_review(events, name, outcome, decision=run.verdict.decision, attempts=entry.get("attempts"))
+            if approved and opts.satori_sync:
+                report = Path(str(payload.get("report") or ""))
+                synced = sync_approved(opts, run_dir, name, str(entry.get("revision") or ""),
+                                       Path(str(payload.get("checkout") or "")),
+                                       read_json(report.parent / "contacts.json", None),
+                                       read_json(report, None) or {}, approved, cancelled=cancelled,
+                                       refusal=self._satori_refusal, reported=self._reported)
+                if synced is not None:
+                    self._note_sync(events, name, synced, "review-retry")
+
+    def _count_sync(self, sync: Optional[Mapping[str, Any]], origin: str) -> None:
+        if not sync:
+            return
+        with self._lock:
+            if sync.get("success"):
+                if not sync.get("duplicate"):
+                    self._delivery["synced"] += 1
+                    if origin == "resume":
+                        self._delivery["resumed"] += 1
+            elif sync.get("skipped"):
+                self._delivery["skipped"] += 1
+            else:
+                self._delivery["failed"] += 1
+                if sync.get("gave_up"):
+                    self._delivery["gave_up"] += 1
+
+    def _note_sync(self, events: EventLog, name: str, result: Any, origin: str) -> None:
+        fields = result.to_dict()
+        self._count_sync(fields, origin)
+        events.emit("satori.sync", repo=name, origin=origin,
+                    **{k: v for k, v in fields.items() if k not in ("key", "exploitability")})
+
+    def _note_review(self, events: EventLog, name: str, outcome: str, **fields: Any) -> None:
+        with self._lock:
+            self._delivery["review_" + outcome] += 1
+        events.emit("peer_review.retry", repo=name, outcome=outcome,
+                    **{k: v for k, v in fields.items() if v is not None})
+
+    def _account_refused(self, events: EventLog, reason: str, status: Optional[int], repository: str) -> None:
+        events.emit("satori.account_refused", reason=str(reason)[:300], status=status, repo=repository)
+        self.progress("Satori refused the account (%s): no further sync is attempted in this pass; the approved "
+                      "findings wait in %s for the next one" % (reason, SYNC_STATE))
+
+    def _delivery_summary(self, run_dir: RunDir) -> Dict[str, Any]:
+        """The summary's ``delivery``: the syncs and review retries of the pass, what is still pending, and why
+        Satori refused the account when it did."""
+        from pyspector.online.peer_review import DeferredReviews
+        from pyspector.online.satori import SyncState
+
+        c = self._delivery
+        out: Dict[str, Any] = {}
+        syncs = SyncState(run_dir.root / SYNC_STATE).counts()
+        if self.options.satori_sync or syncs["pending"] or syncs["failed"]:
+            satori: Dict[str, Any] = {k: int(c[k]) for k in ("synced", "resumed", "failed", "skipped", "gave_up")}
+            satori["pending"] = syncs["pending"]
+            if self._satori_refusal.is_set():
+                satori["account_refused"] = self._satori_refusal.reason
+            out["satori"] = satori
+        reviews = DeferredReviews(run_dir.root / REVIEW_RETRIES).counts()
+        retried = {k: int(c["review_" + k]) for k in ("deferred", "approved", "reviewed", "failed", "gave_up",
+                                                       "obsolete")}
+        if reviews["pending"] or any(retried.values()):
+            out["peer_review_retries"] = dict(retried, pending=reviews["pending"])
+        return out
 
     # -- summary ----------------------------------------------------------------------------
     def _install_callbacks(self, events: EventLog) -> None:
@@ -1147,12 +1366,16 @@ class OnlineController:
         rows = [{"repo": r.repo, "outcome": r.outcome, "verified": r.verified, "fixed": r.fixes_proven,
                  "findings": r.findings, "duration_s": r.duration_s, "reason": r.reason, "result": r.result_path}
                 for r in sorted(latest, key=lambda r: r.repo)]
+        try:
+            delivery = self._delivery_summary(run_dir)
+        except Exception as exc:  # noqa: BLE001 - the summary is written whatever its delivery section says
+            delivery = {"error": "%s: %s" % (type(exc).__name__, str(exc)[:200])}
         summary = OnlineSummary(
             run_id=run_dir.run_id, status=status, stop_reason=self._stop_reason if status == "stopped" else error,
             started_at=started_at, finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), wall_s=wall_s,
             resumed=resumed, state_dir=str(run_dir.root), counts=dict(counts), queue=qstats, metrics=metrics,
             repos=rows, evolution=evo, notes=list(notes), config=snapshot_config(self.options.to_config()),
-            resources=dict(self._resources))
+            resources=dict(self._resources), delivery=delivery)
         self.summary = summary
         try:
             atomic_write_json(run_dir.root / SUMMARY_FILE, summary.to_dict())
@@ -1163,5 +1386,6 @@ class OnlineController:
             pass
         events.emit("run.end", status=status, stop_reason=summary.stop_reason, wall_s=round(wall_s, 3),
                     counts=dict(counts), repos_processed=metrics.repos_processed, repos_failed=metrics.repos_failed,
-                    verified=metrics.verified, fixed=metrics.fixes_proven, docker_minutes=round(metrics.docker_minutes, 3))
+                    verified=metrics.verified, fixed=metrics.fixes_proven, docker_minutes=round(metrics.docker_minutes, 3),
+                    delivery=summary.delivery)
         return summary
