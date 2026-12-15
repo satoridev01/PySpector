@@ -104,12 +104,17 @@ pub fn framework_json(entry: Option<&EntryInfo>) -> Value {
             "handler": r.handler,
         })
     });
-    json!({
+    let mut out = json!({
         "name": e.framework,
         "evidence": e.evidence,
         "route": route,
         "auth": {"required": e.auth.required, "mechanisms": e.auth.mechanisms, "evidence": e.auth.evidence},
-    })
+    });
+    // an MCP tool: the server object and the tool (only then, so every other payload stays as it was)
+    if let (Some(m), Some(map)) = (&e.mcp, out.as_object_mut()) {
+        map.insert("mcp".into(), json!({"server": m.server, "name": m.name, "tool": m.tool, "api": m.api}));
+    }
+    out
 }
 
 fn inputs_json(entry: Option<&EntryInfo>, encoding: &str, tainted_name: Option<&str>) -> Value {
@@ -220,9 +225,12 @@ fn resolve_source(sem: &SemIndex, chain: &Chain, sink_arg: Option<&str>) -> (Val
             // the parameter itself, without its annotation/default (`job: Job` -> `job`)
             expression = p.clone();
         }
+        // the arguments object of the low-level MCP server's `call_tool` handler: the argument that is read
+        let mcp_arguments = kind == Some("mcp")
+            && entry.as_ref().and_then(|e| e.mcp.as_ref()).map_or(false, |m| m.api == "lowlevel");
         // a pydantic/JSON body model: the attacker controls the *field* that reaches the sink; the
         // `**kwargs` of a Django view: the URL keyword that is read
-        if kind == Some("http-json") || (kind == Some("http-path") && param.as_deref() == Some("kwargs")) {
+        if kind == Some("http-json") || (kind == Some("http-path") && param.as_deref() == Some("kwargs")) || mcp_arguments {
             if let Some(p) = &param {
                 let mut member: Option<String> = None;
                 for s in steps.iter().skip(1) {
@@ -350,6 +358,10 @@ fn encoding_for(kind: &str, entry: Option<&EntryInfo>) -> &'static str {
     let enc = encoding_of_kind(kind);
     if enc != "unknown" {
         return enc;
+    }
+    if kind == "mcp" {
+        // a tool's arguments travel as the JSON object of a `tools/call` request
+        return "json";
     }
     if kind == "http-any" {
         if let Some(r) = entry.and_then(|e| e.route.as_ref()) {

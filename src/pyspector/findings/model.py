@@ -58,8 +58,9 @@ CAUSAL_FAMILIES = (
 #:  unsupported-framework - causal, but awaiting a framework adapter
 CLASSIFICATIONS = ("causal", "static-only", "unsupported-framework")
 
-#: Framework adapters shipped with the first complete version.
-SUPPORTED_FRAMEWORKS = ("flask", "fastapi", "django", "aiohttp")
+#: Framework adapters shipped with the first complete version, and the MCP (Model Context Protocol) server adapter:
+#: an MCP tool's arguments come from the client that calls it.
+SUPPORTED_FRAMEWORKS = ("flask", "fastapi", "django", "aiohttp", "mcp")
 #: ``starlette`` is served by the fastapi adapter, ``drf`` by the django adapter.
 FRAMEWORK_ALIASES = {"starlette": "fastapi", "drf": "django", "djangorestframework": "django"}
 
@@ -73,6 +74,7 @@ SOURCE_KINDS = (
     "http-path",
     "http-file",
     "http-any",
+    "mcp",               # an argument of an MCP tool, chosen by the client that calls the tool
     "cli",
     "env",
     "file",
@@ -348,10 +350,35 @@ class RouteContext:
 
 
 @dataclass
+class McpContext:
+    """The MCP tool a finding is in: the server object it is registered on and the tool's name."""
+
+    server: str                           # the server object as the module names it ("mcp")
+    name: Optional[str] = None            # the name the server is created with (FastMCP("notes") -> "notes")
+    tool: Optional[str] = None            # None: the low-level server's call_tool handler, which serves every tool
+    api: str = "fastmcp"                  # "fastmcp" (@mcp.tool()) | "lowlevel" (@server.call_tool())
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["McpContext"]:
+        if not data or not data.get("server"):
+            return None
+        return cls(
+            server=str(data.get("server")),
+            name=_opt_str(data.get("name")),
+            tool=_opt_str(data.get("tool")),
+            api=str(data.get("api") or "fastmcp"),
+        )
+
+
+@dataclass
 class EntryContext:
-    framework: Optional[str] = None       # "flask" | "fastapi" | "django" | "aiohttp" | other | None
+    framework: Optional[str] = None       # "flask" | "fastapi" | "django" | "aiohttp" | "mcp" | other | None
     route: Optional[RouteContext] = None
     authentication: AuthContext = field(default_factory=AuthContext)
+    mcp: Optional[McpContext] = None      # the MCP tool, when the entry is one (framework "mcp")
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -363,6 +390,7 @@ class EntryContext:
             framework=_opt_str(data.get("framework")),
             route=RouteContext.from_dict(data.get("route")),
             authentication=AuthContext.from_dict(data.get("authentication")),
+            mcp=McpContext.from_dict(data.get("mcp")),
         )
 
 

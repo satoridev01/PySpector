@@ -180,6 +180,7 @@
             "http-path",
             "http-file",
             "http-any",
+            "mcp",
             "cli",
             "env",
             "file",
@@ -224,6 +225,7 @@
             "fastapi",
             "django",
             "aiohttp",
+            "mcp",
             null
           ]
         }

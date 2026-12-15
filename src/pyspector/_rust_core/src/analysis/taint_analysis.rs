@@ -303,6 +303,7 @@ pub fn analyze_program_for_taint(
                 .unwrap_or("");
             let file_path = func_id.split("::").next().unwrap_or("");
             !extract_cli_tainted_params(func_node).is_empty()
+                || !mcp_tool_params(global_ctx.sem, file_path, call_graph.file_contents.get(file_path).map(|c| c.as_str()), func_node).is_empty()
                 || global_ctx.call_site_taints.get(func_name).map_or(false, |s| has_rule_origin(s))
                 || files_with_rule_class_attr.contains(file_path)
         };
@@ -446,6 +447,9 @@ pub fn analyze_program_for_taint(
                 if taint_active_files.contains(file_path) { return Some((func_id, false)); }
                 let func_node = call_graph.functions.get(func_id)?;
                 if !extract_cli_tainted_params(func_node).is_empty() { return Some((func_id, false)); }
+                if !mcp_tool_params(global_ctx.sem, file_path, call_graph.file_contents.get(file_path).map(|c| c.as_str()), func_node).is_empty() {
+                    return Some((func_id, false));
+                }
                 let func_name = func_node.fields.get("name")
                     .and_then(|v| v.as_ref()).and_then(|v| v.as_str()).unwrap_or("");
                 let call_sites = global_ctx.call_site_taints.get(func_name);
@@ -582,7 +586,13 @@ fn analyze_function_taint(
     let mut initial_state = TaintState::new();
     
     // Seed 1: decorator-detected entry-point parameters.
-    let entry_params = extract_cli_tainted_params(func_node);
+    let mut entry_params = extract_cli_tainted_params(func_node);
+    // ... and the parameters of an MCP tool: the client that calls the tool chooses them
+    for param in mcp_tool_params(global_ctx.sem, file_path, Some(content), func_node) {
+        if !entry_params.http.contains(&param) {
+            entry_params.http.push(param);
+        }
+    }
     // HTTP params (routes, API endpoints) → HttpRequest: attacker-controlled via network
     {
         let seed_cx = FlowCx::new(&env, ProvMap::new());
@@ -2673,6 +2683,31 @@ fn extract_cli_tainted_params(func_node: &AstNode) -> EntryPointParams {
     }
 
     result
+}
+
+/// The parameters of a function registered as an MCP tool (`@mcp.tool()` on a FastMCP server, `@server.call_tool()`
+/// on the SDK's low-level server; see `sem::frameworks`): the client that calls the tool chooses their values, as a
+/// request chooses a route's. Empty for every other function; a module that never mentions MCP is not looked at.
+fn mcp_tool_params(sem: &SemIndex<'_>, file_path: &str, content: Option<&str>, func_node: &AstNode) -> Vec<String> {
+    let mentions = content.map_or(false, |c| c.contains("mcp") || c.contains("MCP"));
+    let decorated = func_node.children.get("decorator_list").map_or(false, |d| !d.is_empty());
+    if !mentions || !decorated {
+        return Vec::new();
+    }
+    let file = match sem.file_idx(file_path) {
+        Some(f) => f,
+        None => return Vec::new(),
+    };
+    let func = match sem.index(file).func_by_ptr(func_node as *const AstNode as usize) {
+        Some((fi, _)) => fi,
+        None => return Vec::new(),
+    };
+    let entry = sem.entry_info(file, func);
+    if entry.framework == Some("mcp") {
+        entry.seed_params.clone()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The argument (or receiver) through which tainted data reached a sink.

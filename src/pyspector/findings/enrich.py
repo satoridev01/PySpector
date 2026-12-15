@@ -41,6 +41,7 @@ from pyspector.findings.model import (
     FindingDescriptor,
     InputSpec,
     Location,
+    McpContext,
     RouteContext,
     SinkInfo,
     SourceInfo,
@@ -62,6 +63,7 @@ _SOURCE_KIND_TO_LOCATION = {
     "http-cookie": "cookie",
     "http-path": "path",
     "http-file": "file",
+    "mcp": "json",          # a tool's arguments travel as the JSON object of a tools/call request
 }
 _SOURCE_KIND_TO_ENCODING = {
     "http-query": "query",
@@ -72,6 +74,7 @@ _SOURCE_KIND_TO_ENCODING = {
     "http-cookie": "cookie",
     "http-path": "path",
     "http-file": "multipart",
+    "mcp": "json",
 }
 _CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
 _NOT_CALLS = frozenset((
@@ -335,7 +338,10 @@ def _parse_entry(sem: Dict[str, Any], file: str, fn: Dict[str, Any]) -> EntryCon
         mechanisms=_as_str_list(au.get("mechanisms")),
         evidence=_as_str_list(au.get("evidence")),
     )
-    return EntryContext(framework=framework, route=route, authentication=auth)
+    mcp = _as_dict(fw.get("mcp"))
+    return EntryContext(framework=framework, route=route, authentication=auth,
+                        mcp=McpContext.from_dict({key: mcp[key] for key in ("server", "name", "tool", "api")
+                                                  if isinstance(mcp.get(key), str)}))
 
 
 def _parse_inputs(sem: Dict[str, Any], source: Optional[SourceInfo]) -> Tuple[List[InputSpec], Optional[str]]:

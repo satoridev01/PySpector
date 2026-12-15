@@ -91,6 +91,22 @@ pub struct EntryInfo {
     pub seed_params: Vec<String>,
     /// Every route path the handler is reachable under (a class registered several times has several).
     pub route_paths: Vec<String>,
+    /// The MCP server and tool a tool function is registered as (`framework == "mcp"`).
+    pub mcp: Option<McpInfo>,
+}
+
+/// An MCP tool registration: the server object it is registered on and the tool's name.
+#[derive(Debug, Clone)]
+pub struct McpInfo {
+    /// The server object as the module names it (`mcp` of `mcp = FastMCP("notes")`).
+    pub server: String,
+    /// The name the server is created with (`notes`), when it is a literal.
+    pub name: Option<String>,
+    /// The tool's name: the decorator's `name`, else the function's; `None` for the low-level server's
+    /// `call_tool` handler, which serves every tool the server lists.
+    pub tool: Option<String>,
+    /// `fastmcp` (`@mcp.tool()`) or `lowlevel` (`@server.call_tool()`).
+    pub api: &'static str,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -108,6 +124,10 @@ pub enum ObjKind {
     AiohttpApp,
     AiohttpResource,
     DrfRouter,
+    /// `FastMCP(...)` of the MCP SDK (`mcp.server.fastmcp`) or of the `fastmcp` package.
+    FastMcp,
+    /// The MCP SDK's low-level `Server(...)` (`mcp.server`, `mcp.server.lowlevel`).
+    McpServer,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +137,8 @@ pub struct ObjInfo {
     pub prefix: Option<String>,
     pub dependencies: Vec<String>,
     pub line: u32,
+    /// The literal name an MCP server is created with (`FastMCP("notes")`).
+    pub name: Option<String>,
 }
 
 /// Reference to a view in a registration: `views.ping`, `ping`, `Cls.as_view()`, `mod.Cls`.
@@ -299,8 +321,22 @@ impl ModuleFacts {
             if let Some(path) = children(value, "args").first().and_then(const_str) {
                 for t in children(node, "targets") {
                     if let Some(name) = dotted_name(t) {
-                        self.objects.insert(name, ObjInfo { kind: ObjKind::AiohttpResource, prefix: Some(path.to_string()), dependencies: Vec::new(), line: node.lineno.max(0) as u32 });
+                        self.objects.insert(name, ObjInfo { kind: ObjKind::AiohttpResource, prefix: Some(path.to_string()), dependencies: Vec::new(), line: node.lineno.max(0) as u32, name: None });
                     }
+                }
+            }
+            return;
+        }
+        if let Some(kind) = self.mcp_server_kind(&callee) {
+            // `mcp = FastMCP("notes")` / `server = Server("notes")`: the name is the first argument or `name=`
+            let name = children(value, "args")
+                .first()
+                .and_then(const_str)
+                .or_else(|| keyword(value, "name").and_then(const_str))
+                .map(|s| s.to_string());
+            for t in children(node, "targets") {
+                if let Some(target) = dotted_name(t) {
+                    self.objects.insert(target, ObjInfo { kind, prefix: None, dependencies: Vec::new(), line: node.lineno.max(0) as u32, name: name.clone() });
                 }
             }
             return;
@@ -322,8 +358,30 @@ impl ModuleFacts {
             .unwrap_or_default();
         for t in children(node, "targets") {
             if let Some(name) = dotted_name(t) {
-                self.objects.insert(name, ObjInfo { kind, prefix: prefix.clone(), dependencies: dependencies.clone(), line: node.lineno.max(0) as u32 });
+                self.objects.insert(name, ObjInfo { kind, prefix: prefix.clone(), dependencies: dependencies.clone(), line: node.lineno.max(0) as u32, name: None });
             }
+        }
+    }
+
+    /// The MCP server class `callee` constructs, resolved through the module's imports: the SDK's `FastMCP`
+    /// (`mcp.server.fastmcp`) or the `fastmcp` package's, and the SDK's low-level `Server` (`mcp.server`,
+    /// `mcp.server.lowlevel`). A class of the same name from anywhere else is not one.
+    fn mcp_server_kind(&self, callee: &str) -> Option<ObjKind> {
+        let (head, tail) = match callee.split_once('.') {
+            Some((h, t)) => (h, Some(t)),
+            None => (callee, None),
+        };
+        let base = self.imports.get(head)?;
+        let full = match tail {
+            Some(t) => format!("{}.{}", base, t),
+            None => base.clone(),
+        };
+        let (module, class) = full.rsplit_once('.')?;
+        let top = module.split('.').next().unwrap_or("");
+        match class {
+            "FastMCP" if module.starts_with("mcp.server.fastmcp") || top == "fastmcp" => Some(ObjKind::FastMcp),
+            "Server" if module == "mcp.server" || module.starts_with("mcp.server.lowlevel") => Some(ObjKind::McpServer),
+            _ => None,
         }
     }
 
@@ -1613,6 +1671,92 @@ fn drf_action_info(func: &FuncInfo) -> Option<(Vec<String>, Option<String>, bool
     None
 }
 
+/// The MCP server a module registers tools on but imports from another module of the project
+/// (`from app.server import mcp` ... `@mcp.tool()`).
+fn imported_mcp_server(sem: &SemIndex, file_idx: usize, facts: &ModuleFacts, object: &str) -> Option<ObjInfo> {
+    let full = facts.imports.get(object)?;
+    let (module, attr) = full.rsplit_once('.')?;
+    module_candidates(sem, module, file_idx).into_iter().find_map(|other| {
+        sem.index(other)
+            .facts()
+            .objects
+            .get(attr)
+            .filter(|o| matches!(o.kind, ObjKind::FastMcp | ObjKind::McpServer))
+            .cloned()
+    })
+}
+
+/// A parameter annotated with FastMCP's `Context` (`ctx: Context`, `ctx: Context[ServerSession, None]`): the
+/// server injects it, a client never sends it.
+fn is_mcp_context(arg: &AstNode) -> bool {
+    let ann = match child(arg, "annotation") {
+        Some(a) => a,
+        None => return false,
+    };
+    let ann = if ann.node_type == "Subscript" { child(ann, "value").unwrap_or(ann) } else { ann };
+    dotted_name(ann).map_or(false, |n| n.rsplit('.').next() == Some("Context"))
+}
+
+/// The entry of a function registered as an MCP tool: `@mcp.tool(...)` on a FastMCP server, `@server.call_tool()` on
+/// the SDK's low-level server (the decorator's receiver is a server object the module creates or imports, see
+/// [`ModuleFacts::mcp_server_kind`]). The client that calls the tool chooses every argument, so each parameter is
+/// input, the `Context` FastMCP injects excepted; the low-level handler receives the tool's name and its arguments.
+fn mcp_registration(sem: &SemIndex, file_idx: usize, func: &FuncInfo, dec: &AstNode) -> Option<EntryInfo> {
+    if dec.node_type != "Call" {
+        return None;
+    }
+    let file = sem.index(file_idx);
+    let facts = file.facts();
+    let target = child(dec, "func").filter(|f| f.node_type == "Attribute")?;
+    let attr = fstr(target, "attr")?;
+    if !matches!(attr, "tool" | "call_tool") {
+        return None;
+    }
+    let object = dotted_name(child(target, "value")?)?;
+    let obj = match facts.objects.get(&object) {
+        Some(o) => o.clone(),
+        None => imported_mcp_server(sem, file_idx, facts, &object)?,
+    };
+    let api = match (obj.kind, attr) {
+        (ObjKind::FastMcp, "tool") => "fastmcp",
+        (ObjKind::McpServer, "call_tool") => "lowlevel",
+        _ => return None,
+    };
+    // `@mcp.tool()` names the tool after the function; `@mcp.tool("name")` / `@mcp.tool(name="name")` otherwise
+    let tool = (api == "fastmcp").then(|| {
+        children(dec, "args")
+            .first()
+            .and_then(const_str)
+            .or_else(|| keyword(dec, "name").and_then(const_str))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| func.name.to_string())
+    });
+    let text = super::spans::bounded(file.text(dec));
+    let mut info = EntryInfo::default();
+    info.framework = Some("mcp");
+    info.evidence.push(format!("decorator @{}", text));
+    info.evidence.push(format!("{} server `{}`", if api == "fastmcp" { "FastMCP" } else { "MCP" }, object));
+    info.route = Some(RouteInfo { path: tool.clone(), methods: Vec::new(), decorator: Some(text), handler: func.qualname.clone() });
+    info.is_entry = true;
+    info.strong = true;
+    for (name, arg) in function_params(func.node) {
+        if name == "self" || name == "cls" || (api == "fastmcp" && is_mcp_context(arg)) {
+            continue;
+        }
+        let default = param_default(func.node, name).map(|d| super::spans::bounded(file.text(d)));
+        let required = Some(default.is_none());
+        info.params.insert(name.to_string(), ParamInfo { kind: "mcp", required, default: default.clone(), wire_name: None });
+        info.inputs.push(InputInfo { name: name.to_string(), location: "json", required, default });
+        // the server validates the arguments against the annotations: one typed as a number, a date or a UUID
+        // cannot carry a payload (as a FastAPI parameter so typed)
+        if !annotation_is_scalar(arg) {
+            info.seed_params.push(name.to_string());
+        }
+    }
+    info.mcp = Some(McpInfo { server: object, name: obj.name.clone(), tool, api });
+    Some(info)
+}
+
 /// Infer the entry-point context of `func` (index `func_idx` in `file_idx`).
 pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInfo {
     let file = sem.index(file_idx);
@@ -1630,6 +1774,11 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     }
 
     let facts = file.facts();
+
+    // ---- MCP tool registrations ------------------------------------------------------------------
+    if let Some(mcp) = children(func.node, "decorator_list").iter().find_map(|d| mcp_registration(sem, file_idx, func, d)) {
+        return mcp;
+    }
 
     // ---- framework + route ---------------------------------------------------------------------
     let decorators: Vec<&AstNode> = children(func.node, "decorator_list").iter().collect();
@@ -2126,6 +2275,29 @@ mod tests {
         // nested groups inside a regex variable do not end it early
         assert_eq!(specs("/(?P<x>(a|b)+)/"), vec![("x".into(), "(a|b)+".into())]);
         assert!(specs("/plain/path/").is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_are_recognised_through_the_module_imports() {
+        let mut facts = ModuleFacts::default();
+        for (alias, full) in [
+            ("FastMCP", "mcp.server.fastmcp.FastMCP"),
+            ("fastmcp", "fastmcp"),
+            ("Server", "mcp.server.lowlevel.Server"),
+            ("mcp", "mcp"),
+            ("HTTPServer", "http.server.HTTPServer"),
+            ("Local", ".server.FastMCP"),
+        ] {
+            facts.imports.insert(alias.to_string(), full.to_string());
+        }
+        assert_eq!(facts.mcp_server_kind("FastMCP"), Some(ObjKind::FastMcp));
+        assert_eq!(facts.mcp_server_kind("fastmcp.FastMCP"), Some(ObjKind::FastMcp));
+        assert_eq!(facts.mcp_server_kind("Server"), Some(ObjKind::McpServer));
+        assert_eq!(facts.mcp_server_kind("mcp.server.Server"), Some(ObjKind::McpServer));
+        // a class of the same name anywhere else, or one never imported, is not an MCP server
+        assert_eq!(facts.mcp_server_kind("HTTPServer"), None);
+        assert_eq!(facts.mcp_server_kind("Local"), None);
+        assert_eq!(facts.mcp_server_kind("Unknown"), None);
     }
 
     #[test]

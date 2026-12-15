@@ -219,6 +219,7 @@
             "http-path",
             "http-file",
             "http-any",
+            "mcp",
             "cli",
             "env",
             "file",
@@ -376,6 +377,29 @@
         },
         "authentication": {
           "$ref": "#/$defs/auth"
+        },
+        "mcp": {
+          "type": "object",
+          "required": [
+            "server"
+          ],
+          "properties": {
+            "server": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "api": {
+              "enum": [
+                "fastmcp",
+                "lowlevel"
+              ]
+            }
+          }
         }
       }
     },
