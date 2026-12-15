@@ -94,6 +94,23 @@ def test_a_repair_that_passes_every_gate_is_committed_by_the_bot_and_cherry_pick
     assert (tmp_path / "target" / "app.py").stat().st_mode & 0o200           # the target is writable again
 
 
+def test_a_checkout_without_a_git_identity_gets_the_repair_picked_by_the_bot(source, tmp_path, monkeypatch):
+    # as on the release runner: no user.name/user.email anywhere, and git may not guess one
+    home = tmp_path / "home"
+    home.mkdir()
+    for var, value in (("HOME", str(home)), ("XDG_CONFIG_HOME", str(home)), ("GIT_CONFIG_NOSYSTEM", "1"),
+                       ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "user.useConfigOnly"),
+                       ("GIT_CONFIG_VALUE_0", "true")):
+        monkeypatch.setenv(var, value)
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    assert git(["config", "user.email"], source).stdout.strip() == ""
+    result = repair(World(GOOD), source, tmp_path)
+    assert result["status"] == "repaired", result
+    assert git(["log", "-1", "--format=%cn <%ce>"], source).stdout.strip() == \
+        "PySpector self-heal <self-heal@localhost.invalid>"
+
+
 @pytest.mark.parametrize("edits, verifies, extra, broken, why", [
     ({"src/pyspector/verify/engine.py": "VERIFY = 2\n"}, True, (), (), "outside the scanner"),
     ({"src/pyspector/rules/built-in-rules.toml": "# shopfront-api\n"}, True, (), (), "names the case"),

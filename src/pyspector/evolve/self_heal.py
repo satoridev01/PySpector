@@ -406,7 +406,10 @@ def _accept(case: Mapping[str, Any], worktree: Path, source: Path, base: str, br
         result.update(status="repaired-not-integrated",
                       reason="the checkout's branch moved during the repair: the commit stays on branch %s" % branch)
         return result
-    picked = git(["cherry-pick", commit], source)
+    # the checkout's own identity commits the pick; a checkout without one (a CI runner) gets the bot's, which wrote it
+    identity = [] if git(["config", "user.email"], source).stdout.strip() else [
+        "-c", "user.name=" + BOT_NAME, "-c", "user.email=" + BOT_EMAIL]
+    picked = git(identity + ["cherry-pick", commit], source)
     if picked.returncode:
         git(["cherry-pick", "--abort"], source)
         result.update(status="repaired-not-integrated",
