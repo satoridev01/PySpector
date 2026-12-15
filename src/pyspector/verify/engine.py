@@ -175,34 +175,49 @@ def _http_transcript(response: Any, limit: int = _POC_OUTPUT_LIMIT) -> Tuple[str
     return transcript, "", 0
 #: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
 MAX_DEPENDENCY_RETRIES = 5
-#: Restarts of one app that make writable a directory a request found read-only (``Read-only file system`` while it
-#: served a finding's attempts: 34 repositories of run43-30d in two and a half days, after a start that wrote nothing).
-MAX_RUNTIME_WRITABLE = 2
-_READ_ONLY_LINE = re.compile(r"[^\n]*Read-only file system: '[^'\n]+'[^\n]*")
+#: Restarts of one app that remedy what its requests met while it served a finding's attempts: a directory it could
+#: not write (``Read-only file system``: 34 repositories of run43-30d in two and a half days, after a start that wrote
+#: nothing) or a table of its own that does not exist (40 repositories in a day, 27 of them at sign-in).
+MAX_RUNTIME_REMEDIES = 2
+#: The words of the failure alone: around them, a sign-in transcript ("POST /users/ -> 401: Could not validate
+#: credentials; ...") would call for another remedy first.
+_READ_ONLY_LINE = re.compile(r"Read-only file system: '[^'\n]+'")
+_MISSING_TABLE_LINE = re.compile(r"no such table: \w+|relation \"[^\"\n]+\" does not exist|Table '[^'\n]+' doesn't exist")
+#: The start remedies a request's failure may call for: the directory made writable, the schema initialised.
+_RUNTIME_REMEDIES = ("writable-dir", "scratch-dir", "init-db", "migrate-schema")
 
 
-def runtime_writable(launch: LaunchSpec, result: "VerificationResult", logs: str,
+def runtime_remedy(launch: LaunchSpec, result: "VerificationResult", logs: str,
                      root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str]]:
-    """``(launch, note)`` with the directory writable that the app could not write while serving ``result``'s
-    attempts (their responses, then the app's log), as the start remedies make it for a write at startup; ``None``
-    when nothing it served met a read-only directory, or that directory is writable already."""
+    """``(launch, note)`` remedying what the app met while serving ``result``'s attempts (their responses, then the
+    app's log), as the start remedies do for a start that fails on it: each directory it could not write made
+    writable, its schema initialised when a table of its own did not exist (the project's ``init_db()``, or its Alembic
+    migrations); ``None`` when it met neither, or the remedy is in place already."""
     texts = [a.body_excerpt + "\n" + a.detail for a in result.attempts] + [logs or ""]
     lines: List[str] = []
-    for text in texts:
-        for match in _READ_ONLY_LINE.finditer(text):
-            if match.group(0) not in lines:
-                lines.append(match.group(0))
-    new = launch
+    for pattern in (_READ_ONLY_LINE, _MISSING_TABLE_LINE):
+        for text in texts:
+            for match in pattern.finditer(text):
+                if match.group(0) not in lines:
+                    lines.append(match.group(0))
+    new, notes = launch, []
     for line in lines:
-        # every directory the requests met (an export directory, then the uploads beside it): one restart for all
+        # every directory the requests met (an export directory, then the uploads beside it) and the schema: one
+        # restart for all
         found = remedy(new, line, root=root)
-        if found is not None and found[1] in ("writable-dir", "scratch-dir"):
+        if found is not None and found[1] in _RUNTIME_REMEDIES:
             new = found[0]
+            notes.append(found[1])
     made = [d for d in list(new.seeded_dirs) + list(new.writable_dirs) + list(new.scratch_dirs)
             if d not in list(launch.seeded_dirs) + list(launch.writable_dirs) + list(launch.scratch_dirs)]
-    if not made:
+    said = []
+    if made:
+        said.append("requests make the app write %s; made it writable" % ", ".join(made))
+    if "init-db" in notes or "migrate-schema" in notes:
+        said.append("requests met a table of the app's own that does not exist; initialised its schema")
+    if not said:
         return None
-    return new, "verify: requests make the app write %s; made it writable" % ", ".join(made)
+    return new, "verify: " + "; ".join(said)
 #: Start failures that no other launch or extra dependency can fix.
 _FATAL_START_REASONS = frozenset({"docker-unavailable", "not-disposable", "needs-external-database", "copy-failed"})
 _DEFAULT_LEGIT_STATUSES = tuple(range(200, 400))
@@ -882,8 +897,8 @@ class VerificationEngine:
                         result = self._verify_guarded(descriptor, verifier, group, route, running, instrumented,
                                                       prepared, events)
                         extra["outcome"] = result.outcome
-                    while result.outcome != "verified" and writable_restarts < MAX_RUNTIME_WRITABLE:
-                        remedied = runtime_writable(group.app.launch, result, _recent_logs(running), copy_dir)
+                    while result.outcome != "verified" and writable_restarts < MAX_RUNTIME_REMEDIES:
+                        remedied = runtime_remedy(group.app.launch, result, _recent_logs(running), copy_dir)
                         if remedied is None:
                             break
                         # the app could not write a directory while it served the attempts: it restarts with that
@@ -893,7 +908,7 @@ class VerificationEngine:
                         running.stop()
                         prepared.cleanup()
                         group.app.launch = remedied[0]
-                        events.emit("verify.runtime.remedy", app=group.key[1], remedy="writable")
+                        events.emit("verify.runtime.remedy", app=group.key[1], remedy="runtime")
                         try:
                             prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
                                                                         events, run_id)
