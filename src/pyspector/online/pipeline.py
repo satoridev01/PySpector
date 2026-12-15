@@ -58,6 +58,7 @@ from pyspector.evolve import promote as promote_mod, regressions
 from pyspector.evolve.canonical import canonical_sha256
 from pyspector.evolve.stats import OutcomeEvent, StatsStore, independent_shape_count
 from pyspector.online.github import CloneError, clone_repo
+from pyspector.online.governor import DEFAULT_MIN_FREE_GIB, DISK_WAIT_PHASE
 from pyspector.online.report import RepoResult, is_startup_reason, reason_code, write_repo_result
 from pyspector.online.resources import (Budget, DockerLimits, JobSlots, ResourcePlan, parse_memory, plan_resources)
 from pyspector.online.state import RunDir, atomic_write_json
@@ -122,6 +123,8 @@ class OnlineOptions:
     clone_timeout: Optional[int] = None
     max_attempts: Optional[int] = None          # exploit plans per finding (as `scan --max-attempts`)
     repo_attempts: int = 3                      # queue attempts per repository (retries after failures)
+    min_free_gb: float = DEFAULT_MIN_FREE_GIB    # free-disk floor: below it no new clone/build/verification starts
+    network_ceiling_mbps: Optional[float] = None  # MB/s downloads level off at: no verification slot added near it
     # state / modes
     state_dir: str = DEFAULT_STATE_DIR
     preflight: bool = False
@@ -205,6 +208,10 @@ class OnlineOptions:
             raise OnlineOptionsError("--run-drain-minutes must be >= 0")
         if self.repo_attempts < 1:
             raise OnlineOptionsError("--repo-attempts must be >= 1")
+        if self.min_free_gb < 0:
+            raise OnlineOptionsError("--min-free-gb must be >= 0")
+        if self.network_ceiling_mbps is not None and self.network_ceiling_mbps <= 0:
+            raise OnlineOptionsError("--network-ceiling-mbps must be positive")
         if self.docker_memory is not None:
             try:
                 parse_memory(self.docker_memory)
@@ -1090,6 +1097,7 @@ class RepoContext:
     phase: str = "queued"                  # what the job is doing now (shown live by the online dashboard)
     github: Optional[Any] = None           # GitHub client for the maintainers' contacts (None: checkout only)
     verification_slots: Optional[JobSlots] = None  # shared gate: scans must not flood Docker builds
+    disk_floor: Optional[Any] = None       # online.governor.DiskFloor: no clone or verification starts below it
     source_trees: Optional[Dict[str, str]] = None   # exact Python/manifests seen in this pass -> first repository
     source_trees_lock: Optional[threading.Lock] = None
     reported: Optional[Any] = None         # online.satori.ReportedRepositories: not analyzed again
@@ -1135,6 +1143,46 @@ def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: 
 
 class _Stopped(Exception):
     """The job was cancelled (timeout, graceful stop with drain exhausted, or hard stop)."""
+
+
+#: Seconds between two looks at the free-disk floor while a job waits for it.
+DISK_WAIT_POLL_S = 1.0
+#: The phases of a job that waits for a verification slot (the verification governor counts them as demand).
+VERIFICATION_WAIT_PHASES = ("waiting for verification", "waiting to retry fix")
+
+
+def _wait_for_disk(ctx: RepoContext, check: Callable[[], None]) -> None:
+    """Hold the job while the run's free-disk floor is engaged: no clone, image build or verification starts below
+    it.  The job keeps its lease and its place, and the controller does not count the wait against its timeout."""
+    floor = ctx.disk_floor
+    if floor is None or not floor.below():
+        return
+    previous, ctx.phase = ctx.phase, DISK_WAIT_PHASE
+    floor.note_wait()
+    try:
+        while floor.below():
+            check()
+            ctx.cancel.wait(DISK_WAIT_POLL_S)
+        check()
+    finally:
+        ctx.phase = previous
+
+
+def _acquire_verification_slot(ctx: RepoContext, check: Callable[[], None], phase: str) -> bool:
+    """Wait for the free-disk floor and for a verification slot before a build or verification starts; returns
+    whether a slot was taken (the caller releases it).  A job waiting for a slot when the disk falls under the floor
+    goes back to waiting for disk."""
+    while True:
+        _wait_for_disk(ctx, check)
+        if ctx.verification_slots is None:
+            return False
+        ctx.phase = phase
+        while True:
+            check()
+            if ctx.disk_floor is not None and ctx.disk_floor.below():
+                break
+            if ctx.verification_slots.acquire(True, 0.25):
+                return True
 
 
 def _classify_clone_error(err: CloneError) -> Tuple[str, bool]:
@@ -1294,6 +1342,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.reason = "already in Satori: an issue or advisory names this repository"
             return result
         # ---- clone --------------------------------------------------------------------------
+        _wait_for_disk(ctx, check)
         t0 = time.monotonic()
         try:
             ctx.phase = "clone"
@@ -1381,12 +1430,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 result.outcome, result.retryable = "done", False
                 result.reason = "every causal finding is in deliberately vulnerable code (%d): not verified" % marked
                 return result
-        acquired_verification_slot = False
-        if ctx.verification_slots is not None:
-            ctx.phase = "waiting for verification"
-            while not acquired_verification_slot:
-                check()
-                acquired_verification_slot = ctx.verification_slots.acquire(True, 0.25)
+        acquired_verification_slot = _acquire_verification_slot(ctx, check, VERIFICATION_WAIT_PHASES[0])
         try:
             check()
             pr, pipeline_options = _run_verification(ctx, checkout, work, scanned, descriptors, repo_dir, result)
@@ -1426,12 +1470,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 retry_number += 1
                 retry_feedback = _accumulate_retry_feedback(retry_feedback, review_feedback)
                 check()
-                retry_acquired = False
-                if ctx.verification_slots is not None:
-                    ctx.phase = "waiting to retry fix"
-                    while not retry_acquired:
-                        check()
-                        retry_acquired = ctx.verification_slots.acquire(True, 0.25)
+                retry_acquired = _acquire_verification_slot(ctx, check, VERIFICATION_WAIT_PHASES[1])
                 try:
                     changed = _retry_peer_rejected_fixes(
                         ctx, checkout, repo_dir, pr, pipeline_options, retry_feedback)

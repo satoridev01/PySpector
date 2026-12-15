@@ -65,6 +65,8 @@ def plain(tmp_path_factory):
     (dict(drain_minutes=-1), "--run-drain-minutes"),
     (dict(max_size_kb=0), "--max-size-kb"),
     (dict(limit=-1), "--limit"),
+    (dict(min_free_gb=-1), "--min-free-gb"),
+    (dict(network_ceiling_mbps=0), "--network-ceiling-mbps"),
 ])
 def test_option_conflicts_and_bad_values_are_rejected(kwargs, needle):
     with pytest.raises(OnlineOptionsError) as err:
@@ -494,6 +496,84 @@ def test_process_repo_cancellation_releases_or_never_takes_the_verification_slot
     acquired.verification_slots = cancel_on_acquire
     result = process_repo(row("local/acquired"), acquired)
     assert result.outcome == "stopped" and not called and cancel_on_acquire.released
+
+
+class HeldFloor:
+    """The run's free-disk floor as a job sees it, lowered and lifted by the test."""
+
+    def __init__(self, held):
+        self.held = held
+        self.waits = 0
+
+    def below(self):
+        return self.held
+
+    def note_wait(self):
+        self.waits += 1
+
+
+def _wait_for_phase(ctx, phase, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while ctx.phase != phase and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return ctx.phase == phase
+
+
+def test_process_repo_waits_for_the_disk_floor_before_its_clone(plain, monkeypatch):
+    monkeypatch.setattr(P, "DISK_WAIT_POLL_S", 0.01)
+    cloned = []
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), clone=make_clone(record=cloned))
+    ctx.disk_floor = HeldFloor(True)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(process_repo(row(), ctx)))
+    thread.start()
+    assert _wait_for_phase(ctx, "waiting for disk")
+    time.sleep(0.1)
+    assert not cloned                                            # no clone starts under the floor
+    ctx.disk_floor.held = False
+    thread.join(10)
+    assert not thread.is_alive() and cloned and results[0].outcome == "done" and ctx.disk_floor.waits == 1
+
+
+def test_process_repo_waits_for_the_disk_floor_before_its_verification_without_taking_a_slot(plain, monkeypatch):
+    monkeypatch.setattr(P, "DISK_WAIT_POLL_S", 0.01)
+    floor = HeldFloor(False)
+    base_clone = make_clone()
+
+    def clone(url, dest, **kw):                                  # the disk fills while the repository is cloned
+        out = base_clone(url, dest, **kw)
+        floor.held = True
+        return out
+
+    verified = []
+    base = verified_pipeline()
+
+    def pipeline(root, issues, popts, descriptors=None):
+        verified.append(True)
+        return base(root, issues, popts, descriptors=descriptors)
+
+    gate = JobSlots(1)
+    ctx = make_ctx(plain, pipeline=pipeline, clone=clone)
+    ctx.disk_floor, ctx.verification_slots = floor, gate
+    results = []
+    thread = threading.Thread(target=lambda: results.append(process_repo(row(), ctx)))
+    thread.start()
+    assert _wait_for_phase(ctx, "waiting for disk")
+    time.sleep(0.1)
+    assert not verified and gate.in_use == 0                     # no build or verification, no slot held
+    floor.held = False
+    thread.join(10)
+    assert not thread.is_alive() and verified and results[0].outcome == "done" and gate.in_use == 0
+
+    floor.held = True                                            # cancelled while held: stopped, requeued, no slot
+    held = make_ctx(plain, pipeline=pipeline, clone=make_clone())
+    held.disk_floor, held.verification_slots = floor, gate
+    thread = threading.Thread(target=lambda: results.append(process_repo(row("local/held"), held)))
+    thread.start()
+    assert _wait_for_phase(held, "waiting for disk")
+    held.cancel.set()
+    thread.join(5)
+    assert not thread.is_alive() and results[-1].outcome == "stopped" and gate.in_use == 0 and len(verified) == 1
 
 
 def test_process_repo_passes_the_pinned_revision_and_local_flag_to_clone(plain):

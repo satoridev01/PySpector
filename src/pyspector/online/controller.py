@@ -29,11 +29,21 @@ Invariants
       hard stop) or :meth:`OnlineController.request_stop`.  Signal handlers are installed only in the main
       thread and always restored.  Work cut short by a stop is requeued (``stopped``), never marked failed.
     * Concurrency never exceeds ``plan.concurrency`` (``JobSlots``), whatever the number of idle workers.
+    * Docker verifications never exceed the verification slots: at most :func:`_verification_concurrency`, and fewer
+      while the governor sheds them under memory, CPU or I/O pressure (Linux PSI; fixed without it) or an operator
+      holds them (``control.json`` ``verify_slots``).
+    * The free-disk floor (``--min-free-gb``): while the state directory's volume or Docker's data root has less free
+      space, workers lease nothing and jobs wait before their clone and their verification (not counted against
+      their timeout); work resumes above it and no repository is lost.  The BuildKit cache is only measured
+      (``online.docker_cache``), never pruned.
     * ``--local-only``: no GitHub API, no network clone (only local ``--repos`` paths), no publish.
     * Events (``events.jsonl``): ``run.start``, ``discover.end``, ``docker.janitor``, ``repo.start``,
       ``repo.end`` (``duration_s``, ``docker_s``, ``outcome``, ``verified``, ``fixed`` ...: the shape
-      :mod:`pyspector.online.estimate` reads), ``run.stop_requested``, ``publish.end``, ``run.end``.  They hold
-      counters, names and timings only - never payloads, routes or code.
+      :mod:`pyspector.online.estimate` reads), ``run.stop_requested``, ``publish.end``, ``run.end``; while the
+      workers run ``online.status``, ``online.resources`` (every governor sample: CPU, memory, PSI, downloads, free
+      disk, both slot pools), ``online.slots`` / ``online.verification_slots`` (each change and the signal behind
+      it), ``online.disk_floor`` (each crossing of the floor) and ``online.docker_cache``.  They hold counters,
+      names and timings only - never payloads, routes or code.
 
 Python 3.9 compatible.
 """
@@ -56,13 +66,15 @@ from pyspector.online.discover import (Coverage, DiscoveryOptions, RepoCandidate
                                        import_repos_file)
 from pyspector.online.estimate import Estimate, estimate, load_history
 from pyspector.online.github import GitHubClient, get_token
-from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, OnlineOptionsError, RepoContext,
-                                       plan_evolution, process_repo, scan_path_hazards)
+from pyspector.online.pipeline import (VERIFICATION_WAIT_PHASES, EvolutionPlan, Evolver, OnlineOptions,
+                                       OnlineOptionsError, RepoContext, plan_evolution, process_repo,
+                                       scan_path_hazards)
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
 from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
-from pyspector.online.governor import Governor, UsageReader, governed_ceiling
-from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan
+from pyspector.online.governor import (DISK_WAIT_PHASE, DiskFloor, Governor, UsageReader, VerificationControl,
+                                       buildkit_cache_usage, governed_ceiling)
+from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan, docker_root_dir, free_disk_gib
 from pyspector.online.state import (EVENTS_NAME, LockHeldError, QUEUE_NAME, RunDir, atomic_write_json, snapshot_config)
 from pyspector.online.timeparse import parse_since, parse_timestamp
 from pyspector.telemetry import EventLog
@@ -80,14 +92,19 @@ IMAGE_SWEEP_S = 600.0
 #: The GitHub ``pushed:`` windows discovery has walked (:class:`~pyspector.online.discover.Coverage`).
 DISCOVERY_COVERAGE = "discovery.json"
 IMAGE_MAX_AGE_S = 3600.0
+#: Seconds an idle worker waits before it looks at the free-disk floor again.
+DISK_LEASE_POLL_S = 1.0
 
 
 def _verification_concurrency(plan: ResourcePlan, worker_ceiling: int) -> int:
-    """Bound expensive Docker pipelines independently from cheap clone/scan workers.
+    """Bound expensive Docker pipelines independently from cheap clone/scan workers: the ceiling of the verification
+    slots.
 
     Dependency installation is mostly network and disk bound.  Treating low CPU use as spare verification
     capacity made the governor admit dozens of builds at once, which reduced completed proofs to zero.  Half a
-    host's CPUs keeps the PGX's build cache and network moving while clone/scan may still use the wider pool.
+    host's CPUs keeps the PGX's build cache and network moving while clone/scan may still use the wider pool.  The
+    verification governor (:func:`pyspector.online.governor.govern_verification`) only moves the live limit below
+    this ceiling - on memory, CPU or I/O pressure - and back up to it, never past it.
     """
     configured = int(os.environ.get("PYSPECTOR_ONLINE_VERIFY_CONCURRENCY", "0") or 0)
     wanted = configured or max(2, plan.host.cpus // 2)
@@ -312,7 +329,8 @@ class OnlineController:
     ``probes`` (preflight), ``janitor`` (``cleanup_stale``), ``docker_probe``, ``context_hooks`` (overrides for the
     :class:`RepoContext` fields ``clone`` / ``scan`` / ``pipeline`` / ``runner``), ``host`` (a
     :class:`~pyspector.online.resources.HostInfo`), ``clock`` / ``sleep``, ``governor`` (force the live
-    CPU/memory/disk governor on or off; by default it runs only without test seams)."""
+    CPU/memory/disk governor on or off; by default it runs only without test seams), ``disk_free`` (path -> free
+    GiB: the free-disk floor reads it; by default the floor, like the governor, runs only without test seams)."""
 
     def __init__(self, options: OnlineOptions, *, process: Optional[Callable[[RepoRow, RepoContext], RepoResult]] = None,
                  github_client: Optional[GitHubClient] = None, probes: Optional[Probes] = None,
@@ -321,9 +339,11 @@ class OnlineController:
                  context_hooks: Optional[Mapping[str, Any]] = None, host: Optional[HostInfo] = None,
                  install_signals: bool = True, progress: Optional[Callable[[str], None]] = None,
                  run_id: Optional[str] = None, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep, governor: Optional[bool] = None) -> None:
+                 sleep: Callable[[float], None] = time.sleep, governor: Optional[bool] = None,
+                 disk_free: Optional[Callable[[str], Optional[float]]] = None) -> None:
         self.options = options
         self.governor_enabled = governor
+        self.disk_free = disk_free
         self.process = process or process_repo
         self.github_client = github_client
         self.probes = probes
@@ -354,6 +374,7 @@ class OnlineController:
         self._source_trees_lock = threading.Lock()
         self._reported: Optional[Any] = None             # repositories Satori already holds (not analyzed again)
         self._max_active = 0
+        self._resources: Dict[str, Any] = {}           # what the governors and the disk floor did (the summary's)
         self.summary: Optional[OnlineSummary] = None
 
     # -- stop control -----------------------------------------------------------------------
@@ -462,6 +483,7 @@ class OnlineController:
         self._latest = {}
         self._source_trees = {}
         self._max_active = 0
+        self._resources = {}
         run_dir.clear_stop()           # we hold the lock: a stop flag found now is stale
 
     def _reported_repositories(self, events: EventLog) -> Optional[Any]:
@@ -704,6 +726,7 @@ class OnlineController:
         def heartbeat() -> None:
             interval = max(0.05, ttl / 3.0)
             next_sweep = self.clock() + IMAGE_SWEEP_S
+            next_cache = self.clock()                # measured at the first beat, then as often as the sweep runs
             while not done.wait(interval):
                 if governing and self.clock() >= next_sweep:
                     next_sweep = self.clock() + IMAGE_SWEEP_S
@@ -713,6 +736,16 @@ class OnlineController:
                             events.emit("online.images.removed", count=len(removed))
                     except Exception:  # noqa: BLE001 - housekeeping never stops the run
                         pass
+                if docker_here and self.clock() >= next_cache:
+                    next_cache = self.clock() + IMAGE_SWEEP_S
+                    try:
+                        cache = buildkit_cache_usage()
+                    except Exception:  # noqa: BLE001 - a measurement never stops the run
+                        cache = None
+                    if cache is not None:
+                        with record_lock:
+                            record["build_cache"] = dict(cache)
+                        events.emit("online.docker_cache", **cache)
                 for repo_id, job in list(self._active.items()):
                     try:
                         if not queue.heartbeat(repo_id, job.owner, ttl):
@@ -728,13 +761,21 @@ class OnlineController:
         # The AI lane keeps its fixed workers; the deterministic lane is the pool the governor (or the dashboard's
         # +/-) moves.  Governed runs (no explicit size) may grow up to the ceiling; an explicit size is a ceiling.
         governing = self._governing(plan)
+        docker_here = governing and self._docker_in_use()     # BuildKit cache and data root are this host's Docker
         ceiling = plan.concurrency
         if governing and opts.concurrency is None and opts.parallel_no_ai is None:
             ceiling = governed_ceiling(plan.host.cpus, plan.limits.cpus, plan.concurrency)
         ai_slots = JobSlots(ai_workers) if ai_workers else None
         slots = JobSlots(max(1, ceiling - ai_workers))
         slots.set_limit(deterministic_workers)
+        # Docker verifications: at most the ceiling; the governor moves the live limit under it (Linux PSI)
         verification_slots = JobSlots(_verification_concurrency(plan, ceiling))
+        verification = VerificationControl(verification_slots, waiting=lambda: sum(
+            1 for job in list(self._active.values()) if job.ctx.phase in VERIFICATION_WAIT_PHASES))
+        disk_floor = self._disk_floor(run_dir, plan, events, docker_root=docker_here)
+        record: Dict[str, Any] = {"changes": {}, "min": verification_slots.limit, "max": verification_slots.limit,
+                                  "last_reason": None}
+        record_lock = threading.Lock()
         events.emit("online.lanes", ai=ai_workers, deterministic=deterministic_workers,
                     deterministic_max=slots.size)
         events.emit("online.verification_slots", limit=verification_slots.limit,
@@ -758,19 +799,39 @@ class OnlineController:
                 waiting = 0
             return total_limit(), in_use, max(0, waiting)
 
+        def note_verification(limit: int, signal: Optional[str] = None, reason: Optional[str] = None) -> None:
+            """What the summary tells of the verification slots: their range and what moved them."""
+            with record_lock:
+                record["min"] = min(record["min"], int(limit))
+                record["max"] = max(record["max"], int(limit))
+                if signal:
+                    record["changes"][signal] = record["changes"].get(signal, 0) + 1
+                if reason:
+                    record["last_reason"] = reason
+
         def apply_control() -> None:
             try:
                 control = json.loads(control_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 return
-            if isinstance(control, dict) and control.get("id") != applied["id"]:
+            if not isinstance(control, dict) or control.get("id") == applied["id"]:
+                return
+            applied["id"] = control.get("id")
+            if "slots" in control:
                 wanted = control.get("slots")
                 manual = isinstance(wanted, int) and not isinstance(wanted, bool)
                 limit = set_total(wanted if manual else None)
-                applied["id"] = control.get("id")
                 applied["manual"] = manual           # a manual limit holds until "auto" hands it back
                 events.emit("online.slots", limit=limit, size=ai_workers + slots.size, requested=wanted,
                             id=applied["id"], governed=governing and not manual)
+            if "verify_slots" in control:
+                wanted = control.get("verify_slots")
+                manual = isinstance(wanted, int) and not isinstance(wanted, bool)
+                limit = verification.set_manual(wanted if manual else None)
+                note_verification(limit, "manual" if manual else None)
+                events.emit("online.verification_slots", limit=limit, size=verification_slots.size,
+                            requested=wanted, id=applied["id"], manual=manual,
+                            governed=bool(verification.governed) and not manual)
 
         apply_control()                          # a limit asked for before the pass started holds from the start
 
@@ -791,13 +852,15 @@ class OnlineController:
                                "elapsed_s": round(max(0.0, now - job.started), 1)}
                               for job in list(self._active.values())]
                     limit, in_use, _waiting = occupancy()
+                    floor: Dict[str, Any] = {}
+                    if disk_floor is not None:
+                        disk_floor.measure()
+                        floor["disk_floor"] = disk_floor.to_dict()
                     events.emit("online.status", slots={"limit": limit, "size": ai_workers + slots.size,
                                                         "in_use": in_use},
-                                verification_slots={"limit": verification_slots.limit,
-                                                    "size": verification_slots.size,
-                                                    "in_use": verification_slots.in_use},
+                                verification_slots={"size": verification_slots.size, **verification.to_dict()},
                                 queue={k: q.get(k, 0) for k in ("remaining", "pending", "done", "failed", "total")},
-                                active=active)
+                                active=active, **floor)
 
         def worker(index: int) -> None:
             owner = "%s-w%d" % (run_dir.run_id, index)
@@ -806,6 +869,12 @@ class OnlineController:
             while True:
                 if self._poll_stop(run_dir, budget, events) or self._hard.is_set():
                     return
+                if disk_floor is not None and disk_floor.below():
+                    # under the free-disk floor no new clone starts: every repository stays queued until disk is freed
+                    if queue.stats()["remaining"] == 0 and not self._discovering.is_set():
+                        return
+                    self._stop.wait(DISK_LEASE_POLL_S)
+                    continue
                 if not pool.acquire(True, self.poll_s):
                     continue
                 try:
@@ -817,7 +886,7 @@ class OnlineController:
                         self._stop.wait(min(self.poll_s, ready_in) if ready_in else self.poll_s)
                         continue
                     self._run_job(rows[0], owner, queue, run_dir, plan, budget, events, evolution, evolver,
-                                  repo_timeout, drain_s, lane, verification_slots)
+                                  repo_timeout, drain_s, lane, verification_slots, disk_floor)
                 finally:
                     pool.release()
 
@@ -832,12 +901,21 @@ class OnlineController:
                 if payload.get("reason"):
                     events.emit("online.slots", limit=payload.get("new_limit"), size=ai_workers + slots.size,
                                 requested="governor", reason=payload.get("reason"), governed=True)
+                decision = payload.get("verification") or {}
+                if decision.get("reason"):
+                    note_verification(decision["new_limit"], decision.get("signal"), decision["reason"])
+                    events.emit("online.verification_slots", limit=decision["new_limit"],
+                                size=verification_slots.size, requested="governor", reason=decision["reason"],
+                                signal=decision.get("signal"), governed=True)
+                    self.progress("governor: verification slots now %s of %s (%s)" % (
+                        decision["new_limit"], verification_slots.size, decision["reason"]))
 
             governor = Governor(
                 UsageReader(docker_vm="+docker-vm" in plan.host.platform, vm_memory_gib=plan.host.memory_gib),
                 floor=ai_workers + 1, ceiling=ai_workers + slots.size, initial=total_limit(),
                 target=float(opts.utilization), disk_path=str(run_dir.root), apply=set_total, occupancy=occupancy,
-                enabled=lambda: not applied["manual"], report=report, stop=done)
+                enabled=lambda: not applied["manual"], report=report, stop=done, min_free_gib=float(opts.min_free_gb),
+                verification=verification, network_ceiling=float(opts.network_ceiling_mbps or 0.0), disk=disk_floor)
             governor.start()
         workers = [threading.Thread(target=worker, args=(i,), name="online-worker-%d" % i, daemon=True)
                    for i in range(ai_workers + slots.size)]
@@ -853,6 +931,40 @@ class OnlineController:
             st.join(timeout=2.0)
             if governor is not None:
                 governor.join(timeout=2.0)
+            note_verification(verification_slots.limit)
+            self._resources = {"verification_slots": {
+                "ceiling": verification_slots.size, "final": verification_slots.limit, "min": record["min"],
+                "max": record["max"], "governed": bool(verification.governed), "manual": verification.manual,
+                "changes": dict(sorted(record["changes"].items())), "last_reason": record["last_reason"]}}
+            if disk_floor is not None:
+                self._resources["disk_floor"] = disk_floor.to_dict()
+            if record.get("build_cache"):
+                self._resources["build_cache"] = record["build_cache"]
+
+    def _disk_floor(self, run_dir: RunDir, plan: ResourcePlan, events: EventLog, *,
+                    docker_root: bool = False) -> Optional[DiskFloor]:
+        """The free-disk floor (``--min-free-gb``) over the state directory's volume (checkouts, verification work
+        directories) and, with ``docker_root`` when containers run on this host, Docker's data root.  Production runs
+        only, as the governor, unless a test passes ``disk_free``; ``--min-free-gb 0`` turns it off."""
+        floor = float(self.options.min_free_gb or 0.0)
+        if not floor or (self.disk_free is None and not self._governing(plan)):
+            return None
+        paths = {"state": str(run_dir.root)}
+        if docker_root and self.disk_free is None and "+docker-vm" not in plan.host.platform:
+            root = docker_root_dir()
+            if root:
+                paths["docker"] = root
+
+        def crossed(change: Dict[str, Any]) -> None:
+            events.emit("online.disk_floor", **change)
+            free = float(change.get("free_gib") or 0.0)
+            if change.get("below"):
+                self.progress("disk floor: %.1f GiB free, under the %g GiB floor (--min-free-gb): no new clone, build "
+                              "or verification starts until disk is freed" % (free, floor))
+            else:
+                self.progress("disk floor: %.1f GiB free again; work resumes" % free)
+
+        return DiskFloor(floor, paths, free=self.disk_free or free_disk_gib, clock=self.clock, on_change=crossed)
 
     def _governing(self, plan: ResourcePlan) -> bool:
         """Live CPU/memory/disk governing: production runs only (test seams and a dry run never sample the
@@ -865,7 +977,7 @@ class OnlineController:
     def _run_job(self, row: RepoRow, owner: str, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any,
                  events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,
                  drain_s: float, lane: str = "deterministic",
-                 verification_slots: Optional[JobSlots] = None) -> None:
+                 verification_slots: Optional[JobSlots] = None, disk_floor: Optional[DiskFloor] = None) -> None:
         opts = self.options
         # GitHub lookups of the maintainers' contacts: remote GitHub repositories only, and never with test seams
         github = None
@@ -874,7 +986,7 @@ class OnlineController:
                 None if self.context_hooks else GitHubClient(token=get_token(), should_stop=self._stop.is_set))
         ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget, github=github,
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
-                          verification_slots=verification_slots, reported=self._reported,
+                          verification_slots=verification_slots, disk_floor=disk_floor, reported=self._reported,
                           source_trees=self._source_trees, source_trees_lock=self._source_trees_lock,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
@@ -896,11 +1008,16 @@ class OnlineController:
         thread = threading.Thread(target=target, name="online-job", daemon=True)
         thread.start()
         deadline = job.started + repo_timeout
+        last = job.started
         try:
             while thread.is_alive():
                 thread.join(0.05)
                 if not thread.is_alive():
                     break
+                now = self.clock()
+                if ctx.phase == DISK_WAIT_PHASE:
+                    deadline += now - last          # held by the free-disk floor: not the repository's time
+                last = now
                 self._poll_stop(run_dir, budget, events)
                 if row.id in self._lost:
                     job.reason = "lease lost"
@@ -1028,7 +1145,8 @@ class OnlineController:
             run_id=run_dir.run_id, status=status, stop_reason=self._stop_reason if status == "stopped" else error,
             started_at=started_at, finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), wall_s=wall_s,
             resumed=resumed, state_dir=str(run_dir.root), counts=dict(counts), queue=qstats, metrics=metrics,
-            repos=rows, evolution=evo, notes=list(notes), config=snapshot_config(self.options.to_config()))
+            repos=rows, evolution=evo, notes=list(notes), config=snapshot_config(self.options.to_config()),
+            resources=dict(self._resources))
         self.summary = summary
         try:
             atomic_write_json(run_dir.root / SUMMARY_FILE, summary.to_dict())

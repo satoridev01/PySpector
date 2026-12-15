@@ -159,6 +159,18 @@ def docker_capacity(timeout: float = 10.0) -> Optional[Tuple[int, int]]:
     return (cpus, memory) if cpus > 0 and memory > 0 else None
 
 
+def docker_root_dir(timeout: float = 10.0) -> Optional[str]:
+    """Docker's data root (images, containers, build cache: ``/var/lib/docker`` by default), or ``None`` when Docker
+    does not answer.  Under Docker Desktop the path is inside its VM, not on this host."""
+    try:
+        out = subprocess.run(["docker", "info", "--format", "{{.DockerRootDir}}"], capture_output=True, text=True,
+                             timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    root = (out.stdout or "").strip()
+    return root if out.returncode == 0 and root.startswith("/") else None
+
+
 def detect_host(docker: bool = False) -> HostInfo:
     """Best-effort host CPU/memory (honours Linux cgroup limits and CPU affinity).  With ``docker``, capped by what
     the Docker daemon can give containers (the Docker Desktop VM)."""

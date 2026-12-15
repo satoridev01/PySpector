@@ -55,7 +55,7 @@ STARTUP_REASONS = (
 __all__ = [
     "OUTCOMES", "STARTUP_REASONS", "RESULT_FILE", "SUMMARY_FILE", "RepoResult", "Metrics", "OnlineSummary",
     "reason_code", "is_startup_reason", "percentile", "per_hour", "compute_metrics", "metrics_from_events",
-    "write_repo_result", "read_repo_result", "iter_repo_results", "format_duration",
+    "write_repo_result", "read_repo_result", "iter_repo_results", "format_duration", "resource_lines",
 ]
 
 
@@ -387,6 +387,45 @@ def metrics_from_events(events: Iterable[Mapping[str, Any]], wall_s: Optional[fl
 # summary
 # --------------------------------------------------------------------------------------------
 
+def resource_lines(resources: Mapping[str, Any]) -> List[str]:
+    """What the verification governor, the free-disk floor and the BuildKit cache measurement did in a pass."""
+    lines: List[str] = []
+    slots = resources.get("verification_slots") or {}
+    if slots:
+        low, high = slots.get("min"), slots.get("max")
+        span = str(high) if low == high else "%s-%s" % (low, high)
+        if slots.get("manual"):
+            how = "held by hand"
+        elif slots.get("governed"):
+            how = "governed by pressure stall information"
+        else:
+            how = "fixed: no pressure stall information"
+        changes = slots.get("changes") or {}
+        if changes:
+            how += "; %d change(s): %s" % (sum(changes.values()),
+                                          ", ".join("%s %d" % kv for kv in sorted(changes.items())))
+        if slots.get("last_reason"):
+            how += "; last: %s" % slots["last_reason"]
+        lines.append("verification slots: %s of %s, %s at the end (%s)" % (span, slots.get("ceiling"),
+                                                                           slots.get("final"), how))
+    floor = resources.get("disk_floor") or {}
+    if floor:
+        lowest = floor.get("lowest_free_gib")
+        lowest_text = "lowest %.1f GiB free" % lowest if isinstance(lowest, (int, float)) else "free disk unknown"
+        if floor.get("engaged"):
+            lines.append("disk floor %g GiB: held new work %d time(s), %s in all, %d job(s) waited; %s"
+                         % (_num(floor.get("floor_gib")), int(floor.get("engaged") or 0),
+                            format_duration(_num(floor.get("below_s"))), int(floor.get("jobs_waited") or 0),
+                            lowest_text))
+        else:
+            lines.append("disk floor %g GiB: never reached (%s)" % (_num(floor.get("floor_gib")), lowest_text))
+    cache = resources.get("build_cache") or {}
+    if cache:
+        lines.append("BuildKit cache: %.1f GiB (%.1f GiB reclaimable); measured only, never pruned"
+                     % (_num(cache.get("total_gib")), _num(cache.get("reclaimable_gib"))))
+    return lines
+
+
 @dataclass
 class OnlineSummary:
     """The final summary of one pass.  ``status`` is ``finished`` (queue drained), ``stopped`` (graceful stop,
@@ -407,6 +446,7 @@ class OnlineSummary:
     evolution: Dict[str, Any] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)
     config: Dict[str, Any] = field(default_factory=dict)
+    resources: Dict[str, Any] = field(default_factory=dict)   # verification slots, disk floor, BuildKit cache
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -415,7 +455,7 @@ class OnlineSummary:
             "wall_s": round(self.wall_s, 3), "resumed": self.resumed, "state_dir": self.state_dir,
             "counts": dict(sorted(self.counts.items())), "queue": dict(sorted(self.queue.items())),
             "metrics": self.metrics.to_dict(), "repos": list(self.repos), "evolution": self.evolution,
-            "notes": list(self.notes), "config": self.config,
+            "notes": list(self.notes), "config": self.config, "resources": self.resources,
         }
 
     def to_json(self, indent: Optional[int] = 2) -> str:
@@ -432,7 +472,7 @@ class OnlineSummary:
             queue={str(k): int(v) for k, v in (data.get("queue") or {}).items()},
             metrics=Metrics.from_dict(data.get("metrics") or {}), repos=list(data.get("repos") or []),
             evolution=dict(data.get("evolution") or {}), notes=[str(n) for n in (data.get("notes") or [])],
-            config=dict(data.get("config") or {}))
+            config=dict(data.get("config") or {}), resources=dict(data.get("resources") or {}))
 
     def render(self) -> str:
         m = self.metrics
@@ -474,6 +514,7 @@ class OnlineSummary:
                                      "publish --repo <checkout> --attestation %s --no-dry-run`" % pub["attestation"])
             else:
                 lines.append("  evolution: disabled (%s)" % ev.get("reason", "n/a"))
+        lines.extend("  " + line for line in resource_lines(self.resources))
         lines.extend("  note: " + n for n in self.notes)
         return "\n".join(lines)
 

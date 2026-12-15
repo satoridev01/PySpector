@@ -14,12 +14,15 @@ cases reads the run's ``events.jsonl`` (plus the child's own output lines).  Eve
 * the recipes: the corpus the run learns into by kind and maturity (guidance, candidate, stable, quarantined) with
   what changed since the pass started, how many findings consulted a recipe, how many verified exploits and proven
   fixes a recipe enabled or sped up, and what the run learned (staged, promoted, refused);
+* the machine: CPU, memory, I/O stalls (Linux PSI), downloads, free disk and its floor, the BuildKit cache, and
+  the Docker verification slots with the signal that limits them (the governor's decisions, the disk floor's
+  waits);
 * the active jobs (repository, lane, phase, time) and the recent activity.
 
 Keys: ``q`` stops safely (the controller drains; every repository stays resumable) and, once the run has ended,
-closes the view; ``+``/``-`` change the live job limit and ``a`` hands it back to the plan (through
-``control.json``); ``h``/``?`` toggles the help.  In ``--watch`` mode ``q`` only closes the view and ``s`` asks
-the run to stop.
+closes the view; ``+``/``-`` change the live job limit, ``]``/``[`` the Docker verification slots, and ``a`` hands
+both back to the governors (through ``control.json``); ``h``/``?`` toggles the help.  In ``--watch`` mode ``q``
+only closes the view and ``s`` asks the run to stop.
 """
 from __future__ import annotations
 
@@ -41,12 +44,16 @@ MAX_ACTIVITY = 500
 RATE_WARMUP_S = 300.0
 CONTROL_NAME = "control.json"
 STOP_NAME = "stop.flag"
+#: ``write_control`` leaves a limit as it is when given this.
+KEEP: Any = object()
 
 HELP = """[b]Keys[/b]
   q        stop safely: the controller drains, every repository stays resumable
            (when the run has ended the dashboard stays; q closes it)
   + / -    raise or lower the live job limit by hand (turns the governor off)
-  a        auto: the governor moves the job limit from CPU, memory and disk use
+  ] / \\[    raise or lower the Docker verification slots by hand (holds them; only the memory guard may lower them)
+  a        auto: the governors move the job limit from CPU, memory and disk use, and the verification slots
+           from memory, CPU and I/O pressure (Linux; fixed without pressure stall information)
   h / ?    show or hide this help
   watch mode: q closes the view only, s asks the run to stop
 
@@ -56,7 +63,10 @@ HELP = """[b]Keys[/b]
   Improve      why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck:
                verification = every slot busy with work queued (more slots help); discovery = GitHub
                search; draining = nothing left to start
-               machine = CPU, memory (the Docker VM's when there is one) and free disk, sampled every 5 s
+               machine = CPU, memory (the Docker VM's when there is one), I/O stalls, downloads, free disk
+               (and its floor: under it no new clone, build or verification starts) and the BuildKit cache
+               (measured, never pruned), sampled every 5 s
+               verification slots = Docker verifications at once, and the signal that holds them under the ceiling
   Recipes      the corpus the run learns into, by kind and maturity (+ what this pass added), the findings
                that consulted a recipe, the exploits and fixes a recipe won, and what was learned
   Active       the running jobs with their lane, phase and time"""
@@ -108,7 +118,10 @@ class DashboardState:
     activity: Deque[str] = field(default_factory=lambda: deque(maxlen=MAX_ACTIVITY))
     last_ts: Optional[float] = None
     slot_request: Optional[Dict[str, Any]] = None   # the last control.json written, until confirmed
+    verify_request: Optional[Dict[str, Any]] = None  # ... for the verification slots
     resources: Dict[str, Any] = field(default_factory=dict)   # the governor's last sample (online.resources)
+    disk_floor: Dict[str, Any] = field(default_factory=dict)  # the free-disk floor (online.status / online.disk_floor)
+    build_cache: Dict[str, Any] = field(default_factory=dict)  # the BuildKit cache size (online.docker_cache)
     stop_requested: bool = False
     recipes_consulted: Counter = field(default_factory=Counter)   # recipe uses by kind this pass
     recipe_wins: Counter = field(default_factory=Counter)         # verified exploits / proven fixes a recipe won
@@ -148,7 +161,10 @@ class DashboardState:
         self.active.clear()
         self.activity.clear()
         self.slot_request = None
+        self.verify_request = None
         self.resources.clear()
+        self.disk_floor.clear()
+        self.build_cache.clear()
         self.stop_requested = False
         self.recipes_consulted.clear()
         self.recipe_wins.clear()
@@ -185,6 +201,20 @@ class DashboardState:
             self.verification_slots = dict(event.get("verification_slots") or {})
             self.queue = dict(event.get("queue") or {})
             self.active = list(event.get("active") or [])
+            if isinstance(event.get("disk_floor"), dict):
+                self.disk_floor = dict(event["disk_floor"])
+        elif kind == "online.verification_slots":
+            self._verification_change(event)
+        elif kind == "online.disk_floor":
+            self.disk_floor = {**self.disk_floor,
+                               **{k: event.get(k) for k in ("below", "free_gib", "floor_gib", "free")}}
+            if event.get("below"):
+                self.note("disk floor: %s GiB free, under %s GiB: no new clone, build or verification starts"
+                          % (event.get("free_gib"), event.get("floor_gib")))
+            else:
+                self.note("disk floor: %s GiB free again; work resumes" % event.get("free_gib"))
+        elif kind == "online.docker_cache":
+            self.build_cache = {k: v for k, v in event.items() if k.endswith("_gib")}
         elif kind == "online.slots":
             self.slots = {**self.slots, "limit": event.get("limit"), "size": event.get("size")}
             if self.slot_request is not None and event.get("id") == self.slot_request.get("id"):
@@ -218,6 +248,22 @@ class DashboardState:
             if self.verification_slots:
                 self.verification_slots["in_use"] = 0
             self.note("run ended: %s%s" % (self.end_status, " (%s)" % self.stop_reason if self.stop_reason else ""))
+
+    def _verification_change(self, event: Dict[str, Any]) -> None:
+        """A new verification slot limit: the governor's (with the signal behind it), an operator's or the start."""
+        self.verification_slots = {**self.verification_slots, "limit": event.get("limit"), "size": event.get("size")}
+        if event.get("reason"):
+            self.verification_slots["limited_by"] = (None if (event.get("limit") or 0) >= (event.get("size") or 0)
+                                                     else event.get("reason"))
+            self.note("governor: verification slots now %s of %s (%s)" % (event.get("limit"), event.get("size"),
+                                                                         event.get("reason")))
+        elif "requested" in event:
+            manual = bool(event.get("manual"))
+            self.verification_slots.update(manual=manual, limited_by="manual" if manual else None)
+            if self.verify_request is not None and event.get("id") == self.verify_request.get("id"):
+                self.verify_request = None
+            self.note("verification slots now %s of %s (%s)" % (event.get("limit"), event.get("size"),
+                                                               "by hand" if manual else "back to the governor"))
 
     def _repo_end(self, event: Dict[str, Any]) -> None:
         lane = str(event.get("lane") or "(no lane)")
@@ -324,6 +370,11 @@ class DashboardState:
         waiting = max(0, remaining - active)
         if self.stop_requested:
             return "draining: %d job(s) finishing; no new repositories start" % active
+        if self.disk_floor.get("below"):
+            held = sum(1 for a in self.active if a.get("phase") == "waiting for disk")
+            return ("disk: %s GiB free, under the %s GiB floor (--min-free-gb): no new clone, build or verification "
+                    "starts until disk is freed (%d job(s) waiting)" % (self.disk_floor.get("free_gib"),
+                                                                       self.disk_floor.get("floor_gib"), held))
         if limit and active >= limit and waiting:
             if self.resources.get("governed"):
                 return ("verification: every slot is busy and %d repositories wait; the governor adds slots while "
@@ -367,10 +418,33 @@ class DashboardState:
         if outcomes:
             lines.append("repositories: %s" % outcomes)
         lines.append("bottleneck: %s" % self.bottleneck())
+        verification = self.verification_line()
+        if verification:
+            lines.append(verification)
         resources = self.resource_line()
         if resources:
             lines.append(resources)
         return lines
+
+    def verification_line(self) -> str:
+        """``verification slots: 3 of 10 (governor: io pressure 27%) · 3 busy, 5 waiting``."""
+        v = self.verification_slots
+        if not v.get("size"):
+            return ""
+        if v.get("manual"):
+            why = "held by hand; a = auto"
+        elif v.get("limited_by"):
+            why = "governor: %s" % v["limited_by"]
+        elif v.get("governed"):
+            why = "governor: at the ceiling"
+        elif "governed" in v:
+            why = "fixed: no pressure stall information"
+        else:
+            why = ""
+        busy = ""
+        if v.get("in_use") is not None:
+            busy = " · %s busy, %s waiting" % (v.get("in_use"), v.get("waiting") or 0)
+        return "verification slots: %s of %s%s%s" % (v.get("limit"), v.get("size"), " (%s)" % why if why else "", busy)
 
     def resource_line(self) -> str:
         """``machine: cpu 41% · memory 6.2/15.6 GiB (40%) · disk 151 GiB free · governor auto (target 80%)``."""
@@ -382,8 +456,21 @@ class DashboardState:
             parts.append("memory %.1f/%.1f GiB (%.0f%%)" % (float(r.get("mem_used_gib") or 0.0),
                                                             float(r["mem_total_gib"]),
                                                             100 * float(r.get("mem_fraction") or 0.0)))
+        stalls = r.get("pressure") if isinstance(r.get("pressure"), dict) else {}
+        io = (stalls.get("io") or {}).get("full") or {}
+        if io.get("avg10") is not None:
+            parts.append("io stalls %.0f%% (1 min %.0f%%)" % (float(io["avg10"]), float(io.get("avg60") or 0.0)))
+        memory = (stalls.get("memory") or {}).get("full") or {}
+        if float(memory.get("avg10") or 0.0) >= 1.0:
+            parts.append("memory stalls %.0f%%" % float(memory["avg10"]))
+        if r.get("net_rx_mbps") is not None:
+            parts.append("downloads %.1f MB/s" % float(r["net_rx_mbps"]))
         if r.get("disk_free_gib") is not None:
-            parts.append("disk %.0f GiB free" % float(r["disk_free_gib"]))
+            floor = self.disk_floor.get("floor_gib")
+            parts.append("disk %.0f GiB free%s" % (float(r["disk_free_gib"]), " (floor %g)" % float(floor) if floor
+                                                   else ""))
+        if self.build_cache.get("total_gib") is not None:
+            parts.append("build cache %.1f GiB" % float(self.build_cache["total_gib"]))
         if r.get("governed"):
             parts.append("governor auto %s-%s (target %.0f%%)" % (r.get("floor"), r.get("ceiling"),
                                                                   100 * float(r.get("target") or 0.0)))
@@ -408,8 +495,14 @@ class DashboardState:
             if self.slot_request is not None:
                 slots += " → %s requested" % (self.slot_request.get("slots") or "auto")
         if self.verification_slots:
-            slots += " · verify %s/%s" % (self.verification_slots.get("in_use"),
-                                           self.verification_slots.get("limit"))
+            v = self.verification_slots
+            slots += " · verify %s/%s" % (v.get("in_use"), v.get("limit"))
+            if v.get("size") and v.get("limit") is not None and int(v["limit"]) < int(v["size"]):
+                slots += " (max %s)" % v["size"]
+            if self.verify_request is not None and "verify_slots" in self.verify_request:
+                slots += " → %s requested" % (self.verify_request.get("verify_slots") or "auto")
+        if self.disk_floor.get("below") and self.phase != "ended":
+            slots += " · held by the disk floor"
         q = " · queue %s left" % self.queue.get("remaining") if self.queue else ""
         if self.discovered is not None:
             q += " · discovered %d" % self.discovered
@@ -499,9 +592,15 @@ class EventTail:
         return out
 
 
-def write_control(state_dir: Path, slots: Optional[int], request_id: int) -> Dict[str, Any]:
-    """Ask the controller for a job limit (``None``: the plan's concurrency); returns what was written."""
-    value = {"id": request_id, "slots": slots}
+def write_control(state_dir: Path, slots: Any, request_id: int, *, verify_slots: Any = KEEP) -> Dict[str, Any]:
+    """Ask the controller for a job limit (``None``: the plan's concurrency) and/or a Docker verification slot limit
+    (``verify_slots``; ``None``: back to the governor); :data:`KEEP` leaves that limit as it is.  Returns what was
+    written."""
+    value: Dict[str, Any] = {"id": request_id}
+    if slots is not KEEP:
+        value["slots"] = slots
+    if verify_slots is not KEEP:
+        value["verify_slots"] = verify_slots
     path = Path(state_dir) / CONTROL_NAME
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(value), encoding="utf-8")
@@ -544,6 +643,8 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
             Binding("s", "stop_run", "stop the run", show=watch),
             Binding("plus,equals_sign", "slots(1)", "+ slot"),
             Binding("minus", "slots(-1)", "- slot"),
+            Binding("right_square_bracket", "verify_slots(1)", "+ verify"),
+            Binding("left_square_bracket", "verify_slots(-1)", "- verify"),
             Binding("a", "slots_auto", "auto slots"),
             Binding("h,question_mark", "toggle_help", "help"),
         ]
@@ -666,9 +767,21 @@ def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool
             self.request_id += 1
             self.state.slot_request = write_control(self.state_dir, wanted, self.request_id)
 
+        def action_verify_slots(self, delta: int) -> None:
+            size = int(self.state.verification_slots.get("size") or 0)
+            if not size:
+                self.state.note("the verification slots are not known yet")
+                return
+            current = int((self.state.verify_request or {}).get("verify_slots")
+                          or self.state.verification_slots.get("limit") or size)
+            wanted = max(1, min(size, current + int(delta)))
+            self.request_id += 1
+            self.state.verify_request = write_control(self.state_dir, KEEP, self.request_id, verify_slots=wanted)
+
         def action_slots_auto(self) -> None:
             self.request_id += 1
-            self.state.slot_request = write_control(self.state_dir, None, self.request_id)
+            self.state.slot_request = write_control(self.state_dir, None, self.request_id, verify_slots=None)
+            self.state.verify_request = self.state.slot_request
 
         def action_toggle_help(self) -> None:
             help_panel = self.query_one("#help", Static)
@@ -706,4 +819,4 @@ def run_dashboard(state_dir: Path, child_argv: Optional[Sequence[str]] = None, *
     return int(result or 0)
 
 
-__all__ = ["DashboardState", "EventTail", "HELP", "request_stop", "run_dashboard", "write_control"]
+__all__ = ["DashboardState", "EventTail", "HELP", "KEEP", "request_stop", "run_dashboard", "write_control"]

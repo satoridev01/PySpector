@@ -123,6 +123,56 @@ def test_a_resumed_pass_does_not_mix_the_previous_pass_into_the_dashboard():
     assert "stopping" not in s.header(now=11.0)
 
 
+def test_the_dashboard_shows_the_verification_governor_the_disk_floor_and_the_build_cache():
+    s = DashboardState()
+    s.apply(ev("run.start", 1.0, run="r"))
+    s.apply(ev("online.lanes", 2.0, ai=0, deterministic=16))
+    s.apply(ev("online.verification_slots", 2.0, limit=10, size=10))
+    waiting = {"repo": "o/a", "lane": "deterministic", "phase": "waiting for verification", "elapsed_s": 3}
+    status = dict(slots={"limit": 16, "size": 60, "in_use": 16}, queue={"remaining": 400}, active=[waiting],
+                  disk_floor={"floor_gib": 10.0, "below": False, "free": {"state": 61.0}})
+    s.apply(ev("online.status", 3.0, verification_slots={"size": 10, "limit": 10, "ceiling": 10, "in_use": 10,
+                                                         "waiting": 3, "governed": True, "manual": False,
+                                                         "limited_by": None}, **status))
+    assert s.verification_line() == "verification slots: 10 of 10 (governor: at the ceiling) · 10 busy, 3 waiting"
+    s.apply(ev("online.verification_slots", 4.0, limit=9, size=10, requested="governor", reason="io pressure 27%",
+               signal="io", governed=True))
+    assert s.activity[-1] == "governor: verification slots now 9 of 10 (io pressure 27%)"
+    s.apply(ev("online.status", 5.0, verification_slots={"size": 10, "limit": 9, "ceiling": 10, "in_use": 9,
+                                                         "waiting": 4, "governed": True, "manual": False,
+                                                         "limited_by": "io pressure 27%"}, **status))
+    assert "verify 9/9 (max 10)" in s.header(now=5.0)
+    assert "verification slots: 9 of 10 (governor: io pressure 27%) · 9 busy, 4 waiting" in s.improvement_lines()
+    s.apply(ev("online.resources", 6.0, cpu_fraction=0.3, mem_fraction=0.14, mem_used_gib=17.0, mem_total_gib=121.6,
+               disk_free_gib=61.0, net_rx_mbps=12.3, governed=True, floor=3, ceiling=60, target=0.8,
+               pressure={"io": {"full": {"avg10": 22.34, "avg60": 25.87}},
+                         "memory": {"full": {"avg10": 0.0, "avg60": 0.02}}}))
+    s.apply(ev("online.docker_cache", 7.0, total_gib=61.8, reclaimable_gib=59.86, shared_gib=40.78,
+               private_gib=21.02))
+    assert s.resource_line() == ("machine: cpu 30% · memory 17.0/121.6 GiB (14%) · io stalls 22% (1 min 26%) · "
+                                 "downloads 12.3 MB/s · disk 61 GiB free (floor 10) · build cache 61.8 GiB · "
+                                 "governor auto 3-60 (target 80%)")
+    s.apply(ev("online.disk_floor", 8.0, below=True, free_gib=8.2, floor_gib=10.0, free={"state": 8.2}))
+    assert s.activity[-1] == "disk floor: 8.2 GiB free, under 10.0 GiB: no new clone, build or verification starts"
+    s.active = [{"repo": "o/b", "lane": "deterministic", "phase": "waiting for disk", "elapsed_s": 1}]
+    assert s.bottleneck() == ("disk: 8.2 GiB free, under the 10.0 GiB floor (--min-free-gb): no new clone, build or "
+                              "verification starts until disk is freed (1 job(s) waiting)")
+    assert "held by the disk floor" in s.header(now=8.0)
+    s.apply(ev("online.disk_floor", 9.0, below=False, free_gib=12.0, floor_gib=10.0, free={"state": 12.0}))
+    assert s.activity[-1] == "disk floor: 12.0 GiB free again; work resumes"
+    assert not s.bottleneck().startswith("disk") and "held by the disk floor" not in s.header(now=9.0)
+    s.verify_request = {"id": 11, "verify_slots": 4}
+    assert "→ 4 requested" in s.header(now=9.0)
+    s.apply(ev("online.verification_slots", 10.0, limit=4, size=10, requested=4, id=11, manual=True, governed=False))
+    assert s.verify_request is None and s.activity[-1] == "verification slots now 4 of 10 (by hand)"
+    assert s.verification_line().startswith("verification slots: 4 of 10 (held by hand; a = auto)")
+    s.apply(ev("online.status", 11.0, verification_slots={"size": 4, "limit": 4, "ceiling": 4, "in_use": 1,
+                                                          "waiting": 0, "governed": False, "manual": False,
+                                                          "limited_by": None}, **status))
+    assert s.verification_line() == ("verification slots: 4 of 4 (fixed: no pressure stall information) · 1 busy, "
+                                     "0 waiting")
+
+
 def test_the_tail_reads_only_complete_new_lines_and_survives_a_replaced_file(tmp_path: Path):
     path = tmp_path / "events.jsonl"
     tail = EventTail(path)
@@ -195,6 +245,33 @@ def test_the_dashboard_app_renders_a_watched_run_and_writes_controls(tmp_path: P
             assert app.query_one("#help").display
             await pilot.press("s")
             assert (state / "stop.flag").exists()
+            await pilot.press("q")
+
+    asyncio.run(drive())
+
+
+def test_the_dashboard_keys_hold_the_verification_slots_without_touching_the_job_limit(tmp_path: Path):
+    pytest.importorskip("textual")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in RUN))
+    app = tui._build_app(state, None, watch=True)
+
+    async def drive() -> None:
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(1.2)
+            await pilot.press("left_square_bracket")
+            await pilot.pause(0.7)                                              # one view refresh
+            written = json.loads((state / "control.json").read_text())
+            assert written["verify_slots"] == 4 and "slots" not in written       # 5 verification slots -> 4
+            assert "verify 5/5 → 4 requested" in str(app.query_one("#header").render())
+            await pilot.press("right_square_bracket")
+            await pilot.pause(0.2)
+            assert json.loads((state / "control.json").read_text())["verify_slots"] == 5
+            await pilot.press("a")
+            await pilot.pause(0.2)
+            written = json.loads((state / "control.json").read_text())
+            assert written["slots"] is None and written["verify_slots"] is None   # both back to the governors
             await pilot.press("q")
 
     asyncio.run(drive())

@@ -940,3 +940,70 @@ def test_the_satori_preflight_pages_the_issue_listing_it_asks_for(plain, monkeyp
     report = ctl.online_preflight(opts, GoodProbes(), host=HOST)
     assert seen == [["issues", "--page", "1", "--quantity", "1"]]
     assert [c for c in report.checks if c.name == "satori"][0].status == "ok"
+
+
+# --------------------------------------------------------------------------------------------
+# the free-disk floor and the verification slots
+# --------------------------------------------------------------------------------------------
+
+def test_the_disk_floor_holds_every_new_repository_until_disk_is_freed_and_loses_none(plain, monkeypatch):
+    monkeypatch.setattr(ctl, "DISK_LEASE_POLL_S", 0.02)
+    monkeypatch.setattr("pyspector.online.governor.DISK_CHECK_INTERVAL_S", 0.0)
+    repos = make_repos(plain, 4)
+    freed = {}
+    asked = []
+
+    def disk_free(path):                       # 4 GiB free for the first readings, then the disk is freed
+        asked.append(path)
+        if len(asked) <= 10:
+            return 4.0
+        freed.setdefault("at", time.monotonic())
+        return 40.0
+
+    started = []
+    job = Job(lambda row, ctx: (started.append(time.monotonic()), done(row))[1])
+    summary = controller(options(plain, repos, min_free_gb=10.0), job, disk_free=disk_free).run()
+    assert summary.status == "finished" and summary.metrics.repos_processed == 4 and len(job.calls) == 4
+    assert started and min(started) >= freed["at"]                    # nothing was leased under the floor
+    assert set(asked) == {str((plain / "state").resolve())}               # the state directory's volume
+    floor = [e for e in events_of(plain) if e["event"] == "online.disk_floor"]
+    assert [(e["below"], e["free_gib"], e["floor_gib"]) for e in floor] == [(True, 4.0, 10.0), (False, 40.0, 10.0)]
+    held = summary.resources["disk_floor"]
+    assert held["engaged"] == 1 and held["below_s"] > 0 and held["lowest_free_gib"] == 4.0 and not held["below"]
+
+
+def test_time_held_by_the_disk_floor_does_not_count_against_the_repository_timeout(plain):
+    from pyspector.online.governor import DISK_WAIT_PHASE
+
+    repos = make_repos(plain, 1)
+
+    def fn(row, ctx):
+        ctx.phase = DISK_WAIT_PHASE                    # what process_repo shows while the floor holds it
+        time.sleep(1.0)
+        ctx.phase = "scan"
+        return done(row)
+
+    summary = controller(options(plain, repos, repo_timeout_s=0.4, repo_attempts=1), Job(fn)).run()
+    assert [r["outcome"] for r in summary.repos] == ["done"]
+
+
+def test_control_json_holds_the_verification_slots_and_leaves_the_job_limit_alone(plain):
+    from pyspector.online.tui import KEEP, write_control
+
+    repos = make_repos(plain, 3)
+    (plain / "state").mkdir(parents=True, exist_ok=True)
+    write_control(plain / "state", KEEP, 7, verify_slots=1)          # held from the start
+    seen = []
+    summary = controller(options(plain, repos, concurrency=2),
+                         Job(lambda row, ctx: (seen.append(ctx.verification_slots.limit), done(row))[1])).run()
+    assert seen == [1, 1, 1]
+    events = events_of(plain)
+    verify = [e for e in events if e["event"] == "online.verification_slots"]
+    assert (verify[0]["limit"], verify[0]["size"]) == (2, 2)                       # the ceiling, announced first
+    assert {k: verify[-1][k] for k in ("limit", "size", "requested", "id", "manual", "governed")} == {
+        "limit": 1, "size": 2, "requested": 1, "id": 7, "manual": True, "governed": False}
+    assert not [e for e in events if e["event"] == "online.slots"]                 # the job limit was not touched
+    slots = summary.resources["verification_slots"]
+    assert (slots["ceiling"], slots["final"], slots["min"], slots["max"], slots["manual"]) == (2, 1, 1, 2, True)
+    assert slots["changes"] == {"manual": 1} and slots["governed"] is False
+    assert "disk_floor" not in summary.resources                    # test seams: no floor unless disk_free is given

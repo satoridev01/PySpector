@@ -122,6 +122,19 @@ def test_every_flag_reaches_the_options(stub, plain, repos):
     assert (o.json_output, o.debug, o.skip_preflight, o.fix, o.recipes, o.dry_run) == (True, True, True, False, False, True)
 
 
+def test_the_disk_floor_and_the_link_ceiling_reach_the_options(stub, repos):
+    result = invoke("--repos", repos, "--min-free-gb", 60, "--network-ceiling-mbps", 13.6)
+    assert result.exit_code == 0, result.output
+    o = stub.created[0].options
+    assert (o.min_free_gb, o.network_ceiling_mbps) == (60.0, 13.6)
+    assert invoke("--repos", repos).exit_code == 0
+    o = stub.created[-1].options
+    assert (o.min_free_gb, o.network_ceiling_mbps) == (10.0, None)
+    text = " ".join(invoke("--help").output.split())
+    assert "--min-free-gb" in text and "--network-ceiling-mbps" in text
+    assert "no repository is lost" in text and "measured, never pruned" in text and "0 turns it off" in text
+
+
 def test_publish_and_include_candidates_flags(stub, plain, repos):
     corpus = plain / "corpus"
     corpus.mkdir()
@@ -151,6 +164,8 @@ def test_publish_and_include_candidates_flags(stub, plain, repos):
     (["--pids-limit", "3"], "pids-limit"),
     (["--runtime", "podman"], "runtime"),
     (["--limit", "-1"], "limit"),
+    (["--min-free-gb", "-1"], "--min-free-gb"),
+    (["--network-ceiling-mbps", "0"], "--network-ceiling-mbps"),
 ])
 def test_conflicts_and_bad_values_are_usage_errors(stub, repos, args, needle):
     args = [str(repos) if a == "{repos}" else a for a in args]

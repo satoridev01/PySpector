@@ -30,6 +30,7 @@ import click
 
 from pyspector.online.controller import (EXIT_FAILURE, EXIT_LOCKED, EXIT_OK, OnlineController, OnlineOptionsError,
                                          PreflightFailed, online_estimate)
+from pyspector.online.governor import DEFAULT_MIN_FREE_GIB
 from pyspector.online.pipeline import DEFAULT_STATE_DIR, OnlineOptions
 from pyspector.online.state import LockHeldError
 
@@ -60,6 +61,11 @@ graceful stop (in-flight work drains for --run-drain-minutes); a second Ctrl-C s
                a `pyspector evolve gate` decision promoting the exact corpus: the attestation is then kept in
                <state-dir>/publish/ for `pyspector recipes publish` after the gate).
 GitHub access uses GITHUB_TOKEN / GH_TOKEN (read-only is enough); the token is never printed or logged.
+
+\b
+Docker verifications run in at most max(2, CPUs/2) slots; on Linux the governor sheds them under memory, CPU or
+I/O pressure (PSI) and adds them back while the host is healthy.  Under --min-free-gb no new clone, build or
+verification starts until disk is freed.  The BuildKit cache is measured, never pruned.
 """
 
 
@@ -105,6 +111,17 @@ def _echo_err(message: str) -> None:
               help="Exploit plans tried per finding (as in `scan --max-attempts`; default 4).")
 @click.option("--repo-attempts", type=click.IntRange(min=1), default=3, show_default=True,
               help="Times a repository is attempted before it is marked failed (retries back off).")
+@click.option("--min-free-gb", "min_free_gb", type=click.FloatRange(min=0), default=DEFAULT_MIN_FREE_GIB,
+              show_default=True, metavar="GIB",
+              help="Free-disk floor: while the state directory's volume (checkouts, verification work) or Docker's "
+                   "data root has less free space, no new clone, image build or verification starts; the work "
+                   "waits (not counted against its timeout) and resumes once disk is freed, and no repository is "
+                   "lost.  0 turns it off.")
+@click.option("--network-ceiling-mbps", "network_ceiling_mbps", type=click.FloatRange(min=0, min_open=True),
+              default=None, metavar="MB/S",
+              help="Download rate this host's link levels off at (JSSpector's --calibrate measures it): the governor "
+                   "then adds a Docker verification slot only while downloads stay under 90 percent of it.  Default: "
+                   "unknown, downloads do not limit the slots.")
 @click.option("--state-dir", type=click.Path(file_okay=False, path_type=Path), default=DEFAULT_STATE_DIR,
               show_default=True, help="Durable state: lock, queue, events, summary and per-repository evidence.")
 @click.option("--preflight", is_flag=True, default=False,
@@ -259,6 +276,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         verify_timeout=params.get("verify_timeout"), fix_timeout=params.get("fix_timeout"),
         build_timeout=params.get("build_timeout"), clone_timeout=params.get("clone_timeout"),
         max_attempts=params.get("max_attempts"), repo_attempts=params["repo_attempts"],
+        min_free_gb=params["min_free_gb"], network_ceiling_mbps=params.get("network_ceiling_mbps"),
         state_dir=str(params["state_dir"]), preflight=params["preflight"], estimate=params["estimate"],
         resume=params["resume"], runtime=params["runtime"], local_only=params["local_only"],
         no_evolve=params["no_evolve"], corpus_dir=text(params.get("corpus_dir")),

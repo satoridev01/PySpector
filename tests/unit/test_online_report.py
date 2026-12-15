@@ -197,6 +197,26 @@ def test_summary_roundtrip_and_text():
     assert "pushed aaaaaaaaaaaa" in pushed
 
 
+def test_the_summary_tells_what_the_verification_governor_and_the_disk_floor_did():
+    s = OnlineSummary(run_id="r1", resources={
+        "verification_slots": {"ceiling": 10, "final": 4, "min": 3, "max": 10, "governed": True, "manual": False,
+                               "changes": {"io": 7, "headroom": 1}, "last_reason": "io pressure 27%"},
+        "disk_floor": {"floor_gib": 60.0, "engaged": 2, "below_s": 420.0, "jobs_waited": 5, "lowest_free_gib": 57.3},
+        "build_cache": {"total_gib": 61.8, "reclaimable_gib": 59.86}})
+    assert OnlineSummary.from_dict(json.loads(s.to_json())).to_dict() == s.to_dict()
+    text = s.render()
+    assert ("verification slots: 3-10 of 10, 4 at the end (governed by pressure stall information; 8 change(s): "
+            "headroom 1, io 7; last: io pressure 27%)") in text
+    assert "disk floor 60 GiB: held new work 2 time(s), 7.0min in all, 5 job(s) waited; lowest 57.3 GiB free" in text
+    assert "BuildKit cache: 61.8 GiB (59.9 GiB reclaimable); measured only, never pruned" in text
+    fixed = OnlineSummary(resources={
+        "verification_slots": {"ceiling": 4, "final": 4, "min": 4, "max": 4, "governed": False, "changes": {}},
+        "disk_floor": {"floor_gib": 10.0, "engaged": 0, "lowest_free_gib": 151.2}}).render()
+    assert "verification slots: 4 of 4, 4 at the end (fixed: no pressure stall information)" in fixed
+    assert "disk floor 10 GiB: never reached (lowest 151.2 GiB free)" in fixed
+    assert "verification slots" not in OnlineSummary().render()          # older summaries hold no resources
+
+
 def test_format_duration():
     assert report.format_duration(None) == "n/a"
     assert report.format_duration(12.34) == "12.3s"

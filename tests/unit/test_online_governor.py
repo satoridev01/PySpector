@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import threading
 
-from pyspector.online.governor import (CPU_WINDOW_S, INCREASE_COOLDOWN_S, Governor, GovernorState, Sample,
-                                       UsageReader, busy_between, govern, governed_ceiling, linux_memory,
-                                       parse_size_gib, proc_cpu_times, psi)
+from pyspector.online.governor import (CPU_WINDOW_S, INCREASE_COOLDOWN_S, DiskFloor, Governor, GovernorState, Sample,
+                                       UsageReader, VerificationControl, buildkit_cache_usage, busy_between, govern,
+                                       govern_verification, governed_ceiling, linux_memory, parse_size_gib,
+                                       proc_cpu_times, psi, psi_values)
+from pyspector.online.resources import JobSlots
 
 
 def sample(t, cpu=0.3, mem=0.3, disk=100.0, limit=5, in_use=5, waiting=10, pressure=None):
@@ -248,3 +250,260 @@ def test_intentionally_vulnerable_projects_can_be_opted_in():
     assert options_from_params(params).verify_intentionally_vulnerable is True
     params = online_cmd.make_context("online", []).params
     assert options_from_params(params).verify_intentionally_vulnerable is False
+
+
+# --------------------------------------------------------------------------------------------
+# the Docker verification slots: pressure stall information, downloads, JSSpector's governor
+# --------------------------------------------------------------------------------------------
+
+# /proc/pressure/* as the PGX reported them while an online run built images (load average 15)
+IO_PSI = ("some avg10=27.22 avg60=29.61 avg300=27.69 total=155230557308\n"
+          "full avg10=22.34 avg60=25.87 avg300=24.50 total=138693397741\n")
+MEMORY_PSI = ("some avg10=0.00 avg60=0.02 avg300=0.02 total=1144057125\n"
+              "full avg10=0.00 avg60=0.02 avg300=0.02 total=988254642\n")
+CPU_PSI = "some avg10=2.92 avg60=1.86 avg300=1.57 total=23695348953\n"
+
+
+def test_pressure_stall_information_reads_some_and_full_averages():
+    assert psi_values(IO_PSI) == {"some": {"avg10": 27.22, "avg60": 29.61}, "full": {"avg10": 22.34, "avg60": 25.87}}
+    assert psi_values(None) == {} and psi_values("") == {}
+    files = {"/proc/pressure/io": IO_PSI, "/proc/pressure/memory": MEMORY_PSI, "/proc/pressure/cpu": CPU_PSI}
+    reader = UsageReader(docker_vm=False, vm_memory_gib=0.0, platform="linux", read=files.get, exists=lambda p: False)
+    stalls = reader.pressure()
+    assert stalls["io"]["full"] == {"avg10": 22.34, "avg60": 25.87} and stalls["memory"]["full"]["avg60"] == 0.02
+    assert stalls["cpu"] == {"some": {"avg10": 2.92, "avg60": 1.86}}
+    no_psi = UsageReader(docker_vm=False, vm_memory_gib=0.0, platform="linux", read=lambda p: None)
+    assert no_psi.pressure() == {}                                   # a kernel without PSI
+    mac = UsageReader(docker_vm=True, vm_memory_gib=8.0, platform="darwin", run=lambda *a, **k: None,
+                      read=lambda p: None)
+    assert mac.pressure() == {} and mac.network() is None
+
+
+def test_the_download_rate_counts_only_physical_interfaces():
+    dev = {}
+
+    def write(eth, bridge):
+        dev["text"] = ("Inter-|   Receive\n face |bytes    packets\n"
+                       "  eth0: %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n" % eth
+                       + "docker0: %d 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n" % bridge
+                       + "    lo: 999999 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+
+    now = [1000.0]
+    write(1000000, 5000000)
+    reader = UsageReader(docker_vm=False, vm_memory_gib=0.0, platform="linux",
+                         read=lambda p: dev["text"] if p == "/proc/net/dev" else None,
+                         exists=lambda p: p == "/sys/class/net/eth0/device", clock=lambda: now[0])
+    write(11000000, 50000000)
+    now[0] = 1002.0                                         # two seconds later
+    assert reader.network() == 5.0                          # eth0 only: bridges, veths and lo have no device
+    assert reader.network() is None                         # the clock did not move
+
+
+def vsample(t, cpu=0.5, memory=0.3, active=4, waiting=0, limit=4, mem_pressure=None, io_pressure=None, net=None):
+    return Sample(t=t, cpu_fraction=cpu, mem_fraction=memory, mem_used_gib=memory * 100, mem_total_gib=100.0,
+                  disk_free_gib=500.0, mem_pressure=mem_pressure, io_pressure=io_pressure, net_rx_mbps=net,
+                  verify_limit=limit, verify_in_use=active, verify_waiting=waiting)
+
+
+def vwindow(until, **kw):
+    return [vsample(float(t), **kw) for t in range(0, int(until) + 1, 5)]
+
+
+def test_verification_memory_over_the_band_cuts_a_quarter_and_stalls_cut_below_it():
+    limit, reason = govern_verification(GovernorState(limit=12, floor=3, ceiling=18), vwindow(30, memory=0.9),
+                                        target=0.8, now=30)
+    assert limit == 9 and "memory" in reason
+    stalled = vwindow(30, memory=0.75, mem_pressure=25.0)
+    assert govern_verification(GovernorState(limit=8, floor=3, ceiling=18), stalled, target=0.8,
+                               now=30) == (6, "memory pressure")
+
+
+def test_verification_io_pressure_alone_keeps_a_quarter_of_the_ceiling():
+    busy_six = vwindow(150, memory=0.15, io_pressure=35.0, active=6, waiting=3)
+    assert govern_verification(GovernorState(limit=6, floor=1, ceiling=17), busy_six, target=0.8,
+                               now=150) == (5, "io pressure 35%")
+    at_floor = GovernorState(limit=5, floor=1, ceiling=17)           # ceil(17 / 4) = 5
+    busy = vwindow(150, memory=0.15, io_pressure=35.0, active=5, waiting=3)
+    assert govern_verification(at_floor, busy, target=0.8, now=150) == (5, None)
+    hot = vwindow(150, cpu=0.95, memory=0.15, io_pressure=35.0, active=5, waiting=3)
+    assert govern_verification(at_floor, hot, target=0.8, now=150) == (4, "cpu 95%")      # CPU still cuts below it
+
+
+def test_verification_memory_stalls_with_ram_to_spare_are_left_to_the_io_set_point():
+    state = GovernorState(limit=6, floor=1, ceiling=8)
+    quiet_io = vwindow(150, memory=0.15, mem_pressure=13.0, io_pressure=5.0)
+    assert govern_verification(state, quiet_io, target=0.8, now=150) == (6, None)
+    busy = vwindow(150, memory=0.15, mem_pressure=13.0, io_pressure=40.0, active=6, waiting=3)
+    assert govern_verification(state, busy, target=0.8, now=150) == (5, "io pressure 40%")
+
+
+def test_verification_cpu_over_the_band_sheds_one_slot_after_enough_history():
+    state = GovernorState(limit=12, floor=3, ceiling=18)
+    assert govern_verification(state, vwindow(30, cpu=0.95), target=0.8, now=30)[0] == 12
+    assert govern_verification(state, vwindow(120, cpu=0.95), target=0.8, now=120) == (11, "cpu 95%")
+
+
+def test_verification_headroom_adds_one_slot_only_when_work_waits_and_after_the_cooldown():
+    state = GovernorState(limit=12, floor=3, ceiling=18)
+    assert govern_verification(state, vwindow(200, cpu=0.5), target=0.8, now=200)[0] == 12
+    busy = vwindow(200, cpu=0.5, active=12, limit=12, waiting=5)
+    assert govern_verification(state, busy, target=0.8, now=200) == (13, "headroom: cpu 50%, memory 30%")
+    state.last_increase = 150
+    assert govern_verification(state, busy, target=0.8, now=200)[0] == 12
+
+
+def test_verification_storage_stalls_shed_a_slot_and_block_growth():
+    def io_window(io, active=10, waiting=8):
+        return [vsample(float(t), cpu=0.3, active=active, limit=10, waiting=waiting, io_pressure=io)
+                for t in range(0, 201, 5)]
+
+    state = GovernorState(limit=10, floor=3, ceiling=18)
+    assert govern_verification(state, io_window(40.0), target=0.8, now=200) == (9, "io pressure 40%")
+    state.last_decrease = 180
+    assert govern_verification(state, io_window(40.0), target=0.8, now=200)[0] == 10      # cooldown
+    state = GovernorState(limit=10, floor=3, ceiling=18)
+    # another process's I/O while the slots sit idle: shedding them frees nothing
+    assert govern_verification(state, io_window(40.0, active=0, waiting=0), target=0.8, now=200) == (10, None)
+    assert govern_verification(state, io_window(40.0, active=6, waiting=0), target=0.8, now=200) == (10, None)
+    # at or above the set point no slot is added; under it the headroom rule applies
+    assert govern_verification(state, io_window(25.0), target=0.8, now=200) == (9, "io pressure 25%")
+    assert govern_verification(state, io_window(20.0), target=0.8, now=200)[0] == 11
+    assert govern_verification(state, io_window(2.0), target=0.8, now=200)[0] == 11
+    floor = GovernorState(limit=3, floor=3, ceiling=18)
+    assert govern_verification(floor, io_window(90.0), target=0.8, now=200)[0] == 3
+
+
+def test_verification_headroom_respects_the_links_ceiling():
+    def busy_window(network):
+        return [vsample(float(t), cpu=0.5, active=12, limit=12, waiting=8, net=network) for t in range(0, 201, 5)]
+
+    state = GovernorState(limit=12, floor=3, ceiling=18, network_ceiling=13.3)
+    assert govern_verification(state, busy_window(12.8), target=0.8, now=200)[0] == 12   # 96% of the link
+    raised, reason = govern_verification(state, busy_window(6.0), target=0.8, now=200)
+    assert raised == 13 and "network 6.0 MB/s" in reason
+    unknown = GovernorState(limit=12, floor=3, ceiling=18)
+    assert govern_verification(unknown, busy_window(12.8), target=0.8, now=200)[0] == 13
+
+
+def test_verification_inside_the_band_holds_and_bounds_are_respected():
+    steady = vwindow(300, cpu=0.8, memory=0.6, waiting=3)
+    assert govern_verification(GovernorState(limit=12, floor=3, ceiling=18), steady, target=0.8, now=300) == (12, None)
+    low = GovernorState(limit=3, floor=3, ceiling=18)
+    assert govern_verification(low, vwindow(300, cpu=0.99, memory=0.95), target=0.8, now=300)[0] == 3
+    high = GovernorState(limit=18, floor=3, ceiling=18)
+    assert govern_verification(high, vwindow(300, cpu=0.3, active=18, limit=18, waiting=9), target=0.8,
+                               now=300)[0] == 18
+
+
+class StallReader:
+    """A Linux host as the governor reads it: CPU and memory, pressure stalls and downloads the test sets."""
+
+    def __init__(self, io=40.0, memory_stall=0.0, used=3.0, psi=True):
+        self.io, self.memory_stall, self.used, self.psi = io, memory_stall, used, psi
+
+    def read(self):
+        return 0.3, self.used, 16.0, self.memory_stall
+
+    def pressure(self):
+        if not self.psi:
+            return {}
+        return {"io": {"some": {"avg10": self.io, "avg60": self.io}, "full": {"avg10": self.io, "avg60": self.io}},
+                "memory": {"full": {"avg10": self.memory_stall, "avg60": self.memory_stall}}}
+
+    def network(self):
+        return 3.5
+
+
+def verification_governor(reader, slots, waiting, tmp_path, reports):
+    control = VerificationControl(slots, waiting=lambda: waiting["n"])
+    clock = iter(range(0, 100000, 5))
+    governor = Governor(reader, floor=1, ceiling=4, initial=2, target=0.8, disk_path=str(tmp_path),
+                        apply=lambda n: n, occupancy=lambda: (2, 2, 0), enabled=lambda: False, report=reports.append,
+                        stop=threading.Event(), clock=lambda: float(next(clock)), verification=control)
+    return governor, control
+
+
+def test_the_governor_sheds_verification_slots_on_io_stalls_and_adds_them_back_when_healthy(tmp_path):
+    reader, slots, waiting, reports = StallReader(io=40.0), JobSlots(8), {"n": 2}, []
+    for _ in range(8):
+        assert slots.acquire(False)                                   # every verification slot busy
+    governor, control = verification_governor(reader, slots, waiting, tmp_path, reports)
+    changes = [governor.step() for _ in range(13)]                    # 60 s of samples
+    assert not any(changes)                                           # the job pool is not governed here
+    decision = reports[-1]["verification"]
+    assert slots.limit == 7 and decision["new_limit"] == 7 and decision["reason"] == "io pressure 40%"
+    assert decision["signal"] == "io" and decision["limited_by"] == "io pressure 40%" and decision["governed"]
+    assert reports[-1]["io_pressure"] == 40.0 and reports[-1]["net_rx_mbps"] == 3.5
+    assert reports[-1]["pressure"]["io"]["full"]["avg60"] == 40.0
+    reader.io = 5.0                                                   # storage recovers
+    for _ in range(30):
+        governor.step()
+    assert slots.limit == 8 and control.limited_by is None
+    assert reports[-1]["verification"]["limit"] == 8
+    assert [r["verification"]["reason"] for r in reports if r["verification"].get("reason")] == [
+        "io pressure 40%", "headroom: cpu 30%, memory 19%, network 3.5 MB/s"]
+
+
+def test_an_operator_hold_gives_way_to_the_memory_guard_only(tmp_path):
+    reader, slots, waiting, reports = StallReader(io=60.0), JobSlots(8), {"n": 2}, []
+    for _ in range(8):
+        assert slots.acquire(False)
+    governor, control = verification_governor(reader, slots, waiting, tmp_path, reports)
+    assert control.set_manual(5) == 5 and control.manual and control.limited_by == "manual"
+    for _ in range(20):
+        governor.step()
+    assert slots.limit == 5                                           # I/O stalls do not move a hold
+    reader.used, reader.memory_stall = 12.0, 30.0                     # 75% of memory used, tasks stalled on it
+    governor.step()
+    assert slots.limit == 4 and reports[-1]["verification"]["reason"] == "memory pressure" and control.manual
+    assert control.set_manual(None) == 4 and not control.manual       # the governor goes on from the held limit
+
+
+def test_without_pressure_stall_information_the_verification_slots_stay_fixed(tmp_path):
+    reader, slots, waiting, reports = StallReader(psi=False), JobSlots(8), {"n": 2}, []
+    for _ in range(8):
+        assert slots.acquire(False)
+    governor, control = verification_governor(reader, slots, waiting, tmp_path, reports)
+    for _ in range(40):
+        governor.step()
+    assert slots.limit == 8 and reports[-1]["verification"]["governed"] is False
+    assert not any(r["verification"].get("reason") for r in reports)
+    assert control.set_manual(3) == 3 and control.set_manual(None) == 8      # back to the ceiling, as before
+
+
+def test_the_disk_floor_holds_work_under_it_and_reports_each_crossing_once():
+    free = {"/state": 50.0, "/docker": 80.0}
+    now = [0.0]
+    changes = []
+    floor = DiskFloor(10.0, {"state": "/state", "docker": "/docker", "gone": "/missing"}, free=free.get,
+                      clock=lambda: now[0], interval=5.0, on_change=changes.append)
+    assert not floor.below() and floor.free_gib() == 50.0 and changes == []
+    free["/docker"] = 8.0
+    assert not floor.below()                                          # the reading is reused for the interval
+    now[0] = 5.0
+    assert floor.below() and changes == [{"below": True, "free_gib": 8.0, "floor_gib": 10.0,
+                                          "free": {"state": 50.0, "docker": 8.0}}]
+    now[0], free["/docker"] = 65.0, 12.0
+    assert not floor.below() and len(changes) == 2 and changes[-1]["below"] is False
+    floor.note_wait()
+    summary = floor.to_dict()
+    assert (summary["engaged"], summary["below_s"], summary["jobs_waited"], summary["lowest_free_gib"]) == (
+        1, 60.0, 1, 8.0)
+    assert not DiskFloor(0, {"state": "/state"}, free=lambda p: 1.0).below()              # 0 turns it off
+    unknown = DiskFloor(10.0, {"state": "/state"}, free=lambda p: None)
+    assert not unknown.below() and unknown.free_gib() is None                             # unreadable: not held
+
+
+def test_the_buildkit_cache_is_measured_from_buildx_du_and_nothing_is_pruned():
+    calls = []
+
+    def run(argv, timeout=0):
+        calls.append(argv)
+        return ("ID                           RECLAIMABLE   SIZE      LAST ACCESSED\n"
+                "a1b2c3d4e5f6g7h8i9j0k1l2m*   true          56.04MB   50 minutes ago\n"
+                "Shared:\t\t43.79GB\nPrivate:\t22.57GB\nReclaimable:\t64.27GB\nTotal:\t\t66.36GB\n")
+
+    assert buildkit_cache_usage(run=run) == {"shared_gib": 40.78, "private_gib": 21.02, "reclaimable_gib": 59.86,
+                                             "total_gib": 61.8}
+    assert calls == [["docker", "buildx", "du"]]
+    assert buildkit_cache_usage(run=lambda argv, timeout=0: None) is None
