@@ -232,6 +232,47 @@ def test_body_variants_need_a_body_capable_route(tmp_path: Path):
     assert ADAPTER.variants(app, q, d) == ["query"]
 
 
+def test_an_input_of_unknown_origin_goes_in_the_json_body_a_route_declares(tmp_path: Path):
+    # as in the online run: the sink is in a helper that names the input otherwise than the request model does
+    root = tmp_path / "reveal"
+    root.mkdir()
+    (root / "requirements.txt").write_text("fastapi\nuvicorn\n")
+    (root / "main.py").write_text(textwrap.dedent("""\
+        import subprocess
+
+        from fastapi import FastAPI
+        from pydantic import BaseModel
+
+        app = FastAPI()
+
+
+        class RevealRequest(BaseModel):
+            path: str
+
+
+        def open_folder(target: str):
+            subprocess.run("open " + target, shell=True)
+
+
+        @app.post("/reveal")
+        def reveal(payload: RevealRequest):
+            open_folder(payload.path)
+            return {"ok": True}
+
+
+        @app.post("/notify")
+        def notify(target: str):
+            open_folder(target)
+            return {"ok": True}
+        """))
+    app = discover(root)
+    d = descriptor(root, "main.py", 'subprocess.run("open', kind="http-any", name="target", function="open_folder",
+                   call="subprocess.run")
+    assert ADAPTER.variants(app, route_for(app, "/reveal"), d) == ["json", "query"]   # never a form body it refuses
+    assert req(app, route_for(app, "/reveal"), d, "json")["encoding"] == "json"
+    assert ADAPTER.variants(app, route_for(app, "/notify"), d)[0] == "query"          # no body declared: as before
+
+
 def test_form_and_multipart_routes(tmp_path: Path):
     root = fixture(tmp_path, "inputs_app")
     app = discover(root)

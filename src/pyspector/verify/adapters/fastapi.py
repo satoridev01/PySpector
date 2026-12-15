@@ -717,7 +717,10 @@ class FastAPIAdapter(FrameworkAdapter):
         elif kind == "http-body":
             primary = ["json"] if route.body_kind == "json" else ["form"] if route.body_kind in ("form", "multipart") else ["body"]
         elif kind == "http-any":
-            primary = ["query", "form"]
+            # the finding does not say where the input comes from: a route that declares a JSON body (a request model)
+            # takes it there, and answers a form body with 422 before the handler runs (135 attempts of 64
+            # repositories of run43-30d in fifteen hours, where the sink's helper names the input otherwise)
+            primary = ["json", "query"] if route.body_kind == "json" else ["query", "form"]
         if known:
             ordered = [v for v in primary if v in known] + [v for v in known if v not in primary] \
                 + [v for v in primary if v not in known]
