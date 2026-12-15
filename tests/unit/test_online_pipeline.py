@@ -614,6 +614,24 @@ def test_clone_failures_are_classified(plain, kind, outcome, retryable):
     assert read_repo_result(ctx.run_dir.repo_dir("local/app-1")).outcome == outcome   # recorded even on failure
 
 
+def test_the_clone_asks_github_for_the_size_of_a_github_repository(plain):
+    seen = []
+
+    def clone(url, dest, **kw):
+        lookup = kw.get("size_lookup")
+        seen.append(lookup() if lookup is not None else None)
+        raise CloneError("too_large", "repository is 203944 KiB, limit is 30000 KiB")
+    asked = []
+    ctx = make_ctx(plain, clone=clone)
+    ctx.github = SimpleNamespace(repo_size_kb=lambda name: asked.append(name) or 203944)
+    result = process_repo(row("owner/app", url="https://github.com/owner/app", size_kb=0), ctx)
+    assert seen == [203944] and asked == ["owner/app"]
+    assert (result.outcome, result.retryable) == ("skipped", False) and "too_large" in result.reason
+    ctx = make_ctx(plain, clone=clone)                       # no GitHub client: nothing to ask
+    process_repo(row(), ctx)
+    assert seen == [203944, None]
+
+
 def test_scan_pipeline_and_descriptor_failures_are_isolated(plain, monkeypatch):
     def bad_scan(root, **kw):
         raise RuntimeError("rust core exploded")

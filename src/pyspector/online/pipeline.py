@@ -1220,6 +1220,16 @@ def _acquire_verification_slot(ctx: RepoContext, check: Callable[[], None], phas
                 return True
 
 
+def _size_lookup(ctx: RepoContext, name: str) -> Optional[Callable[[], Optional[int]]]:
+    """GitHub's current size of the repository (KiB), which ``clone_repo`` asks for when the queue's is unknown: the
+    search that discovered it reports 0 for a repository whose size GitHub had not computed yet, and among those
+    were repositories of hundreds of MB to over a GB, which ``--max-size-kb`` never stopped."""
+    github = ctx.github
+    if github is None or not _GITHUB_NAME.match(name):
+        return None
+    return lambda: github.repo_size_kb(name)
+
+
 def _classify_clone_error(err: CloneError) -> Tuple[str, bool]:
     if err.kind == "too_large":
         return "skipped", False
@@ -1414,7 +1424,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                     timeout=ctx.budget.phase_timeout(max(clone_timeout, DEGRADED_CLONE_TIMEOUT_S) if slow_network
                                                      else clone_timeout),
                     max_size_kb=opts.max_size_kb, size_kb=getattr(repo, "size_kb", None), allow_local=opts.local_only,
-                    runner=ctx.runner)
+                    size_lookup=_size_lookup(ctx, name), runner=ctx.runner)
         except CloneError as err:
             result.outcome, result.retryable = _classify_clone_error(err)
             result.reason = "clone %s: %s" % (err.kind, _short(err.detail, 200))

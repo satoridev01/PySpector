@@ -187,6 +187,27 @@ def test_clone_size_cap_before_and_after(tmp_path, bare):
     assert ok.size_kb <= 1000
 
 
+def test_a_size_of_zero_is_unknown_and_the_lookup_decides(tmp_path):
+    """GitHub's search reports 0 for a repository whose size it has not computed yet: it is not a small one."""
+    ran = []
+
+    class Stop(Exception):
+        pass
+
+    def recording(*a, **k):
+        ran.append(a)
+        raise Stop()
+
+    with pytest.raises(gh.CloneError) as e:
+        gh.clone_repo("https://github.com/o/r", tmp_path / "big", size_kb=0, size_lookup=lambda: 203944,
+                      max_size_kb=30000, runner=recording)
+    assert e.value.kind == "too_large" and "203944" in e.value.detail and not ran
+    with pytest.raises(Stop):                              # still 0 for GitHub: an empty repository clones
+        gh.clone_repo("https://github.com/o/r", tmp_path / "empty", size_kb=0, size_lookup=lambda: 0,
+                      max_size_kb=30000, runner=recording)
+    assert ran
+
+
 @pytest.mark.parametrize("url", ["file:///etc", "ext::sh -c id", "https://user:pw@github.com/a/b", "http://github.com/a/b",
                                  "git@github.com:a/b", "https://evil.example/a/b", "/abs/local", "./rel"])
 def test_clone_rejects_hostile_urls_without_running_git(tmp_path, url):

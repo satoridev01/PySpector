@@ -558,8 +558,8 @@ def clone_repo(url: str, dest: Any, *, revision: Optional[str] = None, timeout: 
                git: str = "git") -> CloneResult:
     """Shallow, hardened clone of ``url`` into the (non-existing or empty) ``dest``.
 
-    ``revision`` pins a commit/branch/tag (fetched with ``--depth 1``).  ``size_kb`` (GitHub-reported)
-    or ``size_lookup()`` is checked against ``max_size_kb`` before any network clone; the checked-out
+    ``revision`` pins a commit/branch/tag (fetched with ``--depth 1``).  ``size_kb`` (GitHub-reported; 0 is
+    unknown) or else ``size_lookup()`` is checked against ``max_size_kb`` before any network clone; the checked-out
     tree is measured afterwards as well.  ``allow_local=True`` additionally accepts an existing local
     directory/bare repository (never remote ``file://`` URLs given as text).
     """
@@ -583,7 +583,9 @@ def clone_repo(url: str, dest: Any, *, revision: Optional[str] = None, timeout: 
             raise CloneError("invalid_revision", str(err)) from None
 
     if max_size_kb is not None:
-        known = size_kb
+        # GitHub's search reports 0 for a repository whose size it has not computed yet: an unknown size, not a small
+        # one (repositories of hundreds of MB to over a GB came with it, and their clones ran out of time)
+        known = size_kb if size_kb else None
         if known is None and size_lookup is not None:
             try:
                 known = size_lookup()
