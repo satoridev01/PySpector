@@ -344,7 +344,7 @@ def test_the_fix_proven_before_is_replayed_first_and_proved_again(tmp_path):
     replayed = again.fixes[descriptor.finding_id]
     assert replayed.is_proven() and replayed.operator == ex.STRATEGY_REPLAY and replayed.diff == proven.diff
     assert replayed.ai["replay"] == {"lane": LANE_LLM, "reviewed": True, "diff_sha256": ex.sha256_hex(proven.diff)}
-    assert silent.requests == [] and len(engine.replays) == 3            # the complete proof ran again
+    assert silent.requests == [] and len(engine.replays) == 4            # the complete proof ran again, re-apply too
     assert replayed.to_report_fields()["fix"]["strategy"] == "replay"
     assert (root / "app.py").read_text() == original                     # the scanned tree is untouched
 
