@@ -24,12 +24,14 @@ import base64
 import dataclasses
 import hashlib
 import json
+import tempfile
 import warnings
 import zlib
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union
 
 from ._ast_encode import AstEncoder, Problem, describe_problem, encode_node, parse_source  # noqa: F401  (AstEncoder re-exported for tests)
 from ._parallel import parallel_map
@@ -606,3 +608,16 @@ def _reset_cache_singleton() -> None:
     """Reset the process-level singleton. Use only in tests."""
     global _instance
     _instance = None
+
+
+@contextmanager
+def private_cache() -> Iterator[IncrementalAstCache]:
+    """An AST cache for a tree PySpector does not own: a ``scan --url`` clone, an online run's checkout.
+
+    The cache of a scanned tree lives in the tree (``.pyspector_cache/ast``), which that tree controls: a
+    ``.pyspector_cache`` it ships can be a symlink that sends the cache's writes out of the tree, and its entries
+    are read back as the AST of the tree's files.  This one lives in a new private directory under the system's
+    temporary directory (created with mode 0700), never in the scanned tree, and is removed when the scan is done.
+    """
+    with tempfile.TemporaryDirectory(prefix="pyspector-ast-") as directory:
+        yield IncrementalAstCache(cache_dir=Path(directory) / "ast")

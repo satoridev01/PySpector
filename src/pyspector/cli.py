@@ -6,12 +6,13 @@ import subprocess
 import tempfile
 import sys
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib.metadata import version as _pkg_version, PackageNotFoundError
 from pathlib import Path
 from typing import Optional, Dict, Any, List, cast
 
-from .ast_cache import IncrementalAstCache, get_cache
+from .ast_cache import IncrementalAstCache, get_cache, private_cache
 from ._ast_encode import AstEncoder  # noqa: F401  (tests import it from here)
 from ._ast_encode import Problem, describe_problem, parse_and_encode_task
 from ._parallel import parallel_map
@@ -918,6 +919,7 @@ def run_scan_command(
                     syntax_warnings=params["syntax_warnings"],
                     show_stats=params["show_stats"],
                     debug=params["debug"],
+                    trusted_tree=False,
                 )
         else:
             _execute_scan(
@@ -964,6 +966,7 @@ def run_scan_command(
                     supply_chain,
                     syntax_warnings, show_stats, debug,
                     verify_cfg=verify_cfg, fail_on=fail_on, allow_incomplete=allow_incomplete,
+                    trusted_tree=False,
                 ) or 0
             except subprocess.CalledProcessError as e:
                 click.echo(
@@ -1008,12 +1011,18 @@ def _execute_scan(
     verify_cfg:        Optional[_VerifyConfig] = None,
     fail_on:           Optional[str] = None,
     allow_incomplete:  bool   = False,
+    trusted_tree:      bool   = True,
 ) -> Optional[int]:
     """
     Core scan orchestrator.  Returns a process exit code (0, or ``EXIT_VERIFY_INFRASTRUCTURE`` when the
     verification infrastructure failed; the report is emitted either way) or ``None`` after an error
     that was already reported.  With *fail_on* (``--fail-on``) the code also gates on the findings: see
     ``_fail_on_exit_code``; an error that stopped the scan then returns ``EXIT_INCOMPLETE`` instead of ``None``.
+
+    ``trusted_tree=False`` scans a tree PySpector does not own (a ``--url`` clone): its
+    ``.pyspector_baseline.json`` is not read, since it could list the tree's own findings, and the AST cache is
+    private (``ast_cache.private_cache``), never in the tree.  Those are the two things a tree can set: the
+    configuration comes only from ``--config``, and PySpector has no inline-ignore comments.
 
     When *show_stats* is True a StatsCollector is attached to the run.
     It samples resource usage in a background thread, records per-phase
@@ -1045,7 +1054,7 @@ def _execute_scan(
     _dbg(debug, f"[*] Starting PySpector scan on '{scan_path}'...")
 
     # ── AST Cache ─────────────────────────────────────────────────────────
-    cache = get_cache(scan_path)
+    cache_scope = nullcontext(get_cache(scan_path)) if trusted_tree else private_cache()
 
     # ── Load Baseline ─────────────────────────────────────────────────────
     baseline_path = (
@@ -1054,7 +1063,10 @@ def _execute_scan(
         else scan_path.parent / ".pyspector_baseline.json"
     )
     ignored_fingerprints: set = set()
-    if baseline_path.exists():
+    if not trusted_tree:
+        if baseline_path.exists():
+            _dbg(debug, f"[*] Not loading '{baseline_path.name}': a cloned repository's baseline is not trusted.")
+    elif baseline_path.exists():
         try:
             with baseline_path.open('r') as f:
                 baseline_data = json.load(f)
@@ -1077,15 +1089,16 @@ def _execute_scan(
     # ── AST Generation ────────────────────────────────────────────────────
     t_parse = time.time()
     ast_stats_meta: Dict[str, int] = {}
-    python_files_data = get_python_file_asts(
-        scan_path,
-        enable_syntax_warnings=syntax_warnings,
-        _stats_meta=ast_stats_meta,
-        debug=debug,
-        exclude=list(config.get("exclude", [])),
-        cache=cache,
-        parallel=True,
-    )
+    with cache_scope as cache:
+        python_files_data = get_python_file_asts(
+            scan_path,
+            enable_syntax_warnings=syntax_warnings,
+            _stats_meta=ast_stats_meta,
+            debug=debug,
+            exclude=list(config.get("exclude", [])),
+            cache=cache,
+            parallel=True,
+        )
     _dbg(debug, f"[*] Successfully parsed {len(python_files_data)} Python files in {time.time()-t_parse:.2f}s")
 
     if stats:

@@ -9,7 +9,8 @@
    one whose channels GitHub did not answer for is retried later;
 2. **scan** with the same code path as ``pyspector scan`` (:func:`scan_repository` calls
    ``get_python_file_asts`` + ``run_scan`` exactly like ``cli._execute_scan``: same config, recipe-extended
-   rules, baseline and severity filtering);
+   rules and severity filtering; the checkout is not trusted, as a ``scan --url`` clone is not: its
+   ``.pyspector_baseline.json`` is not read and the AST cache is private, outside it);
 3. **verify + fix** through :func:`pyspector.verify.pipeline.run_pipeline` (sandbox, oracle, proof sandwich);
 4. write the PRIVATE evidence (JSON v2 ``report.json``, ``result.json``, ``events.jsonl``, ``outcomes.jsonl``)
    under ``runs/<owner>__<repo>/`` and nowhere else;
@@ -432,16 +433,21 @@ def scan_path_hazards(path: Union[str, Path]) -> List[str]:
 
 def scan_repository(root: Union[str, Path], *, severity: str = "LOW", ai_scan: bool = False,
                     use_recipes: bool = True, corpus_dir: Optional[Union[str, Path]] = None,
-                    config_path: Optional[Path] = None, parallel: bool = False, debug: bool = False) -> ScanOutcome:
+                    config_path: Optional[Path] = None, parallel: bool = False, debug: bool = False,
+                    trusted_tree: bool = True) -> ScanOutcome:
     """Scan ``root`` exactly as ``pyspector scan ROOT`` does and return the filtered issues.
 
     Same sequence as ``cli._execute_scan``: ``load_config`` -> ``get_default_rules`` -> stable detection
     recipes (``apply_detection_recipes``) -> incremental AST cache (per scan, see below) -> ``.pyspector_baseline.json`` ->
     ``get_python_file_asts`` -> ``run_scan`` (Rust core) -> severity then baseline filter.  The CLI helper
-    itself prints and renders, so the sequence is repeated here without duplicating any rule or AST logic."""
+    itself prints and renders, so the sequence is repeated here without duplicating any rule or AST logic.
+    ``trusted_tree=False`` scans a tree PySpector does not own (an online run's checkout) as ``pyspector scan --url``
+    scans its clone: the tree's baseline is not read and the AST cache is private (``ast_cache.private_cache``)."""
+    from contextlib import nullcontext
+
     from pyspector import cli as cli_module                       # lazy: cli registers the online command
     from pyspector._rust_core import run_scan
-    from pyspector.ast_cache import IncrementalAstCache
+    from pyspector.ast_cache import IncrementalAstCache, private_cache
     from pyspector.config import apply_detection_recipes, get_default_rules, load_config
 
     started = time.monotonic()
@@ -449,23 +455,27 @@ def scan_repository(root: Union[str, Path], *, severity: str = "LOW", ai_scan: b
     config = load_config(config_path)
     rules_toml = get_default_rules(ai_scan)
     rules_toml, fragment = apply_detection_recipes(rules_toml, use_recipes, corpus_dir)
-    # ``get_cache`` is a process-wide singleton rooted at the FIRST scanned path; a controller scans many
-    # repositories (and deletes each checkout), so every scan gets its own cache rooted in its own checkout.
-    cache_root = scan_path if scan_path.is_dir() else scan_path.parent
-    cache = IncrementalAstCache(cache_dir=cache_root / ".pyspector_cache" / "ast")
+    if trusted_tree:
+        # ``get_cache`` is a process-wide singleton rooted at the FIRST scanned path; a controller scans many
+        # repositories (and deletes each checkout), so every scan gets its own cache rooted in its own checkout.
+        cache_root = scan_path if scan_path.is_dir() else scan_path.parent
+        cache_scope = nullcontext(IncrementalAstCache(cache_dir=cache_root / ".pyspector_cache" / "ast"))
+    else:
+        cache_scope = private_cache()
     baseline_path = scan_path / ".pyspector_baseline.json" if scan_path.is_dir() else \
         scan_path.parent / ".pyspector_baseline.json"
     ignored: set = set()
-    if baseline_path.exists():
+    if trusted_tree and baseline_path.exists():
         try:
             with baseline_path.open("r") as fh:
                 ignored = set((json.load(fh) or {}).get("ignored_fingerprints", []))
         except (ValueError, OSError, AttributeError):
             ignored = set()
     meta: Dict[str, int] = {}
-    files = cli_module.get_python_file_asts(
-        scan_path, enable_syntax_warnings=False, _stats_meta=meta, debug=debug,
-        exclude=list(config.get("exclude", [])), cache=cache, parallel=parallel)
+    with cache_scope as cache:
+        files = cli_module.get_python_file_asts(
+            scan_path, enable_syntax_warnings=False, _stats_meta=meta, debug=debug,
+            exclude=list(config.get("exclude", [])), cache=cache, parallel=parallel)
     raw = run_scan(str(scan_path.resolve()), rules_toml, config, files, verbose=debug)
     severity_map = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
     minimum = severity_map[severity.upper()]
@@ -1316,7 +1326,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             with rlog.phase("scan"):
                 scanned = ctx.scan(checkout, severity="LOW", use_recipes=opts.recipes,
                                    corpus_dir=ctx.evolution.write_dir or ctx.evolution.read_dir,
-                                   parallel=ctx.plan.concurrency == 1, debug=opts.debug)
+                                   parallel=ctx.plan.concurrency == 1, debug=opts.debug, trusted_tree=False)
         except Exception as exc:  # noqa: BLE001 - a scanner crash is this repository's failure
             result.outcome, result.retryable = "failed", False
             result.reason = "scan failed: %s: %s" % (type(exc).__name__, _short(exc, 200))
