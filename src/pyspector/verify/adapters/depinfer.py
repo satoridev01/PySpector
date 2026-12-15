@@ -60,6 +60,7 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "databases": "databases", "celery": "celery", "kombu": "kombu", "rq": "rq", "pika": "pika",
     "elasticsearch": "elasticsearch", "marshmallow": "marshmallow", "mongoengine": "mongoengine",
     "aioredis": "aioredis", "cachetools": "cachetools", "diskcache": "diskcache",
+    "pgvector": "pgvector", "dj_database_url": "dj-database-url", "pyodbc": "pyodbc",
     # http, parsing, serialization
     "requests": "requests", "httpx": "httpx", "urllib3": "urllib3", "certifi": "certifi", "idna": "idna",
     "charset_normalizer": "charset-normalizer", "chardet": "chardet", "aiofiles": "aiofiles",
@@ -78,6 +79,10 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "apscheduler": "APScheduler", "watchdog": "watchdog", "psutil": "psutil", "filelock": "filelock",
     "magic": "python-magic", "multidict": "multidict", "yarl": "yarl", "mako": "Mako",
     "pexpect": "pexpect", "sh": "sh", "plumbum": "plumbum",
+    "feedparser": "feedparser", "tomlkit": "tomlkit", "rdflib": "rdflib", "curl_cffi": "curl_cffi",
+    "dns": "dnspython", "netaddr": "netaddr", "ipwhois": "ipwhois", "asgi_correlation_id": "asgi-correlation-id",
+    "snowballstemmer": "snowballstemmer", "serial": "pyserial", "posthog": "posthog",
+    "recombee_api_client": "recombee-api-client", "kiteconnect": "kiteconnect",
     "paramiko": "paramiko", "fabric": "fabric", "docker": "docker", "boto3": "boto3", "botocore": "botocore",
     "s3fs": "s3fs", "google": "", "azure": "",  # namespace packages: ambiguous, never inferred
     # security
@@ -91,6 +96,7 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "daphne": "daphne", "barcode": "python-barcode", "presidio_analyzer": "presidio-analyzer",
     "langchain_core": "langchain-core", "git": "GitPython",
     "requests_oauthlib": "requests-oauthlib", "authlib": "Authlib", "pyotp": "pyotp", "OpenSSL": "pyOpenSSL",
+    "djoser": "djoser",
     # bots and messaging
     "telegram": "python-telegram-bot", "telebot": "pyTelegramBotAPI", "aiogram": "aiogram",
     "pyrogram": "pyrogram", "telethon": "Telethon", "discord": "discord.py", "slack_sdk": "slack_sdk",
@@ -103,6 +109,8 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "openai": "openai", "anthropic": "anthropic", "tiktoken": "tiktoken", "stripe": "stripe",
     "sentry_sdk": "sentry-sdk", "prometheus_client": "prometheus-client", "gevent": "gevent",
     "eventlet": "eventlet", "greenlet": "greenlet", "trio": "trio", "anyio": "anyio",
+    "yt_dlp": "yt-dlp", "pptx": "python-pptx", "cairosvg": "CairoSVG", "pypdfium2": "pypdfium2",
+    "langgraph": "langgraph",
 }
 #: Import names that a declared distribution provides even though the names differ (beyond the
 #: inverse of :data:`IMPORT_TO_DIST`).
