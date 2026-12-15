@@ -57,6 +57,8 @@ _IMPACT: Dict[str, Tuple[str, str, str, str, str, str, str, str]] = {
     "unrestricted-upload": ("N", "N", "N", "L", "L", "N", "A",
                             "an uploaded page runs attacker script in the victim's browser session on the "
                             "application's own origin"),
+    "mass-assignment": ("N", "H", "N", "N", "N", "N", "N",
+                        "a client stores values in fields of the application's records it was never meant to set"),
 }
 _OTHER = ("L", "L", "N", "N", "N", "N", "N", "the attacker controls a security-sensitive operation")
 #: the classes PySpector rates with an impact of their own (any other class gets ``_OTHER``)

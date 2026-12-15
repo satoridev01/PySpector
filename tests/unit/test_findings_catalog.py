@@ -51,6 +51,7 @@ def test_allowed_verifiers_are_exactly_the_contract_set():
         "command", "code", "ssti", "deserialization", "dynamic_import", "sql", "orm", "path", "fileops",
         "ssrf", "redirect", "xss", "log", "attribute", "fmt", "password", "xxe", "redos", "nosql", "jwt", "zipslip",
         "cors", "upload",
+        "mass_assignment",
     }
     assert set(cat.FAMILY_VERIFIERS) == set(CAUSAL_FAMILIES)
 
@@ -102,6 +103,7 @@ def test_every_entry_has_family_and_sink_family():
     ("REGEX870", "redos", "redos"),
     ("CORS001", "cross-origin-access", "cors"),
     ("UPLOAD001", "unrestricted-upload", "upload"),
+    ("MASS_ASSIGN001", "mass-assignment", "mass_assignment"),
 ])
 def test_causal_mappings_required_by_the_plan(rule_id, family, verifier):
     entry = cat.classify(rule_id)

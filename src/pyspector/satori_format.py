@@ -36,6 +36,7 @@ _TITLES = {
     "zip-slip": "Archive extraction outside its directory (Zip Slip)",
     "cross-origin-access": "Cross-origin access to authenticated data (CORS with credentials)",
     "unrestricted-upload": "Unrestricted file upload served as a page (stored XSS)",
+    "mass-assignment": "Mass assignment of model fields",
 }
 #: PySpector exploitation outcome -> the outcome Satori's parser understands.
 _OUTCOMES = {"verified": "verified", "not-reproduced": "not-reproduced"}

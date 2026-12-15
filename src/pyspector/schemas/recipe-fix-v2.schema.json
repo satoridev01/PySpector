@@ -67,7 +67,8 @@
         "safe-deserialization",
         "import-allowlist",
         "safe-format-values",
-        "xml-entity-hardening"
+        "xml-entity-hardening",
+        "mass-assignment-allowlist"
       ]
     },
     "params": {
@@ -604,7 +605,8 @@
             "jwt-forgery",
             "zip-slip",
             "cross-origin-access",
-            "unrestricted-upload"
+            "unrestricted-upload",
+            "mass-assignment"
           ]
         },
         "sink_family": {

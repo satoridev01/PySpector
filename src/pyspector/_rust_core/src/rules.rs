@@ -179,6 +179,15 @@ pub struct TaintSinkRule {
     /// value is the dangerous argument, and ``function_call`` only names the sink (it never matches a call).
     #[serde(default)]
     pub subscript_key: Option<String>,
+    /// Only a `**mapping` argument that is the request body as one mapping triggers the sink
+    /// (`User(**request.get_json())`, `data = request.form.to_dict(); User(**data)`): a client that names any field
+    /// writes it. Named fields (`User(name=data["name"])`) and validated copies (`User(**schema.load(data))`) do not.
+    #[serde(default)]
+    pub unpacked_mapping: bool,
+    /// The callee is matched as a model class the project declares (an ORM model: `db.Model`, `models.Model`, a
+    /// declarative base) instead of by `function_call`, which then only names the sink.
+    #[serde(default)]
+    pub model_constructor: bool,
 }
 
 fn default_triggers_on() -> String { "all".to_string() }

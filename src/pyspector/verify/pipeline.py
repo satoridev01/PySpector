@@ -473,6 +473,7 @@ _IMPACT = {
     "sql-injection": 3, "orm-injection": 3, "dynamic-attribute": 3, "symlink": 3, "cookie-file": 3,
     "unsafe-format": 4, "log-injection": 4, "plaintext-password": 4, "redos": 4,
     "nosql-injection": 3, "jwt-forgery": 1, "zip-slip": 1, "unrestricted-upload": 1, "cross-origin-access": 2,
+    "mass-assignment": 3,
 }
 _LOW_IMPACT_SINKS = re.compile(r"(^|\.)(mkdir|makedirs)$")
 

@@ -1,8 +1,9 @@
 //! Per-file structural index (functions, classes, qualified names) and the project-wide `SemIndex`
 //! that hands out those indexes lazily.
 //!
-//! Everything here is *derived data* used only to describe findings; nothing in the detection
-//! pipeline reads it, so it cannot change which issues are reported. Indexes are built on first use
+//! Everything here is *derived data* used to describe findings; the detection pipeline reads it only
+//! through `requests` (request reads of recognised handlers) and `models` (the model class a
+//! mass-assignment sink constructs). Indexes are built on first use
 //! (a scan with no findings never builds one) and are `Sync`, so rayon workers may share them.
 //!
 //! Identity: a function is addressed by the address of its `AstNode` inside `PythonFile::ast` (the
@@ -254,6 +255,8 @@ pub struct SemIndex<'a> {
     flags: Vec<OnceLock<FileFlags>>,
     any_framework: OnceLock<bool>,
     entries: Mutex<HashMap<(usize, usize), Arc<super::frameworks::EntryInfo>>>,
+    /// Whether a callee written in a file is a model class of the project (`models::is_model_callee`).
+    models: Mutex<HashMap<(usize, String), bool>>,
 }
 
 impl<'a> SemIndex<'a> {
@@ -268,6 +271,17 @@ impl<'a> SemIndex<'a> {
             flags: files.iter().map(|_| OnceLock::new()).collect(),
             any_framework: OnceLock::new(),
             entries: Mutex::new(HashMap::new()),
+            models: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn model_cache_get(&self, file: usize, callee: &str) -> Option<bool> {
+        self.models.lock().ok().and_then(|g| g.get(&(file, callee.to_string())).copied())
+    }
+
+    pub(crate) fn model_cache_put(&self, file: usize, callee: &str, value: bool) {
+        if let Ok(mut g) = self.models.lock() {
+            g.insert((file, callee.to_string()), value);
         }
     }
 

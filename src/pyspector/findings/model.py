@@ -50,6 +50,7 @@ CAUSAL_FAMILIES = (
     "zip-slip",
     "cross-origin-access",
     "unrestricted-upload",
+    "mass-assignment",
 )
 
 #: Rule-level classification (plan section 1).

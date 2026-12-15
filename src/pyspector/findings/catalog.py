@@ -64,6 +64,7 @@ FAMILY_VERIFIERS: Dict[str, str] = {
     "zip-slip": "zipslip",
     "cross-origin-access": "cors",
     "unrestricted-upload": "upload",
+    "mass-assignment": "mass_assignment",
 }
 
 #: Every verifier id a causal catalog entry may name.

@@ -559,6 +559,25 @@ vulnerable_parameter_index = 0
 parameter_name = "dst"
 is_method = true
 
+# Mass assignment: the request body unpacked wholesale into a model the project declares. Only a `**` argument that is
+# the whole body (request.get_json(), request.form.to_dict(), request.POST.dict(), DRF request.data,
+# json.loads(request.body), a FastAPI `dict` body, or the local last bound to one of them) triggers; named fields and
+# validated copies (schema.load(data), item.dict()) do not.
+[[taint_sink]]
+id = "SK_MASS001"
+vulnerability_id = "MASS_ASSIGN001"
+description = "The request body unpacked into the constructor of a model class the project declares (mass assignment)."
+function_call = "<model class>"
+model_constructor = true
+unpacked_mapping = true
+
+[[taint_sink]]
+id = "SK_MASS002"
+vulnerability_id = "MASS_ASSIGN001"
+description = "The request body unpacked into a Django model manager's create() (mass assignment)."
+function_call = "objects.create"
+unpacked_mapping = true
+
 [[taint_sink]]
 id = "SK001B"
 vulnerability_id = "PY102"
@@ -2878,6 +2897,14 @@ remediation = "Extract with tarfile's filter='data' (Python 3.12+), or check eve
 # No pattern - triggered by the taint engine (receiver sinks SK_ZIPSLIP*); severity above ZIPSLIP001 so the taint
 # finding keeps its identity when both describe the same line (CWE-22).
 cwe = "CWE-22"
+
+[[rule]]
+id = "MASS_ASSIGN001"
+description = "The whole request body is written into a stored model (User(**request.get_json()), Note.objects.create(**request.POST.dict())) — the client sets any field the model declares, also those the route never meant to expose: a role, an admin flag, an owner (mass assignment)."
+severity = "High"
+remediation = "Pass only the fields the route accepts (User(name=data['name'], email=data['email'])), or validate the body with a schema that declares exactly those fields, before the model is created."
+# No pattern - triggered by the taint engine (model write sinks SK_MASS*).
+cwe = "CWE-915"
 
 [[rule]]
 id = "NOSQL001"

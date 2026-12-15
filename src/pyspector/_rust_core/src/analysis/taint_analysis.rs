@@ -11,6 +11,7 @@ use super::enrich::ProbeMap;
 use super::provenance::{merge_preds, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
 use super::sem::astutil::{const_str, fstr, function_params, subscript_key, walk};
 use super::sem::flow::shape_of;
+use super::sem::models;
 use super::sem::payload::{self, SinkSite, TaintFinding};
 use super::sem::requests::{ReqView, REQ_NAME};
 use super::sem::trace::{best_of, offer, Chain, ProvMap, Shape, StepKind};
@@ -1747,7 +1748,7 @@ fn detect_taint<'n>(
         // is keyword-only (e.g. create(password=tainted), not create(tainted)).
         // Without this guard, Q.create(tainted_list) fires PLAIN_PWD001 because
         // args[0] is tainted even though no password= keyword is present.
-        let skip_positional = sink.vulnerable_keyword.is_some();
+        let skip_positional = sink.vulnerable_keyword.is_some() || sink.unpacked_mapping;
         if !skip_positional {
         if let Some(args) = call_node.children.get("args") {
             if args.len() > sink.vulnerable_parameter_index {
@@ -1796,8 +1797,10 @@ fn detect_taint<'n>(
                 let kw_arg_name = kw.fields.get("arg")
                     .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
                     .unwrap_or("");
-                // If vulnerable_keyword is specified, skip non-matching kwargs
-                if let Some(ref vk) = sink.vulnerable_keyword {
+                // a mapping unpacked into the call (`**data`): only that argument stands for the sink
+                if sink.unpacked_mapping {
+                    if kw.fields.get("arg").and_then(|v| v.as_ref()).and_then(|v| v.as_str()).is_some() { continue; }
+                } else if let Some(ref vk) = sink.vulnerable_keyword {
                     if kw_arg_name != vk.as_str() { continue; }
                 } else if let Some(ref pn) = sink.parameter_name {
                     // the vulnerable positional parameter passed by name: only that keyword stands for it (818
@@ -1809,8 +1812,19 @@ fn detect_taint<'n>(
                     for name in kw_names {
                         if is_attacker_tainted(state, &name) {
                             found_taint = true;
-                            hit = Some(SinkHit { arg: Some(kw_value), index: None, keyword: Some(kw_arg_name.to_string()), receiver: false, direct_names: true, inline: None });
+                            // an unpacked mapping has no keyword of its own: every argument of the call carries it
+                            let keyword = if sink.unpacked_mapping { None } else { Some(kw_arg_name.to_string()) };
+                            hit = Some(SinkHit { arg: Some(kw_value), index: None, keyword, receiver: false, direct_names: true, inline: None });
                             break;
+                        }
+                    }
+                    // a mapping read off the request in the call itself (`User(**request.get_json())`)
+                    if !found_taint && sink.unpacked_mapping {
+                        let mut inline_calls: Vec<&AstNode> = Vec::new();
+                        find_call_sites(kw_value, &mut inline_calls);
+                        if let Some(inline_call) = inline_calls.into_iter().find(|c| matches!(source_call_origin(&get_full_call_name(c), ruleset), Some(TaintOrigin::HttpRequest))) {
+                            found_taint = true;
+                            hit = Some(SinkHit { arg: Some(kw_value), index: None, keyword: None, receiver: false, direct_names: true, inline: Some(inline_call) });
                         }
                     }
                 }
@@ -1843,13 +1857,25 @@ fn check_sink_and_report(
         if sink.subscript_key.is_some() {
             continue;   // an assignment sink (see `check_subscript_sinks`), never a call
         }
+        // A model constructor (`User(**data)`): the callee must be a model class the project declares; only calls
+        // that unpack a mapping are resolved (the lookup is cached per file and callee)
+        if sink.model_constructor {
+            let unpacks = call_node.children.get("keywords").map_or(false, |kws| {
+                kws.iter().any(|k| k.fields.get("arg").and_then(|v| v.as_ref()).and_then(|v| v.as_str()).is_none())
+            });
+            if !unpacks || !cx.env.known() || !models::is_model_callee(cx.env.sem, cx.env.file as usize, &call_name) {
+                continue;
+            }
+        }
         // Matching strategy:
         // - Dotted sink paths ("subprocess.run"): substring match
         // - Method sinks (is_method=true, e.g. "replace", "join", "format"):
         //     call_name must end with ".funcname" (avoids "set" matching builtin "set()")
         // - Builtin sinks (is_method=false, e.g. "set", "open", "getattr"):
         //     call_name must equal funcname exactly (prevents "cache.set" matching "set")
-        let matches = if sink.function_call.contains('.') {
+        let matches = if sink.model_constructor {
+            true
+        } else if sink.function_call.contains('.') {
             // Forward-only: "urllib.request.urlopen".contains("open") is a FP
             call_name.contains(&sink.function_call)
         } else if sink.is_method {
@@ -1898,6 +1924,11 @@ fn check_sink_and_report(
 
         let triggers_on = sink.triggers_on.as_str();
         if let Some(h) = detect_taint(sink, call_node, state, ruleset, &cx.env.rq) {
+            // a mapping unpacked into a model must be the request body as a whole: named fields and validated copies
+            // carry taint too, but the client cannot choose which fields they write
+            if sink.unpacked_mapping && !h.arg.map_or(false, |a| unpacks_whole_body(a, call_node, cx)) {
+                continue;
+            }
             // additive: fires only because of the request-object model (see `TaintOrigin::ReqInput`)
             let additive = has_req_input(state) && {
                 let old = stripped.get_or_insert_with(|| strip_req_input(state));
@@ -2078,6 +2109,18 @@ fn membership_names(test: &AstNode) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Whether the unpacked mapping `arg` of `call_node` is the request body as one mapping (`models::whole_request_mapping`):
+/// read directly, through the local the handler last binds before the call, or as a FastAPI `dict` body parameter.
+fn unpacks_whole_body(arg: &AstNode, call_node: &AstNode, cx: &FlowCx) -> bool {
+    let func = if cx.env.known() {
+        cx.env.sem.index(cx.env.file as usize).func_by_ptr(cx.env.func_ptr).map(|(_, f)| f.node)
+    } else {
+        None
+    };
+    let request_like = |n: &str| cx.env.request_names.contains(n) || cx.env.rq.plain_names().any(|o| o == n);
+    models::whole_request_mapping(arg, func, call_node.lineno, &request_like)
 }
 
 /// Whether the target of the redirect `call_node` stays on the app's own origin whatever the request adds: a URL the

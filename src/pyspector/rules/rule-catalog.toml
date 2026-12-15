@@ -147,6 +147,14 @@ verifier = "zipslip"
 reason = "an uploaded archive whose member is written outside the extraction directory is observable as a canary file, opened inside the extraction call"
 
 [[entry]]
+id = "MASS_ASSIGN001"
+family = "mass-assignment"
+sink_family = "model-write"
+classification = "causal"
+verifier = "mass_assignment"
+reason = "a request body written wholesale into a model is observable as a field the model declares, that the route does not expect, holding the value the request sent when the app's own read route (or the write's response) shows the stored record, against the same write without that field"
+
+[[entry]]
 id = "NOSQL001"
 family = "nosql-injection"
 sink_family = "mongo-filter"

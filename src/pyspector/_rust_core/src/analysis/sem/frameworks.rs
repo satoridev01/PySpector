@@ -690,7 +690,7 @@ fn clean_regex_route(r: &str) -> String {
     r.trim_start_matches('^').trim_end_matches('$').to_string()
 }
 
-fn module_candidates(sem: &SemIndex, module: &str, from_file: usize) -> Vec<usize> {
+pub(crate) fn module_candidates(sem: &SemIndex, module: &str, from_file: usize) -> Vec<usize> {
     // module: "pkg.views", ".views", "..pkg.views", "views"
     let dots = module.chars().take_while(|c| *c == '.').count();
     let bare = module.trim_start_matches('.');

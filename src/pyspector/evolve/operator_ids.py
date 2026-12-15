@@ -108,6 +108,7 @@ FIX_OPERATORS: Tuple[str, ...] = (
     "import-allowlist",
     "safe-format-values",
     "xml-entity-hardening",
+    "mass-assignment-allowlist",
 )
 
 #: fix operator -> the vulnerability classes (``findings.model.CAUSAL_FAMILIES``) it can address.
@@ -128,6 +129,7 @@ FIX_OPERATOR_CLASSES: Dict[str, Tuple[str, ...]] = {
     "safe-deserialization": ("deserialization",),
     "import-allowlist": ("dynamic-import",),
     "safe-format-values": ("unsafe-format",),
+    "mass-assignment-allowlist": ("mass-assignment",),
 }
 
 # --------------------------------------------------------------------------------------------
