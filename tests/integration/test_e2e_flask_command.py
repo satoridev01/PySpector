@@ -29,6 +29,7 @@ from click.testing import CliRunner
 import pyspector.cli as cli_module
 from pyspector.cli import cli
 from pyspector.fix.models import PROOF_SANDWICH_STEPS
+from pyspector.verify.presentation import TARGET_DEFAULT
 
 REPO = Path(__file__).resolve().parent.parent.parent
 FIXTURES = REPO / "tests" / "fixtures" / "apps" / "flask"
@@ -202,8 +203,9 @@ def test_exploitation_is_verified_with_causal_proof_and_controls(vulnerable):
 
 def test_poc_is_a_curl_line(vulnerable):
     poc = find(vulnerable["report"], "PY103")["poc"]
-    assert poc["command"].startswith("curl ") and "/ping?host=" in poc["command"]
-    assert poc["commands"] and all(c.startswith("curl ") for c in poc["commands"])
+    curl = TARGET_DEFAULT + "; curl "            # the application's address is the TARGET_HOST variable
+    assert poc["command"].startswith(curl) and "/ping?host=" in poc["command"]
+    assert poc["commands"] and all(c.startswith(curl) for c in poc["commands"])
 
 
 def test_fix_is_proven_by_the_full_sandwich(vulnerable):

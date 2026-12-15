@@ -19,6 +19,7 @@ import pytest
 
 import pyspector.cli as cli_module
 from pyspector.fix.models import PROOF_SANDWICH_STEPS
+from pyspector.verify.presentation import TARGET_DEFAULT
 from pyspector.verify.sandbox.network import DockerCLI, docker_available
 from test_e2e_flask_command import apply_diff, find, run_cli, tree_digest, validate
 
@@ -162,7 +163,7 @@ def test_docker_run_verifies_and_proves_the_fix(docker_run):
     assert exploitation["evidence"]["sink"]["carries_canary"] is True
     assert exploitation["evidence"]["oracle"]["observed"] is True
     assert any(c["kind"] == "negative" and c["passed"] for c in exploitation["controls"])
-    assert issue["poc"]["command"].startswith("curl ")
+    assert issue["poc"]["command"].startswith(TARGET_DEFAULT + "; curl ")
     fix = issue["fix"]
     assert fix["outcome"] == "proven", fix.get("reason")
     assert [s["name"] for s in fix["validation"]["steps"]] == list(PROOF_SANDWICH_STEPS)
