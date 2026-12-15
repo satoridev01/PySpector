@@ -57,6 +57,20 @@ def test_every_class_gets_a_complete_base_vector_whose_severity_is_the_one_cvss_
     assert rating.severity == computed.severity and rating.score == float(computed.base_score)
 
 
+@pytest.mark.parametrize("family", list(CLASSES) + ["a-class-without-an-impact-of-its-own"])
+def test_a_tool_of_a_stdio_mcp_server_is_reached_locally_and_rated_at_most_medium(family):
+    rating = rate(verified(family, mcp={"server": "mcp", "tool": "ping", "transport": "stdio"}))
+    m = metrics(rating.vector)
+    assert (m["AV"], m["AT"], m["PR"], m["UI"]) == ("L", "P", "L", "A")
+    assert rating.severity in ("Medium", "Low") and rating.severity == CVSS4(rating.vector).severity
+    assert "stdio MCP server" in rating.rationale
+
+
+def test_a_tool_served_over_streamable_http_is_reached_over_the_network():
+    http = rate(verified("command-injection", mcp={"server": "mcp", "tool": "ping", "transport": "streamable-http"}))
+    assert metrics(http.vector)["AV"] == "N" and http.severity == "Critical"
+
+
 def test_an_incomplete_or_other_version_vector_has_no_score():
     assert score("CVSS:4.0/AV:N/AC:L") is None
     assert score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H") is None

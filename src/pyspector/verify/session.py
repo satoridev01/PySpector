@@ -137,12 +137,21 @@ def _token(body: Any, depth: int = 0) -> Optional[str]:
     return None
 
 
+#: The session header an MCP server's Streamable HTTP transport issues at ``initialize``: every later request of that
+#: client carries it (the server refuses one that does not).
+MCP_SESSION_HEADER = "Mcp-Session-Id"
+
+
 def capture(response: Any) -> Session:
-    """The session a (login or registration) response hands out: its cookies and a bearer token in its body."""
+    """The session a (login or registration) response hands out: its cookies and a bearer token in its body, and the
+    session id an MCP server issues at ``initialize``."""
     session = Session()
     if response is None or not getattr(response, "status", 0) or response.status >= 400:
         return session
     session.cookies = _cookies(getattr(response, "header_list", []) or [], getattr(response, "headers", {}) or {})
+    mcp_session = (getattr(response, "headers", {}) or {}).get(MCP_SESSION_HEADER.lower())
+    if mcp_session:
+        session.headers[MCP_SESSION_HEADER] = str(mcp_session)
     try:
         body = json.loads(response.body.decode("utf-8", "replace")) if response.body else None
     except ValueError:

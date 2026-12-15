@@ -650,6 +650,18 @@ class VerificationResult:
             }
             if self.plan.request.route:
                 exploitation["plan"]["route"] = self.plan.request.route
+            mcp = {key[4:]: value for key, value in self.plan.shape.items()
+                   if key in ("mcp_server", "mcp_tool", "mcp_transport")}
+            call = self.plan.request.json if isinstance(self.plan.request.json, dict) else {}
+            if mcp and "tool" not in mcp and call.get("method") == "tools/call":
+                # the low-level server's call_tool handler serves every tool: the one the exploit called
+                name = (call.get("params") or {}).get("name") if isinstance(call.get("params"), dict) else None
+                if isinstance(name, str) and name:
+                    mcp["tool"] = name
+            if mcp:
+                # the MCP tool the exploit called and how the sandbox reached its server (``stdio``: only the client
+                # that starts it can, which the CVSS rating reads as a local attack vector)
+                exploitation["mcp"] = mcp
         if self.controls:
             exploitation["controls"] = [c.to_dict() for c in self.controls]
         if self.sink_observation is not None or self.oracle is not None:

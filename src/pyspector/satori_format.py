@@ -53,7 +53,27 @@ def _location(issue: Mapping[str, Any]) -> tuple:
     return str(file), int(line) if isinstance(line, int) else 0
 
 
+def _mcp_entry(issue: Mapping[str, Any]) -> str:
+    """The MCP tool a finding is in (``MCP tool `run` of server `notes` (stdio)``), or ``""`` for any other entry."""
+    exploitation = _mapping(issue.get("exploitation"))
+    called = _mapping(exploitation.get("mcp")) if exploitation.get("outcome") == "verified" else {}
+    declared = _mapping(_mapping(issue.get("entry")).get("mcp"))
+    if not called and not declared:
+        return ""
+    tool = called.get("tool") or declared.get("tool")
+    server = declared.get("name") or called.get("server") or declared.get("server")
+    text = "MCP tool `%s`" % tool if tool else "the call_tool handler of an MCP server"
+    if server:
+        text += " of server `%s`" % server
+    if called.get("transport") == "stdio":
+        text += " (stdio)"
+    return text
+
+
 def _entry(issue: Mapping[str, Any]) -> str:
+    mcp = _mcp_entry(issue)
+    if mcp:
+        return mcp
     exploitation = _mapping(issue.get("exploitation"))
     if exploitation.get("outcome") == "verified":
         plan = _mapping(exploitation.get("plan"))

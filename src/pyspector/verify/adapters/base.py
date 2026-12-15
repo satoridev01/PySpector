@@ -24,11 +24,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from pyspector.findings.model import FindingDescriptor, InputSpec, to_plain
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import LaunchSpec
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pyspector.verify.models import ExploitPlan
 
 #: Request-body kinds a route can declare.
 BODY_KINDS = ("json", "form", "multipart", "raw", "none")
@@ -184,3 +187,25 @@ class FrameworkAdapter(ABC):
                       value: str, variant: str) -> RequestSpec:
         """Put ``value`` into the tainted input, fill required siblings with benign values and set
         method / content type / encoding for ``variant``."""
+
+    # -- protocol hooks (a plain HTTP framework keeps the defaults) ----------------------------------
+    def setup_requests(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[RequestSpec]:
+        """Requests every exploit plan for ``route`` sends first, before its own setup: the handshake a protocol
+        served over HTTP requires (MCP's ``initialize``).  What they hand out (a session header, cookies) is carried
+        to the exploit and its controls (``verify.session``)."""
+        return []
+
+    def plan_facts(self, app: AppModel, route: RouteSpec) -> Dict[str, str]:
+        """Facts every plan for ``route`` records in its ``shape`` (the MCP tool and how the sandbox reached its
+        server, which the CVSS rating reads)."""
+        return {}
+
+    def align_running(self, app: AppModel, running: Any) -> int:
+        """Correct the static model with what the started app itself says (an MCP server's tool schemas); returns how
+        many routes changed."""
+        return 0
+
+    def reproduction(self, app: AppModel, plan: "ExploitPlan", base_url: str) -> Optional[List[str]]:
+        """The commands a reader runs to reproduce a verified ``plan`` when ``curl`` of its requests cannot (a
+        protocol session); ``None``: the requests' ``curl``."""
+        return None

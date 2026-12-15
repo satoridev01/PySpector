@@ -2,7 +2,10 @@
 
 A verified finding gets a CVSS 4.0 Base vector from what its verification proved:
 
-* the exploit is an HTTP request to a route of the running application: ``AV:N``, ``AC:L``, ``AT:N``;
+* the exploit is an HTTP request to a route of the running application: ``AV:N``, ``AC:L``, ``AT:N`` (an MCP tool
+  called over Streamable HTTP alike); a tool of an MCP server that speaks only stdio is reached only through the
+  local client that starts it: ``AV:L``, ``AT:P``, ``PR:L``, ``UI:A``, which no class rates above Medium (JSSpector
+  caps such findings at medium too);
 * ``PR:L`` when that request needed the sandbox's signed-in ordinary user, else ``PR:N``;
 * ``UI:A`` for the classes whose payload acts in a victim's browser (the victim has to follow the attacker's link),
   else ``UI:N``;
@@ -86,6 +89,14 @@ def base_vector(issue: Mapping[str, Any]) -> Tuple[str, str]:
     oracle = str(_mapping(exploitation.get("plan")).get("oracle") or "")
     if family == "path-traversal" and oracle == "canary-file":
         vc, vi, impact = "N", "H", "the server writes attacker-chosen files"    # the proof wrote a file
+    if _mapping(exploitation.get("mcp")).get("transport") == "stdio":
+        # an MCP server that speaks only stdio answers the one client that starts it, on its user's machine: its
+        # tool's arguments are what that client's model chose from text it read.  As JSSpector caps such findings
+        # at medium, the vector says so: a local attack vector (AV:L), through the user's own client session (PR:L),
+        # once the model is led to the call (AT:P) the user lets it make (UI:A).  No class rates above Medium.
+        vector = "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:A/VC:%s/VI:%s/VA:%s/SC:%s/SI:%s/SA:%s" % (vc, vi, va, sc, si, sa)
+        return vector, ("reached only through a stdio MCP server, whose tool arguments the model of the local client "
+                        "that starts it chooses; %s" % impact)
     authenticated = bool(exploitation.get("authenticated"))
     pr = "L" if authenticated else "N"
     vector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:%s/UI:%s/VC:%s/VI:%s/VA:%s/SC:%s/SI:%s/SA:%s" % (

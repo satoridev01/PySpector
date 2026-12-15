@@ -141,6 +141,21 @@ def test_unverified_outcomes_map_to_the_parser_scale_and_static_findings_have_no
     assert "**Severity:**" not in static["description"]
 
 
+def test_a_finding_in_an_mcp_tool_is_named_by_the_tool_and_a_stdio_one_rated_locally():
+    issue = dict(VERIFIED, family="command-injection", rule_id="PY102",
+                 entry={"framework": "mcp", "route": {"path": "count_lines", "methods": []},
+                        "mcp": {"server": "mcp", "name": "notes", "tool": "count_lines", "api": "fastmcp"}},
+                 exploitation=dict(VERIFIED["exploitation"], plan={"method": "POST", "path": "/mcp"},
+                                   mcp={"server": "mcp", "tool": "count_lines", "transport": "stdio"}))
+    (f,) = jsspector_findings({"issues": [issue]})
+    assert f["title"] == "OS command injection in MCP tool `count_lines` of server `notes` (stdio)"
+    assert f["entry"] == "MCP tool `count_lines` of server `notes` (stdio)"
+    assert "/AV:L/" in f["cvss_vector"] and f["severity"] == "medium"
+    unverified = dict(issue, exploitation={"outcome": "not-reproduced", "tried": 1})
+    (g,) = jsspector_findings({"issues": [unverified]})
+    assert g["title"] == "OS command injection in MCP tool `count_lines` of server `notes`"
+
+
 def test_a_plain_static_issue_is_located_by_its_v1_fields_and_unlocated_issues_are_dropped():
     plain = {"rule_id": "PY-X", "description": "Use of eval. Avoid it.", "file_path": "m.py", "line_number": 3,
              "severity": "High", "code": "eval(x)"}

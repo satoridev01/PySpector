@@ -313,6 +313,16 @@ def new_plan(ctx: PlanContext, *, verifier: "FamilyVerifier", request: RequestSp
     }
     facts.update(shape or {})
     descriptor = ctx.descriptor
+    # a protocol served over HTTP (MCP) adds its handshake before the plan's own setup, and its facts to the shape
+    adapter_setup: List[RequestSpec] = []
+    hook = getattr(ctx.adapter, "setup_requests", None)
+    steps = hook(ctx.app, ctx.active_route, descriptor) if callable(hook) else None
+    if isinstance(steps, (list, tuple)):
+        adapter_setup = [s for s in steps if isinstance(s, RequestSpec)]
+    describe = getattr(ctx.adapter, "plan_facts", None)
+    extra = describe(ctx.app, ctx.active_route) if callable(describe) else None
+    if isinstance(extra, dict):
+        facts.update({str(k): str(v) for k, v in extra.items()})
     return ExploitPlan(
         plan_id="",
         finding_id=descriptor.finding_id,
@@ -323,7 +333,7 @@ def new_plan(ctx: PlanContext, *, verifier: "FamilyVerifier", request: RequestSp
         request=request,
         controls=list(controls),
         oracle=oracle,
-        setup=[RequestSpec.from_dict(r.to_dict()) for r in ctx.recipe.setup],
+        setup=[RequestSpec.from_dict(r.to_dict()) for r in list(adapter_setup) + list(ctx.recipe.setup)],
         operators=list(ctx.recipe.operators),
         recipes=list(ctx.recipe.recipe_ids),
         shape={str(k): str(v) for k, v in facts.items()},

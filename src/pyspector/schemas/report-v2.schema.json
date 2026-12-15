@@ -552,6 +552,24 @@
           "type": "boolean",
           "description": "the exploit needed the sandbox's signed-in ordinary user"
         },
+        "mcp": {
+          "type": "object",
+          "description": "the MCP tool the exploit called, and how the sandbox reached its server (stdio: only through the client that starts it)",
+          "properties": {
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "transport": {
+              "enum": [
+                "stdio",
+                "streamable-http"
+              ]
+            }
+          }
+        },
         "plan": {
           "type": "object",
           "properties": {

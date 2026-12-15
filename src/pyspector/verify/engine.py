@@ -315,11 +315,13 @@ def _keep_sign_in(running: Any, kept: Optional[Tuple[Session, List[RequestSpec]]
 
 def _signed_in(session: Optional[Session]) -> bool:
     """Whether ``session`` carries a login: a cookie, or a header other than the app's own address (``Host``,
-    ``Origin``, ``Referer``, sent to pass a host or same-origin check) and the custom ``X-*`` an app's clients send."""
+    ``Origin``, ``Referer``, sent to pass a host or same-origin check), the custom ``X-*`` an app's clients send and
+    the session id an MCP server hands every client at ``initialize`` (no credential: anyone gets one)."""
     if not session:
         return False
     return bool(session.cookies or [k for k in session.headers
-                                    if k.lower() not in ("host", "origin", "referer") and not k.lower().startswith("x-")])
+                                    if k.lower() not in ("host", "origin", "referer", "mcp-session-id")
+                                    and not k.lower().startswith("x-")])
 
 
 def _own_page(step: RequestSpec, running: Any) -> Session:
@@ -907,6 +909,7 @@ class VerificationEngine:
             try:
                 with events.phase("verify.routes", app=group.key[1]) as extra:
                     extra["aligned"] = self._align_routes(group.app, group.descriptors, running)
+                    extra["aligned"] += self._adapter_alignment(group.adapter, group.app, running)
                 gated: List[Tuple[str, str]] = []   # (gate, route) of each consecutive finding stopped at a gate
                 writable_restarts = 0
                 for descriptor in group.descriptors:
@@ -981,6 +984,22 @@ class VerificationEngine:
                 finding_id=descriptor.finding_id, outcome="inconclusive",
                 reason="verifier-error: %s: %s" % (type(exc).__name__, exc),
                 verifier=verifier.id, framework=group.app.framework)
+
+    @staticmethod
+    def _adapter_alignment(adapter: Any, app: Any, running: RunningApp) -> int:
+        """What the started app tells its adapter about itself (an MCP server's endpoint and tool schemas,
+        ``FrameworkAdapter.align_running``); best effort: a failure leaves the static model as it was."""
+        hook = getattr(adapter, "align_running", None)
+        if not callable(hook):
+            return 0
+        try:
+            aligned = hook(app, running)
+        except Exception as exc:  # noqa: BLE001 - the attempts still run on the static model
+            notes = getattr(app, "notes", None)
+            if isinstance(notes, list):
+                notes.append("align: %s: %s" % (type(exc).__name__, exc))
+            return 0
+        return aligned if isinstance(aligned, int) else 0
 
     @staticmethod
     def _align_routes(app: Any, descriptors: Sequence[FindingDescriptor], running: RunningApp) -> int:
@@ -1159,6 +1178,7 @@ class VerificationEngine:
         if complete is not None:
             plan, result = complete
             result.timing = timing
+            self._adapter_reproduction(adapter, app, plan, result, running)
             with events.phase("verify.present", finding=descriptor.finding_id):
                 self._present(verifier, descriptor, app, route, plan, result, running)
         elif partial is not None:
@@ -1742,6 +1762,21 @@ class VerificationEngine:
                 exit_code=attempts[-1].exit_code if attempts else None,
             ),
         )
+
+    @staticmethod
+    def _adapter_reproduction(adapter: Any, app: Any, plan: ExploitPlan, result: VerificationResult,
+                              running: RunningApp) -> None:
+        """The adapter's own reproduction of a verified plan, when ``curl`` of its requests cannot replay it (an MCP
+        session, a stdio server: ``FrameworkAdapter.reproduction``)."""
+        hook = getattr(adapter, "reproduction", None)
+        if not callable(hook) or result.reproduction is None:
+            return
+        try:
+            commands = hook(app, plan, getattr(running, "base_url", "http://127.0.0.1:8000"))
+        except Exception:  # noqa: BLE001 - the requests' curl stays the reproduction
+            return
+        if isinstance(commands, list) and commands and all(isinstance(c, str) for c in commands):
+            result.reproduction.curl = list(commands)
 
     # ------------------------------------------------------------------------------------
     # replay helpers

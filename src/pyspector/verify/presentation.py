@@ -117,6 +117,17 @@ def markers_for(result: Any) -> List[str]:
 # the payload in words
 # --------------------------------------------------------------------------------------------
 
+def _json_fields(body: Any) -> List[Tuple[str, str, str]]:
+    """``(location, name, value)`` of a JSON body's fields; for an MCP ``tools/call`` the tool's arguments."""
+    if not isinstance(body, dict):
+        return []
+    params = body.get("params") if body.get("method") == "tools/call" else None
+    if isinstance(params, dict) and isinstance(params.get("arguments"), dict):
+        where = "MCP tool `%s` argument" % params.get("name")
+        return [(where, str(k), v if isinstance(v, str) else json.dumps(v)) for k, v in params["arguments"].items()]
+    return [("JSON field", str(k), v if isinstance(v, str) else json.dumps(v)) for k, v in body.items()]
+
+
 def tainted_slot(request: RequestSpec, tokens: Sequence[str], name: Optional[str] = None
                  ) -> Optional[Tuple[str, str, str]]:
     """``(location, name, value)`` of the request field that carries the payload: the one holding a run token,
@@ -126,8 +137,7 @@ def tainted_slot(request: RequestSpec, tokens: Sequence[str], name: Optional[str
         fields.extend(("query", key, str(v)) for v in values)
     for key, values in (request.form or {}).items():
         fields.extend(("form field", key, str(v)) for v in values)
-    if isinstance(request.json, dict):
-        fields.extend(("JSON field", str(k), v if isinstance(v, str) else json.dumps(v)) for k, v in request.json.items())
+    fields.extend(_json_fields(request.json))
     for key, value in (request.cookies or {}).items():
         fields.append(("cookie", key, str(value)))
     if request.body:
@@ -149,8 +159,7 @@ def field_carrying(request: RequestSpec, value: str) -> Tuple[str, str]:
         candidates.extend(("query", key, str(v)) for v in values)
     for key, values in (request.form or {}).items():
         candidates.extend(("form field", key, str(v)) for v in values)
-    if isinstance(request.json, dict):
-        candidates.extend(("JSON field", str(k), str(v)) for k, v in request.json.items())
+    candidates.extend(_json_fields(request.json))
     for key, carried in (request.cookies or {}).items():
         candidates.append(("cookie", key, str(carried)))
     if request.body:
@@ -476,6 +485,11 @@ def with_input_value(request: RequestSpec, name: str, location: str, value: str)
         return out
     if location in ("query", "") and name in (out.query or {}):
         out.query[name] = [value]
+        return out
+    params = out.json.get("params") if isinstance(out.json, dict) and out.json.get("method") == "tools/call" else None
+    if location in ("json", "") and isinstance(params, dict) and isinstance(params.get("arguments"), dict) \
+            and name in params["arguments"]:
+        params["arguments"][name] = value             # an argument of the MCP tool the request calls
         return out
     if location in ("json", "body", "") and isinstance(out.json, dict) and name in out.json:
         out.json[name] = value
