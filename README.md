@@ -566,12 +566,13 @@ For CI pipelines, generate SARIF with `-f sarif` and upload it to a compatible s
 | To… | run |
 |---|---|
 | find out which findings of a project are exploitable, with proven fixes | `pyspector scan PATH -f json -o scan.json --verify --fix` |
+| fail a commit or a CI job when a finding is at or above a severity | `pyspector scan PATH --fail-on HIGH` |
 | read one finding: its flow, its proof, how to reproduce it, its fix | `pyspector explain pys1-… --report scan.json` |
 | learn what a rule detects and how PySpector proves it | `pyspector explain PY103` |
-| list the HTTP routes of a project, or export them as OpenAPI 3.1 | `pyspector routes PATH` |
+| list the HTTP routes, MCP tools and Socket.IO events of a project, or export the routes as OpenAPI 3.1 | `pyspector routes PATH` |
 | look for vulnerabilities in recently pushed public repositories | `pyspector online --since 24h` |
 | see the recipes PySpector has learned | `pyspector recipes stats` |
-| measure the scanner on real findings and repair its blind spots | `pyspector evolve …` |
+| measure the scanner on real findings, gate recipe changes and repair blind spots | `pyspector evolve …` |
 
 ### A first example
 
@@ -659,17 +660,20 @@ That took about two minutes, and no AI model was involved:
    request with a harmless value left no file, and a normal request still got the normal answer.
 3. It replaced the shell call with the program run without a shell, refusing values a program would read as an
    option, applied the patch to a copy, rebuilt and restarted the application and checked again: the attack no longer
-   works, the normal request still does, and with the patch removed the attack works again.
+   works, the normal request still does, with the patch removed the attack works again, and with the patch applied
+   once more it is blocked again.
 
 ### Key ideas
 
 - **Source and sink.** A *source* is where untrusted data enters: a query parameter, a form field, a JSON body, a
   header, a cookie, an uploaded file. A *sink* is the dangerous call it reaches: `os.system`, a SQL `execute`, `open`,
   `requests.get`, `pickle.loads`…
-- **Causal finding.** A finding whose source is an HTTP request to a route of a supported framework (Flask,
-  FastAPI/Starlette, Django and Django REST framework, aiohttp), so that a request can trigger it. Only causal findings
-  are attacked. The others are reported as before and never claimed exploitable: `static-only` (embedded secrets, weak
-  cryptography, risky settings, vulnerable dependencies…) or `unsupported-framework`.
+- **Causal finding.** A finding whose source a client controls, so that a request can trigger it: an HTTP request to
+  a route of a supported framework (Flask, FastAPI/Starlette, Django and Django REST framework, aiohttp), the arguments
+  of a tool of an MCP server, or the data of a Socket.IO event ([beyond HTTP
+  routes](#beyond-http-routes-mcp-tools-and-socketio-events)). Only causal findings are attacked. The others are
+  reported as before and never claimed exploitable: `static-only` (embedded secrets, weak cryptography, risky
+  settings, vulnerable dependencies…) or `unsupported-framework`.
 - **Oracle.** How PySpector tells that an attack worked. Attacks are harmless by design and leave an effect it can
   observe: a file the injected command writes, a request the server makes to PySpector's listener, a computed value in
   the response, a script running in a headless browser, a redirect to PySpector's host, a forged token accepted as
@@ -679,15 +683,19 @@ That took about two minutes, and no AI model was involved:
 - **Controls.** The *negative control* repeats the attack with a harmless value and must not produce the effect. The
   *legitimate control* sends a normal request and checks that the application still answers as before. Together they
   rule out effects that would have happened anyway.
-- **Outcomes.** `verified`: proven exploitable. `not-reproduced`: the application ran and the attacks were tried,
-  without effect. `inconclusive`: the application could not be built, started or reached in time; never a security
-  verdict. `skipped`: not attempted on purpose (a filter, the budget, no route, an external service it needs).
-  `static-only`, `unsupported-framework`: as above.
+- **Outcomes.** `verified`: proven exploitable. `not-reproduced`: the application ran and every planned attack was
+  tried, without effect. `inconclusive`: the application could not be built, started or reached in time; never a
+  security verdict. `skipped`: not attempted, or not attempted in full, on purpose: a filter, no route, an external
+  service it needs, or a [time budget](#time-budgets) that stopped the attacks before all of them ran (the reason
+  names the budget). `static-only`, `unsupported-framework`: as above.
 - **Proven fix.** A patch that passed six checks: the exploit works on the original code; the patch applies; the
   application builds and its own tests pass; the exploit is blocked; the controls still pass; with the patch removed
-  the exploit works again.
+  the exploit works again, and with the patch applied again it is blocked again. For path traversal, SSRF and open
+  redirect, the exploit is also sent in the [other ways the same attack can be
+  written](#other-spellings-of-the-attack), and the patch must block every one that works on the original code.
 - **Recipe.** Anonymous, reusable know-how learned from proofs: which request shape, oracle or fix operator worked for
-  a kind of finding. Recipes are data, never code ([how PySpector improves itself](#how-pyspector-improves-itself)).
+  a kind of finding (or, as a hint only, which kind of change a proven fix made). Recipes are data, never code ([how
+  PySpector improves itself](#how-pyspector-improves-itself)).
 - **Peer review.** In online runs, an AI reviewer reads the evidence and the fix of each verified finding and decides
   whether it may be reported. It can approve, hold, ask for another fix or reject; it cannot verify anything.
 - **Satori.** [satori.ci](https://satori.ci), where the findings of online runs are filed privately so that their
@@ -730,24 +738,34 @@ For each causal finding, `--verify`:
    and its migrations run. When the start fails on a missing setting, secret, system package, database or module,
    PySpector reads the error and supplies what is missing. When a route needs a signed-in user, a sandbox account is
    created and signed in through the application's own routes;
-3. **attacks**, trying up to `--max-attempts` plans (default 4) within `--verify-timeout` seconds (default 120).
-   Plans from [recipes](#how-pyspector-improves-itself) come first, then PySpector's native planners: 21 verifiers
-   that cover 23 vulnerability families, namely command, code, SQL, NoSQL and ORM injection, server-side template
+3. **attacks**, trying up to `--max-attempts` plans (default 4) within the finding's [time budget](#time-budgets).
+   Plans from [recipes](#how-pyspector-improves-itself) come first, then PySpector's native planners: 24 verifiers
+   that cover 26 vulnerability families, namely command, code, SQL, NoSQL and ORM injection, server-side template
    injection, SSRF, path traversal, unsafe file operations, symlinks and cookie files, XSS (in a headless browser),
    XXE, insecure deserialization, dynamic imports, dynamic attributes, unsafe format strings, log injection, open
-   redirect, JWT forgery, plaintext passwords, ReDoS and Zip Slip.
+   redirect, JWT forgery, plaintext passwords, ReDoS, Zip Slip, CORS grants with credentials, uploads served back as
+   pages and mass assignment ([the last three](#cors-uploads-and-mass-assignment)).
 
-With `--fix`, each verified finding then gets a fix: recipe fixes first, then 16 deterministic fix operators that
-rewrite the code with LibCST. Every candidate has to pass the six checks of a [proven fix](#key-ideas).
+With `--fix`, each verified finding then gets a fix: recipe fixes first, then 17 deterministic fix operators that
+rewrite the code with LibCST. Every candidate has to pass the six checks of a [proven fix](#key-ideas). Six families
+have no deterministic operator, because no general rewrite keeps what each application needs: ReDoS, NoSQL injection,
+JWT forgery, Zip Slip, CORS grants and served uploads. Their fixes come from the AI fix lane alone (`--ai-fix`) and
+pass the same proof.
 
 `--verify` means `--verify strict`: a finding is `verified` only with a complete causal proof. `--verify lenient`
 also accepts a proof whose legitimate control failed. Your files are never modified: a fix is a diff you apply
 yourself (`git apply`).
 
+The console and HTML reports print, below each verified finding, how it was proven: the outcome, the reproduction
+command, one line of evidence and the fix, with its diff when it was proven. A diff longer than 120 lines is cut
+there, with a note; the JSON report and `pyspector explain` have all of it. A finding that was not verified reads as
+before.
+
 More options: `--runtime docker|local|auto`, `--docker-cpus`, `--docker-memory`, `--pids-limit`,
-`--recipes/--no-recipes`, `--corpus DIR`, `--allow-incomplete` (keep going when a sink cannot be instrumented) and
-`--events-file FILE` (structured timing events; `PYSPECTOR_VERIFY_PROGRESS=1` streams them to stderr and keeps stdout
-a clean report).
+`--recipes/--no-recipes`, `--corpus DIR`, `--allow-incomplete` (keep going when a sink cannot be instrumented),
+`--verify-candidate-hard-timeout` ([time budgets](#time-budgets)), `--fail-on SEVERITY` ([using it in
+CI](#using-it-in-ci)) and `--events-file FILE` (structured timing events; `PYSPECTOR_VERIFY_PROGRESS=1` streams them
+to stderr and keeps stdout a clean report).
 
 **AI lanes** (opt-in for `scan`). `--ai-exploit` asks a model for one bounded alternative attack when the recipe and
 native plans did not prove a finding, and for one rescue attempt when the attack reached the sink but its effect was
@@ -755,6 +773,48 @@ not seen. `--ai-fix` asks for fix candidates when no deterministic fix is proven
 `--ai-model` (default `claude-sonnet-5-5`) and `--ai-rescue-model` (default `claude-opus-5-5`) choose the models. The
 lanes use your Claude login; to use any Anthropic-compatible endpoint instead, set `LLM_API_KEY` and `LLM_BASE_URL` in
 the environment, never on the command line. Whatever a model proposes goes through the same proof.
+
+#### Time budgets
+
+A finding's attack clock starts when its application is ready to serve it: building and starting the application
+never count. Then the time follows what the attempts show:
+
+- The recipe and native plans get `--verify-timeout` seconds (default 120). Each AI lane then gets a budget of its
+  own (120 seconds).
+- The first attempt that reaches the planned sink without completing the proof (the dangerous call ran, with or
+  without this run's canary) extends the running budget once, to two budgets after that attempt. A finding that came
+  close gets more time.
+- While no attempt has reached the sink, no plan starts and no AI lane is asked later than
+  `--verify-candidate-hard-timeout` seconds after the application was ready (default 180; also
+  `PYSPECTOR_VERIFY_CANDIDATE_HARD_TIMEOUT`). A finding that shows nothing stops early.
+
+When a budget stops a finding's plans before all of them ran, a result that would have been `not-reproduced` becomes
+`skipped`, with a reason that names the budget (a verified or inconclusive result stays as it is): `not-reproduced`
+means that every plan ran. The finding's `exploitation.timing` records when the first sink signal
+came (`signal_s`), the deadline it extended to (`extended_s`) and when a budget first stopped a plan (`cut_s`), in
+seconds after the application was ready. The events `verify.budget.extended` and `verify.budget.cut` record each
+decision.
+
+#### Other spellings of the attack
+
+A fix often blocks only the spelling of the attack that reproduced: it rejects `..` while an absolute path still reads
+the same file, rejects `//` while `https://` still leaves the site, or refuses the callback's name while its private
+address still answers. So, for three families, the fix proof also replays the verified attack written the other ways
+PySpector knows, each one judged by the same oracle:
+
+| family | the other spellings replayed |
+|---|---|
+| path traversal (and the file reads of unsafe file operations) | an absolute path, `../`, `....//`, `..%2f` |
+| SSRF | user information before the host (`trusted@host`); an IPv4 host as one decimal or hexadecimal number; in Docker, also the oracle's private IP address (written plainly, in decimal and in hexadecimal) and `rebind.callback.satori.ci`, a public-looking name that the sandbox network's own DNS resolves to the oracle (DNS rebinding) |
+| open redirect | `//host`, `/\host`, `https://host`, `http://host`, `/.//host` and user information before the host (when the attacker writes only the host: the plain host and the user-information form) |
+
+Every spelling that works on the original code must be blocked on the patched code. When one still works, the fix is
+not proven, and the reason says which spelling got through and what a complete fix does; the AI fix lane and the peer
+reviewer read it. A spelling that cannot be checked on the patched code also leaves the fix unproven. After the
+restore-and-reproduce check, the fix is applied again and must block the exploit again, so what blocked it is the
+change and not something the earlier requests left behind. The six checks keep their names: the spellings are
+recorded in the `data` of checks 1, 4 and 6 (`variants`, `variant`, `reapplied`), and each replay emits a
+`verify.replay.variants` event. The open-redirect oracle reads `/\host` as a browser does, as `//host`.
 
 #### Reading the JSON report
 
@@ -801,6 +861,87 @@ unchanged. The example above, shortened:
 and the annotated path from the route to the sink. When the scanned directory is a git checkout, `git.revision`
 records the commit.
 
+Other fields appear when they apply: `exploitation.timing` with `signal_s`, `extended_s` and `cut_s` ([time
+budgets](#time-budgets)); `entry.mcp` and `exploitation.mcp` for a finding in an MCP tool; the spellings each check
+replayed (`variants`, `variant`) and the second application of the fix (`reapplied`) in the `data` of
+`fix.validation.steps`; and, for a fix that a model wrote, `fix.ai` (`recognized` names the operator that writes the
+same code).
+
+### Beyond HTTP routes: MCP tools and Socket.IO events
+
+**MCP servers.** The tools of a Model Context Protocol server take their arguments from the client that calls them,
+and through it from whatever text the client's model read. PySpector treats those arguments as attacker input, of
+source kind `mcp`:
+
+- *What is found.* Servers built with FastMCP (the MCP SDK's `mcp.server.fastmcp` or the `fastmcp` package) or with
+  the SDK's low-level `Server`, recognized through the module's imports, also when the tools are registered on a
+  server imported from another module. The arguments of a `@server.tool()` function and of the low-level
+  `@server.call_tool()` handler are sources. The `Context` that FastMCP injects and arguments typed as numbers, dates
+  or UUIDs are not, because the server checks them before the tool runs. The descriptor and the JSON report name the
+  server and the tool in `entry.mcp`.
+- *How it is attacked.* A server that the project runs over Streamable HTTP starts with the project's own program,
+  with uvicorn bound to the sandbox. A server that speaks only stdio starts behind a small bridge (`_mcp_bridge.py`)
+  that tries the commands that may start it (the declared ones, console scripts, the `__main__` script…) until one
+  answers `initialize`, and serves it on the sandbox's internal network. `initialize` and `tools/list` give each
+  tool's input schema; the exploit is a `tools/call` with the payload in the tainted argument and every other required
+  argument filled from the schema, and the usual oracles judge the effect. `exploitation.mcp` records the tool and the
+  transport. The reproduction is the request sequence a client sends or, for a stdio server, a script that starts it
+  with the SDK's own client.
+- *How it is rated.* A tool reached only over stdio can be called only by the local client that starts the server, so
+  its CVSS 4.0 vector has `AV:L/AT:P/PR:L/UI:A`: Medium at most.
+- *Starting it.* A server written for version 1 of the SDK that gets `mcp` 2.x from an open version range is started
+  again with `mcp<2`, the pin that the SDK's own error message names.
+- *Not covered yet.* Servers that serve only the legacy SSE transport, a low-level server mounted in the project's own
+  HTTP application, servers that require OAuth, and resources or prompts as sources.
+
+**Socket.IO events.** A Flask-SocketIO or python-socketio handler (`@socketio.on("run")`, `@sio.on("run",
+namespace="/jobs")`, `@sio.event`, on a server bound to the name `socketio` or `sio`) receives what any client sends
+with the event. Its data arguments are sources of kind `socket-event`, with the encoding `socketio`; python-socketio's
+session id and the `connect` and `disconnect` events are left out. The Flask adapter gives each handler a route, and
+the oracle container sends the event with an Engine.IO v4 long-polling client: it opens a session, connects the
+namespace, emits the event with an acknowledgement id, reads the answer and disconnects. Command and code injection,
+path traversal, SSRF and XXE are attacked this way; a finding of another family behind an event is `skipped`, with
+its reason. Not covered yet: Socket.IO servers outside a Flask application (their findings are reported, not
+attacked) and servers that do not speak Engine.IO version 4 (Socket.IO 3 and later do).
+
+`pyspector routes` lists the tools and the events ([explore a project](#explore-a-project-routes-and-explain)).
+
+### CORS, uploads and mass assignment
+
+Three classes that JSSpector already proves are now detected, verified and fixed here too:
+
+- **CORS grants with credentials** (`CORS001`, family `cross-origin-access`, verifier `cors`, High, CWE-942).
+  PySpector reports the request's `Origin` written into the `Access-Control-Allow-Origin` response header, as in
+  `response.headers["Access-Control-Allow-Origin"] = origin`. The same assignment inside `if origin in ALLOWED:` is an
+  allowlist and is not reported. The proof (oracle `credentialed-cors`) sends a request from a per-run foreign origin
+  (then a name that only starts like `localhost`, and the HTTPS spelling). The answer must grant that very origin
+  together with `Access-Control-Allow-Credentials: true`, which lets a page on any site read the user's responses with
+  their cookies; the same request without an `Origin` must get no such grant. CORS configured by a middleware when the
+  application starts is not covered.
+- **Uploads served back as pages** (`UPLOAD001`, family `unrestricted-upload`, verifier `upload`, High, CWE-434).
+  PySpector reports an upload saved under the file name its sender chose, as in
+  `f.save(os.path.join(UPLOADS, f.filename))`: the file keeps the extension, and so the type, that its sender gave
+  it. The proof (oracle `served-upload`) uploads a per-run `.html` page, then an `.svg`, whose script calls the
+  oracle. The upload must come back from the application's own origin as a page, not as a download, and its script
+  must run in the sandbox's headless browser; the same page uploaded as `.txt` must run nothing. Without a browser the
+  result is `inconclusive`, never `verified`.
+- **Mass assignment** (`MASS_ASSIGN001`, family `mass-assignment`, verifier `mass_assignment`, High, CWE-915).
+  PySpector reports the whole request body unpacked into a model the project declares: `User(**request.get_json())`,
+  `Note.objects.create(**request.POST.dict())`. A model is a class whose bases reach Flask-SQLAlchemy's `db.Model`,
+  Django's `models.Model` or a SQLAlchemy declarative base. Named fields (`User(name=data["name"])`) and validated
+  copies (`User(**schema.load(data))`) are not reported. The proof sends the route's own write plus one field that the
+  model declares and the route does not expect (a role, a flag, a balance; never a name the model lacks), then reads
+  the record back through the application's own GET routes. A text field must come back holding this run's token
+  (oracle `stored-value`); a flag or a number must hold the value sent, while the same write without that field
+  stores another one (`state-differential`). The fix operator `mass-assignment-allowlist` keeps only the fields the
+  route names and those the model requires; when the route names none of them, it refuses rather than guess. Not
+  covered yet: writes that update an existing record, and SQLModel models.
+
+CORS grants and served uploads have no deterministic fix operator: their fixes come from the AI fix lane
+(`--ai-fix`). The older rules `CORS780` (a literal `Access-Control-Allow-Origin: *` grant, which a browser never lets
+a page read with credentials) and `UPLOAD753` (a regular expression for Django's `request.FILES[...].save(`) stay
+static-only.
+
 ### Sandbox
 
 | runtime | where the project's code runs | when |
@@ -840,7 +981,11 @@ Remediation: Avoid 'os.system'. Use the 'subprocess' module with command and arg
 ```
 
 The routes come from the same static discovery the verifier attacks: nothing of the project runs. A route that
-another application object of the same directory serves is marked as such.
+another application object of the same directory serves is marked as such. The tools of an MCP server are listed too,
+with the method `TOOL`, the tool's name in place of a path (`*` for the low-level server's `call_tool` handler, which
+serves every tool) and the tool's arguments as inputs. So are the Socket.IO events of a Flask application, with the
+method `SOCKETIO`, the server's path and the event. Neither is an HTTP operation of the application, so the OpenAPI
+document leaves them out.
 
 ### Look for vulnerabilities in public repositories: `pyspector online`
 
@@ -896,22 +1041,54 @@ disk. Repositories run in two pools: the AI pool (`--parallel-ai`, 2 workers by 
 exploit lanes) and the deterministic pool (`--parallel-no-ai`). Each sandbox gets `--docker-cpus` (1),
 `--docker-memory` (2g) and `--pids-limit` (512).
 
+**Docker verifications.** How many repositories build and verify in Docker at once is a separate limit, the
+verification slots, whose ceiling is half the machine's CPUs (at least 2). On Linux a second governor moves them under
+that ceiling with JSSpector's rules, from the kernel's pressure stall information (PSI) and the machine's use. With the
+default `--utilization` of 0.8, it sheds a quarter of the slots when memory use reaches 87%, or when tasks stall on
+memory while it is at least 70% used; one slot when CPU use averages 88% or more over two minutes; and one when all
+tasks stall on I/O at least 25% of the time over two minutes while every slot is busy (never below a quarter of the
+ceiling). It adds a slot back only when CPU and memory use are at 70% or less, I/O stalls are under 25%, downloads stay
+under 90% of `--network-ceiling-mbps` (the rate in MB/s at which your link levels off, when you give it), every slot
+is busy with work waiting, and 150 seconds have passed since the last change. Without pressure stall information
+(macOS, a kernel without PSI) the slots stay at the ceiling. The dashboard's `[` and `]` keys, or `verify_slots` in the
+state directory's `control.json`, hold the slots by hand; only the memory guard may still lower them.
+
+**Free disk.** While the state directory's volume, or Docker's data root when Docker runs on the same host, has less
+than `--min-free-gb` GiB free (default 10; 0 turns it off), no new clone, image build or verification starts. The
+work waits, the wait does not count against the repository's time, no repository is lost, and everything resumes once
+disk is freed. The BuildKit cache is measured and reported, never pruned: its records carry no labels, so a prune
+could not be limited to PySpector's own on a Docker daemon that other tools share. The events
+`online.verification_slots`, `online.disk_floor` and `online.docker_cache` record each decision, each crossing of the
+floor and each measurement, and the summary's `resources` section sums them up.
+
 **Budgets.** Per repository: `--verify-timeout` (900 s for the whole verification; in `scan` the same option is
-per finding), `--fix-timeout` (1200 s), `--build-timeout` (600 s), `--clone-timeout` (120 s) and `--repo-attempts`;
-per finding: `--max-attempts`. With `--run-minutes`, no new repository starts during the last `--run-drain-minutes`
-(15), so the work in flight can finish its verification, fix, review and filing.
+per finding), `--verify-extended-timeout` (1800 s, at least `--verify-timeout`), `--fix-timeout` (1200 s),
+`--build-timeout` (600 s), `--clone-timeout` (120 s) and `--repo-attempts`; per finding: `--max-attempts` and
+`--verify-candidate-hard-timeout` (180 s, as in [`scan`](#time-budgets)). The first time an attempt of one of a
+repository's findings reaches the planned sink, the repository's verification gets the extended budget instead, once,
+and the job's own deadline grows by the difference (900 s by default); a route that merely answers extends nothing.
+The events `verify.budget.extended`, `verify.budget.cut` and `pipeline.verify.budget_extended` record these
+decisions, and each repository's `result.json` and `repo.end` event count them in `budget_decisions`. With
+`--run-minutes`, no new repository starts during the last `--run-drain-minutes` (15), so the work in flight can
+finish its verification, fix, review and filing.
 
 **Watching and stopping.** The dashboard shows the progress of each pool, verified and fixed issues per hour, the
-peer-review decisions and the Satori filings, why findings ended `inconclusive`, the bottleneck, the active jobs, and
-the recipes: the corpus by kind and maturity, what changed since the pass started, how many findings used a recipe and
-how many proofs and fixes a recipe enabled. Keys: `q` stops safely, `+`/`-` change the number of jobs by hand and `a`
-gives it back to the governor; with `--watch`, `q` only closes the view and `s` stops the pass. `--no-tui` prints
-plain logs instead. A pass also stops on SIGINT/SIGTERM or when a `stop.flag` file appears in the state directory;
-interrupted work goes back to the queue and the next pass resumes it.
+peer-review decisions and the Satori filings, why findings ended `inconclusive`, a "time budgets" line (the findings a
+sink signal gave more time, the findings stopped before all their plans ran), the bottleneck, the machine (CPU,
+memory, I/O stalls, downloads, free disk and its floor, the BuildKit cache), the verification slots and the signal
+that holds them, the active jobs, and the recipes: the corpus by kind and maturity, what changed since the pass
+started, how many findings used a recipe and how many proofs and fixes a recipe enabled. Keys: `q` stops safely,
+`+`/`-` change the number of jobs by hand, `[`/`]` change the verification slots by hand, and `a` gives both back to
+the governors; with `--watch`, `q` only closes the view and `s` stops the pass. `--no-tui` prints plain logs instead.
+A pass also stops on SIGINT/SIGTERM or when a `stop.flag` file appears in the state directory; interrupted work goes
+back to the queue and the next pass resumes it.
 
 **The state directory** (`--state-dir`, default `runs/pyspector-online`) holds the queue, the events, the summary and,
-per repository, the v2 report with the exploit evidence, the contact channels and the review. It names the analyzed
-repositories, so it stays private. Two passes cannot share it: the second one exits with code 3.
+per repository, the v2 report with the exploit evidence, the contact channels and the review. It also keeps what must
+survive a stop: the Satori filings and peer reviews still to deliver (`satori-sync.json`, `peer-review-retries.json`
+and the directories of the same names that hold their payloads) and the private replay store of proven model-written
+fixes (`evolve/fix-examples/`). It names the analyzed repositories, so it stays private. Two passes cannot share it:
+the second one exits with code 3.
 
 **AI lanes.** When the `claude` command is available, the exploit lanes, the fix lane and the peer review are on.
 `--no-ai-exploit`, `--no-ai-fix` and `--no-peer-review` turn them off one by one; `--local-only` turns off everything
@@ -931,14 +1108,29 @@ machine-readable document instead of the dashboard). `pyspector online --help` l
   another fix with the reviewer's objections, up to three times; an exploit the reviewer keeps confirming is then
   reported without a fix rather than held forever. A false positive or a rejected fix quarantines the recipes that
   produced it. Earlier verdicts on the same finding are kept in `~/.cache/pyspector/peer-precedents.json` and shown
-  to the reviewer.
+  to the reviewer. A review whose model call failed for a reason that says nothing about the finding (a timeout, a
+  usage limit, an API 5xx error, a CLI process that ended without answering) is deferred, not lost: its evidence waits
+  in `peer-review-retries/` in the state directory, and it is asked again later in the pass and at the start of the
+  next one, up to three counted attempts (a usage limit waits for its reset without spending one). An invalid verdict
+  is not asked again.
 - **Filing in Satori** (`--satori-sync`). Only findings approved for publication are filed, as private Satori
-  executions: one per repository, revision and evidence, so a finding is never filed twice. They are confirmed as true
-  positives, and the repository's contact channels travel with them so that a person can tell the developers. Each
-  finding carries PySpector's own CVSS 4.0 vector, derived from what the proof showed: a network attack through the
-  application's route, privileges only when the sandbox user was needed, user interaction for the classes that act in
-  a victim's browser, and the class's impact narrowed to what was proven. An authorization or billing error stops the
-  remaining filings of the pass.
+  executions: one per repository, revision and evidence, so a finding is never filed twice. A finding is confirmed as
+  a true positive only once Satori has marked its issue EXPLOITABLE, and the repository's contact channels travel with
+  it so that a person can tell the developers. Each finding carries PySpector's own CVSS 4.0 vector, derived from what
+  the proof showed: a network attack through the application's route (a local one for an MCP tool reached only over
+  stdio), privileges only when the sandbox user was needed, user interaction for the classes that act in a victim's
+  browser, and the class's impact narrowed to what was proven.
+- **Filings survive interruptions.** Before the first call to Satori, a filing is recorded as pending with everything
+  needed to redo it (a payload in `satori-sync/` in the state directory). A pending filing is resumed at the start of
+  the next pass, every 60 seconds during a pass once its backoff has passed (5 minutes, doubling up to an hour), and
+  once more when the workers are done; after 5 counted failures it moves to a `failed` section, payload kept. A stop,
+  a refused account or a usage limit spends no attempt. When Satori refuses the account (HTTP 401, 402 or 403), no
+  further filing reaches Satori in that pass: the approved findings stay pending for the next one, the pass keeps
+  running, and the reason shows in the `satori.account_refused` event, in the summary's
+  `delivery.satori.account_refused` and on the dashboard. The summary's `delivery` section (also in the `run.end`
+  event) counts the filings synced, resumed, failed, skipped, given up and pending, and the review retries by outcome;
+  the events `online.deliveries` (what was pending when the pass started), `satori.sync` (a filing done outside a
+  repository's job) and `peer_review.retry` (a review asked again) follow them.
 - PySpector contacts no one and opens no issues or pull requests in the analyzed repositories.
 
 ### How PySpector improves itself
@@ -947,7 +1139,9 @@ Every proof teaches PySpector something it can reuse. What it learns is kept as 
 
 - **Exploit recipes** choose how to attack a kind of finding: which allowlisted request operators and which oracle.
   The routes and values always come from the project being verified.
-- **Fix recipes** choose one of the 16 fix operators, with typed parameters, for a kind of finding.
+- **Fix recipes** choose one of the 17 fix operators, with typed parameters, for a kind of finding. A fix recipe
+  learned from a fix that a model wrote may instead only name the kind of change it made: that one is a hint, never
+  executed ([below](#learning-from-fixes-a-model-wrote)).
 - **Detection recipes** add reviewed taint sources, sinks and sanitizers to the static analysis. One is proposed only
   when a proof shows that the scanner was missing one.
 
@@ -985,7 +1179,8 @@ the new code: a recipe can make PySpector faster or let it prove more, never mak
 **Learning online.** `pyspector online` turns each proof into recipe evidence; a single observation only makes
 guidance. Learning needs a writable corpus: `--corpus DIR`, `PYSPECTOR_CORPUS_DIR`, or the packaged corpus of a git
 checkout. From a pip installation or the release binary, recipes are used but nothing is learned. `--no-evolve` uses
-recipes without learning, and `--publish` (opt-in) commits and pushes the validated recipe files. The recipes learned
+recipes without learning, and `--publish` (opt-in) commits and pushes the validated recipe files, once [`pyspector
+evolve gate`](#learning-from-real-findings-pyspector-evolve) has promoted that exact corpus. The recipes learned
 this way ship with the package and the release binary; `--no-recipes` turns them off and `--corpus DIR` chooses
 another corpus.
 
@@ -999,13 +1194,38 @@ pyspector recipes stage|review|promote|publish ...   # the promotion workflow (p
 
 Automated publishing may only change the corpus manifest and the recipe files under `src/pyspector/corpus/`, only on
 the `satori` branch of satoridev01/PySpector, with a lease on the branch, a local lock and the attestation verified
-again.
+again, and only after the A/B gate on real findings promoted that exact corpus. A recipe change committed by hand does
+not go through the gate.
 
 **Measured, not assumed.** A benchmark of small fixture applications, vulnerable and safe, split into train and
 holdout, runs the same scan, verify and fix pipeline under five configurations with the same attempt budget: A, no
 recipes; B, exploit recipes only; C, fix recipes only; D, exploit and fix recipes; E, every kind, detection included.
 Every release must pass its holdout gate, which fails on a drop in static recall, a false-positive publication, a
 regression or no gain from the recipes.
+
+#### Learning from fixes a model wrote
+
+A fix that the AI fix lane wrote and proved (with the peer review on, only one the reviewer approved for its exact
+diff) is no longer lost:
+
+- *Replay.* The finding's id, its file, the SHA-256 of the file's bytes and the exact diff go to a private store:
+  `evolve/fix-examples/` in the online state directory, or `backfill/fix-examples/` in the benchmark directory for
+  `evolve backfill` (directories 0700, files 0600), never the corpus or the package. When the same finding is met
+  again on the same bytes, that diff is tried first, as strategy `replay`, and must pass the whole proof again; this
+  works even with the AI lanes off. A replay that fails is shown to the model as a rejected candidate, and a replayed
+  fix that the reviewer does not approve is forgotten. `--no-evolve` reads the store and saves nothing to it.
+- *Credit.* When the proven change is what an allowlisted operator writes on the same file (comments and formatting
+  aside), `fix.ai.recognized` names that operator, and the operator's fix recipe gets the credit.
+- *Guidance.* Otherwise the change becomes an anonymous fix recipe that names one of seven kinds of change seen in
+  proven model fixes: an argument list without a shell, the value quoted for the shell, a positional shell argument,
+  the resolved path confined to its base, bound query parameters, a destination allowlist, and a resolved address
+  check (the last two with redirects not followed). It holds no code and no parameters, and it stays guidance (or
+  quarantined): nothing can execute it. A change that no rule recognises teaches nothing.
+- *Examples.* The AI fix lane's prompt shows, as untrusted data, up to four matching guidance fix recipes and up to
+  three changes proven earlier in the run for the same family (eight examples at most).
+
+The anonymiser's leak check and the recipe review's private-term check ignore a private term that appears only inside
+a vocabulary word, such as a word of the code inside `resolved-path-confined-to-base`.
 
 ### Learning from real findings: `pyspector evolve`
 
@@ -1019,6 +1239,7 @@ you) under the git-ignored `corpus/regressions/satori/`. It needs the `satori-v2
 pyspector evolve manifest                          # build the benchmark from Satori
 pyspector evolve manifest --advisories-only        # only the findings of published advisories
 pyspector evolve audit --config A --config D       # scan, verify and fix every case without and with recipes
+pyspector evolve gate --corpus src/pyspector/corpus   # the A/B gate a recipe corpus must pass to be published
 pyspector evolve backfill                          # findings without a proven fix: replay, prove, peer-review
 pyspector evolve backfill --sync-fixes             # ... and attach each approved fix to its finding in Satori
 pyspector evolve repair --case case-0123456789ab   # let an agent repair a case the scanner misses
@@ -1027,10 +1248,27 @@ pyspector evolve repair --case case-0123456789ab   # let an agent repair a case 
 - **`audit`** replays each case at its pinned revision under the [configurations](#how-pyspector-improves-itself) you
   name. It asks no model and can be resumed. A configuration that loses a case the baseline (A) detects, verifies or
   fixes is not accepted.
+- **`gate`** decides whether a recipe corpus may be published, with JSSpector's acceptance and decision rules. Every
+  positive case of the benchmark, and as negative cases every finding the peer review rejected as a false positive,
+  runs twice: without recipes (A) and with the corpus's stable exploit and fix recipes (D), with the same attempt
+  budget and no model. The corpus is promoted only if no configuration publishes a false positive, attaches a fix
+  claimed proven without its whole proof or breaks a benign control, if D loses no case that A detects, verifies or
+  fixes, and if D verifies more exploits or proves more fixes than A. The outcome is `promote` (exit code 0), `held`
+  (safe, but no gain: exit code 2) or `failed` (exit code 1), recorded privately as `<benchmark>/gate/<corpus
+  sha256>.json`. `--dir` names the benchmark directory, `--corpus` the corpus to gate (default: the packaged one),
+  and `--limit N` keeps at most N positive and N negative cases. Results are reused when the gate runs again on the
+  same corpus, scanner and budget. The gate needs the benchmark, its checkouts and Docker, so it runs where the
+  benchmark lives, never in the release workflow. `pyspector recipes publish` (which gains `--bench-dir`) and
+  `pyspector online --publish` refuse to push recipes without a promoting record for that exact corpus over the
+  current benchmark, naming why: `gate-missing`, `gate-invalid`, `gate-stale` or `gate-not-passed`. There is no
+  override. An online pass changes the corpus it would publish, so its publish is refused until the gate ran on that
+  corpus; the attestation it built is kept in `<state-dir>/publish/attestation.json`, and the summary says how to
+  publish it with `recipes publish` once the gate promotes the corpus.
 - **`backfill`** replays the findings that were filed without a proven fix, with AI fix candidates allowed (each one
   still proven), and has a proven fix peer-reviewed. Only with `--sync-fixes` is an approved fix attached to the
   existing finding in Satori, after Satori checks the verified exploit, the proven diff and a verdict approving that
-  exact diff. A case already updated is not replayed.
+  exact diff. A case already updated is not replayed. An approved fix that a model wrote is kept in the backfill's
+  [private replay store](#learning-from-fixes-a-model-wrote) and tried first the next time.
 - **`repair`** handles a real finding the current scanner does not report or cannot reproduce. A Claude agent
   (Claude Code with Read, Edit, Write, Grep and Glob, and no shell) edits a git worktree of your checkout, while the
   case's own checkout is read-only. It may change only the scanner (`src/pyspector/_rust_core/src/`,
@@ -1044,8 +1282,11 @@ pyspector evolve repair --case case-0123456789ab   # let an agent repair a case 
 
 ### What else the scanner gained
 
-- Rules for NoSQL injection (`NOSQL001`), ReDoS (`REDOS001`), XXE (`XXE002`) and Zip Slip (`ZIPSLIP002`), and new
-  taint sinks.
+- Rules for NoSQL injection (`NOSQL001`), ReDoS (`REDOS001`), XXE (`XXE002`), Zip Slip (`ZIPSLIP002`), CORS grants
+  with credentials (`CORS001`), uploads served back as pages (`UPLOAD001`) and mass assignment (`MASS_ASSIGN001`),
+  and new taint sinks ([the last three](#cors-uploads-and-mass-assignment)).
+- New sources: the arguments of MCP tools (kind `mcp`) and the data of Socket.IO events (kind `socket-event`)
+  ([beyond HTTP routes](#beyond-http-routes-mcp-tools-and-socketio-events)).
 - A semantic layer in the Rust engine that adds the source-to-sink path and the route and authentication of each
   finding.
 - A rule catalog that records which rules a request can exploit, with a coverage check.
@@ -1062,8 +1303,40 @@ jq -r '.issues[] | select(.exploitation.outcome == "verified") | "\(.finding_id)
 jq -r '.issues[] | select(.fix.outcome == "proven") | .fix.diff' scan.json > proven-fixes.diff
 ```
 
-`scan` exits with code 3 when the verification infrastructure failed (for example, Docker is unavailable): that is
-not a security result. With `-f sarif`, each result carries its verification and fix in `properties.pyspector`.
+With `-f sarif`, each result carries its verification and fix in `properties.pyspector`.
+
+**Failing the job: `--fail-on`.** With `--fail-on SEVERITY` (`LOW`, `MEDIUM`, `HIGH` or `CRITICAL`), as in JSSpector,
+the exit code also depends on the findings. The report is still produced:
+
+| exit code | without `--fail-on` | with `--fail-on SEVERITY` |
+|---|---|---|
+| `0` | every other case: findings, unreadable files and scan errors do not change the exit code | the analysis is complete and no reported finding is at or above SEVERITY |
+| `1` | the repository of `--url` could not be cloned | a reported finding (after `--severity` and the baseline) is at or above SEVERITY |
+| `2` | wrong usage: an unknown option or value, or an option without the one it needs | the same |
+| `3` | the verification infrastructure failed (for example, Docker is unavailable) | the analysis is incomplete: a file could not be read or parsed, or the `--url` clone, the scan engine, the report write or the verification infrastructure failed; 3 wins over 1 |
+
+Code 3 is never a security result. With `--fail-on`, `--allow-incomplete` accepts files that could not be read or
+parsed instead of exiting with 3. `--fail-on` counts every reported finding, verified or not: like JSSpector,
+PySpector has no mode that fails only on verified findings.
+
+**Pre-commit.** This branch's `.pre-commit-hooks.yaml` has two hooks. Both run `pyspector scan .` at the root of your
+repository on every commit, so they scan the whole project, not only the files of the commit:
+
+| hook | runs | blocks the commit |
+|---|---|---|
+| `pyspector` | `pyspector scan .` | never: it only reports |
+| `pyspector-fail-on-high` | `pyspector scan . --fail-on HIGH` | on a HIGH or CRITICAL finding, or when the analysis is incomplete |
+
+```yaml
+repos:
+  - repo: https://github.com/satoridev01/PySpector
+    rev: SATORI_REVISION        # a commit or release tag of the satori branch
+    hooks:
+      - id: pyspector-fail-on-high
+```
+
+The `pyspector` hook with `args: [--fail-on, HIGH]` does the same. `git commit --no-verify` skips the hooks for one
+commit.
 
 ### Releases
 
@@ -1081,31 +1354,42 @@ to verify.
   the project's own tests run only in the sandbox: Docker, or an environment you declared disposable. The `local`
   runtime is not isolated from the host's files or network, and with `--runtime auto` PySpector falls back to it when
   Docker is unreachable and the environment counts as disposable (for example, inside a CI job container).
+- **Trees PySpector does not own.** A `scan --url` clone (the wizard's too) and an online run's checkout are scanned
+  as trees PySpector does not own: their `.pyspector_baseline.json` is not read, since it could hide their own
+  findings, and the AST cache lives in a new private temporary directory (mode 0700) outside the tree, removed when the
+  scan ends. The scan writes nothing into such a tree, so a cache or a symlink that the tree ships can neither feed
+  the scan nor redirect its writes. A scan of your own directory keeps its baseline and its cache in it, as before.
 - **Docker.** Containers and networks are named `pyspector-*` and removed after each run; project images are kept as a
-  cache, and `pyspector online` removes the ones older than an hour.
+  cache, and `pyspector online` removes the ones older than an hour. The BuildKit cache is only measured, never
+  pruned: its records carry no labels, so a prune could not be limited to PySpector's own.
 - **Network.** In Docker, the application runs on an internal network without internet access; requests to it come
-  from an oracle container on the same network, never from the host. Beyond that, a run talks to package registries
-  and image registries (building the images), to GitHub (discovery, contact channels, clones) and, when enabled, to
-  the model endpoint, to Satori (filing) and to Satori's callback service, which gives out-of-band proofs a public
-  host name when the run files in Satori (or when `PYSPECTOR_VERIFY_CALLBACK_URL` names one).
+  from an oracle container on the same network, never from the host. On that network the oracle also answers to
+  `rebind.callback.satori.ci`, a name that only the network's own DNS resolves, for the SSRF fix proof; nothing leaves
+  the internal network. Beyond that, a run talks to package registries and image registries (building the images), to
+  GitHub (discovery, contact channels, clones) and, when enabled, to the model endpoint, to Satori (filing) and to
+  Satori's callback service, which gives out-of-band proofs a public host name when the run files in Satori (or when
+  `PYSPECTOR_VERIFY_CALLBACK_URL` names one).
 - **Privacy.** Repository names, paths, routes, payloads, credentials, responses and canaries are private run evidence
   in the state directory. Recipes carry vocabulary tokens only, checked by a privacy lint and an anonymiser leak check.
 - **Models propose, evidence decides.** Payloads, oracles, controls and verdicts are built by the engine, never by a
   model. What a model proposes is checked against what the static analysis found (routes, input placements,
-  allowlisted operators) and must pass the same proof, and PySpector, not the model, writes the evidence. The peer
-  reviewer can approve, hold or reject, never verify. `--local-only`, or the three `--no-ai-exploit`, `--no-ai-fix`
-  and `--no-peer-review` flags, keep a run free of models.
+  allowlisted operators) and must pass the same proof, and PySpector, not the model, writes the evidence. The fix
+  examples a model is shown are marked in its prompt as untrusted data, and a replayed fix must pass the whole proof
+  again. The peer reviewer can approve, hold or reject, never verify. `--local-only`, or the three `--no-ai-exploit`,
+  `--no-ai-fix` and `--no-peer-review` flags, keep a run free of models.
 - **What can change PySpector itself.** Recipes only choose and parameterize allowlisted operators; they cannot add
-  code. `--publish` pushes only validated recipe files. `evolve repair` is the one path where a model edits code: only
-  the scanner's rules, engine and tests, behind the gates described above, as a commit you can review, and pushed only
-  with `--push`.
+  code, and a fix recipe that only names a kind of change is never executed. `--publish` pushes only validated recipe
+  files, and only after `pyspector evolve gate` promoted that exact corpus. `evolve repair` is the one path where a
+  model edits code: only the scanner's rules, engine and tests, behind the gates described above, as a commit you can
+  review, and pushed only with `--push`.
 
 ### Reference
 
-**Prerequisites by feature.** Verification: Docker (or a disposable environment for `--runtime local`; XSS checks
-there need the `.[browser]` extra, Playwright). AI lanes, peer review and `evolve repair`: the `claude` command.
-`pyspector online`: a GitHub token. Filing in Satori and `pyspector evolve manifest|backfill`: the `satori-v2` command
-and a Satori profile (`--satori-profile` or `SATORI_PROFILE`).
+**Prerequisites by feature.** Verification: Docker (or a disposable environment for `--runtime local`; XSS and
+served-upload checks there need the `.[browser]` extra, Playwright). AI lanes, peer review and `evolve repair`: the
+`claude` command. `pyspector online`: a GitHub token. Filing in Satori and `pyspector evolve manifest|backfill`: the
+`satori-v2` command and a Satori profile (`--satori-profile` or `SATORI_PROFILE`). `pyspector evolve gate`: the
+benchmark (`evolve manifest`), its checkouts and Docker.
 
 **Environment variables.**
 
@@ -1114,8 +1398,9 @@ and a Satori profile (`--satori-profile` or `SATORI_PROFILE`).
 | `PYSPECTOR_DISPOSABLE=1` | declares the environment disposable, allowing `--runtime local` |
 | `PYSPECTOR_VERIFY_PROGRESS=1` | streams verification events to stderr |
 | `PYSPECTOR_VERIFY_BUILD_TIMEOUT`, `PYSPECTOR_VERIFY_START_TIMEOUT`, `PYSPECTOR_VERIFY_REQUEST_TIMEOUT` | image build (600 s), application start (90 s) and request (20 s) timeouts, which have no `scan` option |
+| `PYSPECTOR_VERIFY_CANDIDATE_HARD_TIMEOUT` | the default of `--verify-candidate-hard-timeout` (180 s) |
 | `PYSPECTOR_CORPUS_DIR` | the recipe corpus to use (and learn into) instead of the packaged one |
-| `PYSPECTOR_XSS_BROWSER=off` | skips the headless-browser checks of XSS |
+| `PYSPECTOR_XSS_BROWSER=off` | turns off the host's headless browser, which checks XSS and uploads served back as pages under `--runtime local` (those checks then end `inconclusive`); in Docker they use a browser container on the sandbox network |
 | `PYSPECTOR_VERIFY_CALLBACK_URL` | a callback host registered beforehand, for out-of-band proofs outside online runs |
 | `PYSPECTOR_ATTEST_KEY`, `PYSPECTOR_ATTEST_KEY_FILE` | HMAC key that signs recipe review attestations |
 | `GITHUB_TOKEN`, `GH_TOKEN` | GitHub token of `pyspector online` |
