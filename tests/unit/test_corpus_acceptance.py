@@ -125,13 +125,19 @@ def test_recipes_only_use_allowlisted_operators_and_typed_parameters(packaged):
 # the corpus and the benchmark's derivation record
 # --------------------------------------------------------------------------------------------
 
-def test_every_recipe_is_recorded_as_derived_from_train_repositories_only(packaged):
+def test_no_recipe_is_recorded_as_derived_from_a_holdout_repository_of_the_benchmark(packaged):
+    """The seeded recipes record the benchmark repositories they came from, all of them train.  A recipe
+    learned by ``pyspector online`` came from repositories outside the benchmark: its derivation stays in
+    the run's private manifest, and its holdout evidence is the run's own (checked for stable recipes by
+    test_stable_recipes_carry_the_full_evidence_of_every_gate)."""
     bench = load_benchmark(default_benchmark_path())
     train = {r.repository_token for r in bench.by_partition("train")}
-    for item in all_recipes(packaged):
-        tokens = bench.manifest.derived_from.get(item.id)
-        assert tokens, "recipe %s has no recorded derivation in the benchmark manifest" % item.id
-        assert set(tokens) <= train, "recipe %s was derived from a holdout repository" % item.id
+    recorded = {item.id: bench.manifest.derived_from[item.id] for item in all_recipes(packaged)
+                if item.id in bench.manifest.derived_from}
+    assert recorded, "the seeded recipes record their derivation in the benchmark manifest"
+    for rid, tokens in recorded.items():
+        assert tokens, "recipe %s has an empty derivation in the benchmark manifest" % rid
+        assert set(tokens) <= train, "recipe %s was derived from a holdout repository" % rid
     assert regressions.check_leakage(bench.manifest, {}) == []
 
 
@@ -199,5 +205,9 @@ def test_the_default_recipe_book_feeds_the_verification_engine_without_crashing(
         assert hint.maturity == "stable"
         if "select-oracle-family" in hint.operators:
             assert hint.params["select-oracle-family"]["family"]                     # the operator carries its parameter
-    # a finding of another class gets no exploit hint, and the fix candidates are only the matching class
-    assert book.exploit_hints(descriptor(family="ssrf", sink_family="http-client"), "flask") == []
+    # a finding only gets the exploit recipes of its own class
+    classes = {i.id: i.recipe["applicability"]["class"] for i in exploit}
+    assert all(classes[h.recipe_id] == "command-injection" for h in raw)
+    ssrf = book.exploit_hints(descriptor(family="ssrf", sink_family="http-client"), "flask")
+    assert all(classes[h.recipe_id] == "ssrf" for h in ssrf)
+    assert not {h.recipe_id for h in ssrf} & {h.recipe_id for h in raw}
