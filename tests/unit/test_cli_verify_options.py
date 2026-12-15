@@ -22,9 +22,10 @@ def captured(monkeypatch):
     calls = []
 
     def fake_execute(scan_path, config_path, output_file, report_format, severity_level, ai_scan,
-                     supply_chain_scan=False, syntax_warnings=False, show_stats=False, debug=False, verify_cfg=None):
+                     supply_chain_scan=False, syntax_warnings=False, show_stats=False, debug=False, verify_cfg=None,
+                     **gate):
         calls.append({"scan_path": scan_path, "report_format": report_format, "severity": severity_level,
-                      "verify_cfg": verify_cfg})
+                      "verify_cfg": verify_cfg, **gate})
         return None
 
     monkeypatch.setattr(cli_module, "_execute_scan", fake_execute)

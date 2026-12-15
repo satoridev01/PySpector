@@ -7,3 +7,12 @@
   pass_filenames: false
   always_run: true
   additional_dependencies: ['pyspector']
+- id: pyspector-fail-on-high
+  name: PySpector (fail on HIGH or CRITICAL)
+  description: Blocks the commit when PySpector reports a HIGH or CRITICAL finding, or cannot complete the analysis
+  entry: pyspector scan . --fail-on HIGH
+  language: python
+  types: [python]
+  pass_filenames: false
+  always_run: true
+  additional_dependencies: ['pyspector']

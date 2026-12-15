@@ -581,6 +581,11 @@ _VERIFY_ONLY_OPTIONS = (
 )
 #: Exit code when the verification infrastructure itself failed (the report is still emitted).
 EXIT_VERIFY_INFRASTRUCTURE = 3
+#: Exit codes of ``--fail-on`` (JSSpector's): 1 when a reported finding is at or above the threshold, and 3 - the
+#: same code as above, not a security result either - when the analysis is incomplete.
+EXIT_FINDINGS = 1
+EXIT_INCOMPLETE = EXIT_VERIFY_INFRASTRUCTURE
+_SEVERITY_RANK: Dict[str, int] = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
 
 class _MemoryType(click.ParamType):
@@ -653,7 +658,7 @@ def _build_verify_config(
     corpus_dir: Optional[Path], allow_incomplete: bool, events_file: Optional[Path],
     docker_cpus: Optional[float], docker_memory: Optional[int], pids_limit: Optional[int],
     ai_exploit: bool = False, ai_model: Optional[str] = None, ai_rescue_model: Optional[str] = None,
-    ai_fix: bool = False,
+    ai_fix: bool = False, fail_on: Optional[str] = None,
 ) -> _VerifyConfig:
     """Validate the option combination and build the verification options (raises ``click.UsageError``)."""
     if fix and not verify_mode:
@@ -668,13 +673,15 @@ def _build_verify_config(
     if not verify_mode:
         given = {
             "runtime": runtime, "local": local or None, "verify_timeout": verify_timeout,
-            "max_attempts": max_attempts, "allow_incomplete": allow_incomplete or None,
+            "max_attempts": max_attempts, "allow_incomplete": (allow_incomplete and not fail_on) or None,
             "events_file": events_file, "docker_cpus": docker_cpus, "docker_memory": docker_memory,
             "pids_limit": pids_limit, "ai_exploit": ai_exploit or None, "ai_model": ai_model,
             "ai_rescue_model": ai_rescue_model, "ai_fix": ai_fix or None,
         }
         for key, flag in _VERIFY_ONLY_OPTIONS:
             if given.get(key) is not None:
+                if key == "allow_incomplete":       # with --fail-on it also accepts files that cannot be parsed
+                    raise click.UsageError("--allow-incomplete only applies together with --verify or --fail-on.")
                 raise click.UsageError("%s only applies together with --verify." % flag)
         return _VerifyConfig(fix=False, use_recipes=use_recipes, corpus_dir=corpus_dir)
     from .verify.options import VerifyOptions, VerifyOptionsError
@@ -794,7 +801,15 @@ def _build_verify_config(
               type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path), default=None,
               help="Recipe corpus directory to use instead of the packaged one.")
 @click.option('--allow-incomplete', 'allow_incomplete', is_flag=True, default=False,
-              help="Keep verifying when a planned sink cannot be instrumented.")
+              help="Keep verifying when a planned sink cannot be instrumented. With --fail-on, files that could "
+                   "not be read or parsed do not make the scan exit with code 3.")
+@click.option('--fail-on', 'fail_on', default=None, metavar='SEVERITY',
+              type=click.Choice(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'], case_sensitive=False),
+              help="Exit with code 1 when a reported finding (after --severity and the baseline) is at or above "
+                   "SEVERITY (LOW, MEDIUM, HIGH or CRITICAL), and with code 3 when the analysis is incomplete: a "
+                   "file could not be read or parsed (see --allow-incomplete), or the clone, the scan engine, the "
+                   "report or the verification infrastructure failed. Without it, findings do not change the exit "
+                   "code.")
 @click.option('--events-file', 'events_file', type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Append structured JSONL timing/attribution events of the verification to this file "
                    "(PYSPECTOR_VERIFY_PROGRESS=1 streams them to stderr).")
@@ -851,14 +866,17 @@ def run_scan_command(
     ai_model:         Optional[str] = None,
     ai_rescue_model:  Optional[str] = None,
     ai_fix:           bool = False,
+    fail_on:          Optional[str] = None,
 ):
     """The main scan command with stats support."""
 
     verify_cfg = _build_verify_config(
         verify_mode.lower() if verify_mode else None, fix, runtime, local, verify_timeout, max_attempts,
         use_recipes, corpus_dir, allow_incomplete, events_file, docker_cpus, docker_memory, pids_limit,
-        ai_exploit, ai_model, ai_rescue_model, ai_fix,
+        ai_exploit, ai_model, ai_rescue_model, ai_fix, fail_on=fail_on,
     )
+    # with --fail-on, 1 means findings only: a repository that cannot be cloned is not a security result either
+    clone_failed = EXIT_INCOMPLETE if fail_on else 1
     exit_code = 0
 
 
@@ -945,7 +963,7 @@ def run_scan_command(
                     report_format, severity_level, ai_scan,
                     supply_chain,
                     syntax_warnings, show_stats, debug,
-                    verify_cfg=verify_cfg,
+                    verify_cfg=verify_cfg, fail_on=fail_on, allow_incomplete=allow_incomplete,
                 ) or 0
             except subprocess.CalledProcessError as e:
                 click.echo(
@@ -953,7 +971,7 @@ def run_scan_command(
                         f"Error: Failed to clone repository.\n{e.stderr}", fg="red"
                     )
                 )
-                sys.exit(1)
+                sys.exit(clone_failed)
             except FileNotFoundError:
                 click.echo(
                     click.style(
@@ -962,14 +980,14 @@ def run_scan_command(
                         fg="red",
                     )
                 )
-                sys.exit(1)
+                sys.exit(clone_failed)
     else:
         exit_code = _execute_scan(
             path, config_path, output_file,
             report_format, severity_level, ai_scan,
             supply_chain,
             syntax_warnings, show_stats, debug,
-            verify_cfg=verify_cfg,
+            verify_cfg=verify_cfg, fail_on=fail_on, allow_incomplete=allow_incomplete,
         ) or 0
 
     if exit_code:
@@ -988,11 +1006,14 @@ def _execute_scan(
     show_stats:        bool   = False,
     debug:             bool   = False,
     verify_cfg:        Optional[_VerifyConfig] = None,
+    fail_on:           Optional[str] = None,
+    allow_incomplete:  bool   = False,
 ) -> Optional[int]:
     """
     Core scan orchestrator.  Returns a process exit code (0, or ``EXIT_VERIFY_INFRASTRUCTURE`` when the
     verification infrastructure failed; the report is emitted either way) or ``None`` after an error
-    that was already reported.
+    that was already reported.  With *fail_on* (``--fail-on``) the code also gates on the findings: see
+    ``_fail_on_exit_code``; an error that stopped the scan then returns ``EXIT_INCOMPLETE`` instead of ``None``.
 
     When *show_stats* is True a StatsCollector is attached to the run.
     It samples resource usage in a background thread, records per-phase
@@ -1136,7 +1157,7 @@ def _execute_scan(
         )
         if stats:
             stats.stop()
-        return
+        return EXIT_INCOMPLETE if fail_on else None
     except RuntimeError as e:
         click.echo(
             click.style(
@@ -1148,7 +1169,7 @@ def _execute_scan(
         )
         if stats:
             stats.stop()
-        return
+        return EXIT_INCOMPLETE if fail_on else None
     except Exception as e:
         click.echo(
             click.style(
@@ -1158,7 +1179,7 @@ def _execute_scan(
         )
         if stats:
             stats.stop()
-        return
+        return EXIT_INCOMPLETE if fail_on else None
 
     # Record raw issues before any filtering
     if stats:
@@ -1224,6 +1245,8 @@ def _execute_scan(
             _dbg(debug, f"\n[+] Report saved to '{output_file}'")
         except IOError as e:
             click.echo(click.style(f"Error writing to output file: {e}", fg="red"))
+            if fail_on:
+                exit_code = exit_code or EXIT_INCOMPLETE     # no report to act on: not a security result
     else:
         _write_stdout(output)
 
@@ -1246,9 +1269,35 @@ def _execute_scan(
         click.echo("\n")
         click.echo(stats.render_table())
 
+    if fail_on:
+        exit_code = _fail_on_exit_code(
+            exit_code, final_issues, fail_on, ast_stats_meta.get('errors', 0), allow_incomplete,
+        )
     sys.stdout.flush()
     sys.stderr.flush()
     return exit_code
+
+
+def _fail_on_exit_code(exit_code: int, issues: List, fail_on: str, unreadable: int, allow_incomplete: bool) -> int:
+    """The exit code of ``scan --fail-on`` (JSSpector's semantics): ``EXIT_INCOMPLETE`` when the analysis is
+    incomplete - ``exit_code`` already says so (the verification infrastructure failed), or *unreadable* files
+    could not be read or parsed and --allow-incomplete was not given - else ``EXIT_FINDINGS`` when a reported
+    finding is at or above *fail_on*, else 0."""
+    if exit_code:
+        return exit_code
+    if unreadable and not allow_incomplete:
+        click.echo(click.style(
+            f"Error: analysis incomplete: {unreadable} file{'s' if unreadable != 1 else ''} could not be read or "
+            "parsed (named above); pass --allow-incomplete to accept that.", fg="red"), err=True)
+        return EXIT_INCOMPLETE
+    threshold = _SEVERITY_RANK[fail_on.upper()]
+    failing = sum(1 for issue in issues
+                  if _SEVERITY_RANK[str(issue.severity).split('.')[-1].upper()] >= threshold)
+    if failing:
+        click.echo(f"[!] --fail-on {fail_on}: {failing} finding{'s' if failing != 1 else ''} at or above "
+                   f"{fail_on}.", err=True)
+        return EXIT_FINDINGS
+    return 0
 
 
 def _run_verification(scan_path: Path, issues: List, descriptors: List, verify_cfg: _VerifyConfig,
