@@ -188,16 +188,24 @@ class RepoQueue:
         return inserted
 
     # ------------------------------------------------------------ leasing
-    def lease(self, n: int, owner: str, ttl: float) -> List[RepoRow]:
-        """Atomically take up to ``n`` ready rows (oldest id first) for ``owner`` for ``ttl`` seconds."""
+    def lease(self, n: int, owner: str, ttl: float, *, prefer_max_size_kb: Optional[int] = None) -> List[RepoRow]:
+        """Atomically take up to ``n`` ready rows (oldest id first) for ``owner`` for ``ttl`` seconds.  With
+        ``prefer_max_size_kb``, the ready rows of a known size of at most that many KiB come first (a size of 0 is
+        unknown); the others are taken only when none of those is ready."""
         if n <= 0:
             return []
         now = self.clock()
         with self._tx() as conn:
             self._requeue_expired(conn, now)
-            rows = conn.execute(
-                "SELECT id FROM repos WHERE status='pending' AND next_attempt_at<=? ORDER BY id LIMIT ?",
-                (now, n)).fetchall()
+            rows = []
+            if prefer_max_size_kb is not None:
+                rows = conn.execute(
+                    "SELECT id FROM repos WHERE status='pending' AND next_attempt_at<=? AND size_kb BETWEEN 1 AND ?"
+                    " ORDER BY id LIMIT ?", (now, int(prefer_max_size_kb), n)).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    "SELECT id FROM repos WHERE status='pending' AND next_attempt_at<=? ORDER BY id LIMIT ?",
+                    (now, n)).fetchall()
             ids = [r[0] for r in rows]
             for i in ids:
                 conn.execute("UPDATE repos SET status='leased', lease_owner=?, lease_until=?, attempts=attempts+1,"

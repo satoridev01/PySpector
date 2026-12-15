@@ -83,7 +83,7 @@ from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
 from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
-from pyspector.online.network_health import SLOW_CLONE_PHASE, CloneHealth
+from pyspector.online.network_health import DEGRADED_LEASE_MAX_KB, SLOW_CLONE_PHASE, CloneHealth
 from pyspector.online.governor import (DISK_WAIT_PHASE, DiskFloor, Governor, UsageReader, VerificationControl,
                                        buildkit_cache_usage, governed_ceiling)
 from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan, docker_root_dir, free_disk_gib
@@ -928,7 +928,10 @@ class OnlineController:
                 if not pool.acquire(True, self.poll_s):
                     continue
                 try:
-                    rows = queue.lease(1, owner, ttl)
+                    # a degraded network clones small repositories first: a large one would hold a clone slot and
+                    # run out of time
+                    rows = queue.lease(1, owner, ttl, prefer_max_size_kb=(
+                        DEGRADED_LEASE_MAX_KB if self._clone_health.degraded() else None))
                     if not rows:
                         if queue.stats()["remaining"] == 0 and not self._discovering.is_set():
                             return

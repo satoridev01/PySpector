@@ -210,6 +210,38 @@ def test_the_queue_reopens_only_the_repositories_whose_last_error_starts_with_th
     assert q.reopen_failed() == 1 and q.stats()["failed"] == 0
 
 
+def test_a_degraded_network_leases_small_repositories_first_and_the_others_when_none_is_ready(plain):
+    q = RepoQueue(plain / "sized.sqlite", clock=Clock())
+    sizes = {"o/unknown": 0, "o/large": 25000, "o/small": 300, "o/medium": 4000, "o/tiny": 80}
+    q.enqueue_many([{"full_name": n, "url": "https://example.invalid/" + n, "size_kb": k} for n, k in sizes.items()])
+    taken = [q.lease(1, "w", 60, prefer_max_size_kb=NH.DEGRADED_LEASE_MAX_KB)[0].full_name for _ in range(5)]
+    assert taken == ["o/small", "o/tiny", "o/unknown", "o/large", "o/medium"]   # then the oldest, as before
+    q2 = RepoQueue(plain / "plain.sqlite", clock=Clock())
+    q2.enqueue_many([{"full_name": n, "url": "https://example.invalid/" + n, "size_kb": k} for n, k in sizes.items()])
+    assert [q2.lease(1, "w", 60)[0].full_name for _ in range(2)] == ["o/unknown", "o/large"]   # no preference
+
+
+def test_workers_prefer_small_repositories_once_the_network_is_degraded(plain, monkeypatch):
+    from pyspector.online import controller as ctl
+
+    asked = []
+    original = ctl.RepoQueue.lease
+
+    def recording(self, n, owner, ttl, **kw):
+        asked.append(kw.get("prefer_max_size_kb"))
+        return original(self, n, owner, ttl, **kw)
+    monkeypatch.setattr(ctl.RepoQueue, "lease", recording)
+    repos = make_repos(plain, 7)
+
+    def fn(r, ctx):
+        ctx.clone_health.record(timed_out=True)
+        return done(r)
+    controller(options(plain, repos, concurrency=1), Job(fn)).run()
+    leases = [a for a in asked]
+    assert leases[:5] == [None] * 5                           # healthy until the fifth clone timed out
+    assert leases[5:] and set(leases[5:]) == {NH.DEGRADED_LEASE_MAX_KB}
+
+
 # ---- what the summary and the dashboard say -----------------------------------------------------------------------------
 
 def test_the_summary_says_whether_the_network_was_degraded():

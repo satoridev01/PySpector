@@ -27,6 +27,11 @@ NETWORK_RETRY_S = 900.0
 #: timed-out clone keeps nothing of what it received, and its retry starts again from zero.  At that rate this is
 #: enough for a shallow clone of the largest repository an online run takes (``--max-size-kb``, 30 MB by default).
 DEGRADED_CLONE_TIMEOUT_S = 600.0
+#: While the network is degraded, workers take the repositories GitHub sizes at this many KiB or less first (and
+#: the others only when none of those is ready).  On a degraded link the clones of 5 to 30 MB repositories held the
+#: run's clone slots until they ran out of even 600 seconds, while 57% of the pending queue was 1 MB or less: a
+#: small repository finishes on that link, a large one does not.
+DEGRADED_LEASE_MAX_KB = 1000
 #: The job phase of a clone given :data:`DEGRADED_CLONE_TIMEOUT_S` (the controller does not count it against the
 #: repository's own time, as it does not count the wait for disk).
 SLOW_CLONE_PHASE = "clone (slow network)"
