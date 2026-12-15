@@ -20,6 +20,12 @@ CLONE_WINDOW_S = 600.0
 DEGRADED_MIN_TIMEOUTS = 5
 #: ... and they are at least this share of them.
 DEGRADED_TIMEOUT_SHARE = 0.10
+#: Once degraded, the network is healthy again only when the timeouts of the window fall under this share of its
+#: clones (or there are none).  While it is degraded small repositories go first, and they finish even on a lossy
+#: link: with a single threshold the verdict healed at 30 timeouts out of 337 clones (8.9%) under 20% packet loss,
+#: large repositories were taken again and ran out of their time, spending their attempts.  Outside network trouble
+#: at most 4% of the clones of any ten minutes timed out, so the run does not enter the degraded state on its own.
+HEALED_TIMEOUT_SHARE = 0.02
 #: A clone that timed out while the network is degraded is retried after this wait, its attempt not spent.
 NETWORK_RETRY_S = 900.0
 #: While the network is degraded a clone gets this long instead of the clone phase's own timeout.  On a degraded link
@@ -44,15 +50,18 @@ class CloneHealth:
     repository that no longer exists, are left out: the network answered them).  A clone that succeeded only because
     the degraded network gave it more time counts as timed out: under the clone phase's own timeout it would have
     run out, so the verdict holds while the link is slow instead of flipping back as soon as longer clones succeed.
-    Each change of the verdict is reported once through ``on_change``.  Thread-safe: every job of the pass shares
-    one."""
+    The verdict enters the degraded state at :data:`DEGRADED_TIMEOUT_SHARE` and leaves it only under
+    :data:`HEALED_TIMEOUT_SHARE`.  Each change of the verdict is reported once through ``on_change``.  Thread-safe:
+    every job of the pass shares one."""
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic, window_s: float = CLONE_WINDOW_S,
                  min_timeouts: int = DEGRADED_MIN_TIMEOUTS, share: float = DEGRADED_TIMEOUT_SHARE,
+                 heal_share: float = HEALED_TIMEOUT_SHARE,
                  on_change: Optional[Callable[[Dict[str, Any]], None]] = None) -> None:
         self.window_s = float(window_s)
         self.min_timeouts = int(min_timeouts)
         self.share = float(share)
+        self.heal_share = float(heal_share)
         self.on_change = on_change
         self._clock = clock
         self._lock = threading.Lock()
@@ -98,7 +107,11 @@ class CloneHealth:
 
     def _update(self, now: float) -> Optional[Dict[str, Any]]:
         clones, timeouts = self._window(now)
-        degraded = timeouts >= self.min_timeouts and timeouts >= self.share * clones
+        if self._degraded:
+            # healed only once the window is clearly healthy (see HEALED_TIMEOUT_SHARE)
+            degraded = timeouts > 0 and timeouts >= self.heal_share * clones
+        else:
+            degraded = timeouts >= self.min_timeouts and timeouts >= self.share * clones
         if degraded == self._degraded:
             return None
         self._degraded = degraded

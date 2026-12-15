@@ -74,6 +74,34 @@ def test_the_verdict_follows_the_window_and_heals_when_old_timeouts_leave_it():
     assert summary["degraded_s"] == pytest.approx(NH.CLONE_WINDOW_S + 1)
 
 
+def test_once_degraded_the_verdict_heals_only_when_the_window_is_clearly_healthy():
+    clock = Clock()
+    h, changes = health(clock)
+    for _ in range(5):
+        h.record(timed_out=True)
+    assert h.degraded()
+    for _ in range(25):                                      # small repositories finish even on a lossy link,
+        for _ in range(12):                                  # with a timeout now and then
+            h.record(timed_out=False)
+        h.record(timed_out=True)
+    for _ in range(7):
+        h.record(timed_out=False)
+    assert h.to_dict()["window"] == {"clones": 337, "timeouts": 30, "seconds": NH.CLONE_WINDOW_S}
+    assert h.degraded()                                      # 8.9%: under the 10% that entered, above the 2% that heals
+    clock.now += NH.CLONE_WINDOW_S + 1                       # a later window: 1 timeout in 101 clones
+    for _ in range(100):
+        h.record(timed_out=False)
+    assert h.record(timed_out=True) is False
+    assert [c["degraded"] for c in changes] == [True, False]
+    # healthy again, it takes the 10% to enter once more: 10 of 110 clones (9.1%) do not, 12 of 112 (10.7%) do
+    for _ in range(9):
+        h.record(timed_out=True)
+    assert not h.degraded()
+    for _ in range(2):
+        h.record(timed_out=True)
+    assert h.degraded() and [c["degraded"] for c in changes] == [True, False, True]
+
+
 # ---- process_repo -----------------------------------------------------------------------------------------------------
 
 def timing_out(url, dest, **kw):
