@@ -226,6 +226,31 @@ def test_a_running_command_is_registered_and_terminating_kills_its_whole_group(t
     assert gh._LIVE_COMMANDS == {} and gh.terminate_live_commands() == 0
 
 
+@pytest.mark.parametrize("stderr,kind", [
+    ("remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found", "not_found"),
+    ("remote: Repository 'o/r' is disabled.\nremote: Please ask the owner to check their account.\n"
+     "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 403", "not_found"),
+    ("error: cannot stat '# A title that someone committed as a file name ...': File name too long\n"
+     "fatal: unable to checkout working tree\nwarning: Clone succeeded, but checkout failed.", "name_too_long"),
+    ("error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL (err 8)\n"
+     "error: 19 bytes of body are still expected\nfetch-pack: unexpected disconnect while reading sideband packet",
+     "network"),
+    ("fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com", "network"),
+    ("fatal: unable to access 'https://github.com/o/r/': Failure when receiving data from the peer", "network"),
+    ("fatal: something else went wrong", "git_failed"),
+])
+def test_a_failed_clone_is_classified_by_what_git_printed(stderr, kind):
+    assert gh._clone_failure_kind(stderr) == kind
+
+
+def test_a_repository_without_any_commit_is_empty(tmp_path):
+    bare = tmp_path / "empty.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    with pytest.raises(gh.CloneError) as e:
+        gh.clone_repo(str(bare), tmp_path / "x", allow_local=True)
+    assert e.value.kind == "empty" and not (tmp_path / "x").exists()
+
+
 def test_a_size_of_zero_is_unknown_and_the_lookup_decides(tmp_path):
     """GitHub's search reports 0 for a repository whose size it has not computed yet: it is not a small one."""
     ran = []

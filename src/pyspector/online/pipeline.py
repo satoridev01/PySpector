@@ -1231,8 +1231,8 @@ def _size_lookup(ctx: RepoContext, name: str) -> Optional[Callable[[], Optional[
 
 
 def _classify_clone_error(err: CloneError) -> Tuple[str, bool]:
-    if err.kind == "too_large":
-        return "skipped", False
+    if err.kind in ("too_large", "not_found", "name_too_long", "empty"):
+        return "skipped", False                 # nothing a retry could change
     if err.kind in ("invalid_url", "invalid_revision", "revision_mismatch"):
         return "failed", False
     return "failed", True
@@ -1428,7 +1428,10 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         except CloneError as err:
             result.outcome, result.retryable = _classify_clone_error(err)
             result.reason = "clone %s: %s" % (err.kind, _short(err.detail, 200))
-            if err.kind == "timeout" and ctx.clone_health is not None and ctx.clone_health.record(timed_out=True):
+            # a clone the network failed under (it broke off, the host did not resolve) is the network's failure as
+            # much as one that ran out of time
+            if err.kind in ("timeout", "network") and ctx.clone_health is not None \
+                    and ctx.clone_health.record(timed_out=True):
                 # the run's other clones run out of their time too: the network is degraded, not this repository
                 result.retry_after_s = NETWORK_RETRY_S
                 result.reason += " (the run's network is degraded: retried later without spending an attempt)"

@@ -119,6 +119,18 @@ def test_a_clone_timeout_while_the_network_is_degraded_is_retried_later_without_
     assert ctx.clone_health.deferred == 1 and ctx.clone_health.timeouts == 5
 
 
+def test_a_clone_the_network_broke_off_is_deferred_like_a_timeout_while_degraded(plain):
+    def broken(url, dest, **kw):
+        raise CloneError("network", "git clone failed: error: RPC failed; curl 92 HTTP/2 stream 5 was not closed")
+    ctx = make_ctx(plain, clone=broken)
+    ctx.clone_health, _ = health()
+    for _ in range(4):
+        ctx.clone_health.record(timed_out=True)
+    result = process_repo(row(), ctx)
+    assert (result.outcome, result.retryable, result.retry_after_s) == ("failed", True, NH.NETWORK_RETRY_S)
+    assert ctx.clone_health.timeouts == 5 and ctx.clone_health.deferred == 1
+
+
 def test_a_clone_timeout_while_the_other_clones_succeed_spends_the_attempt(plain):
     ctx = make_ctx(plain, clone=timing_out)
     ctx.clone_health, _ = health()

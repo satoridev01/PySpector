@@ -483,12 +483,42 @@ def run_command(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str],
 
 class CloneError(RuntimeError):
     """``kind`` is one of: invalid_url, invalid_revision, too_large, timeout, git_missing, git_failed,
-    revision_mismatch."""
+    revision_mismatch, not_found (GitHub will not serve it: deleted, private or disabled since discovery),
+    name_too_long (a file name the file system cannot hold), empty (no commit to check out), network (the network
+    failed under the clone, as a timeout does)."""
 
     def __init__(self, kind: str, message: str) -> None:
         super().__init__("%s: %s" % (kind, message))
         self.kind = kind
         self.detail = message
+
+
+#: What git prints when GitHub will not serve the repository (deleted or made private since the search found it, or
+#: disabled): retrying cannot help, yet on the online run 3,913 repositories were tried three times each this way.
+_NOT_FOUND = re.compile(r"remote: Repository not found|fatal: repository '[^']*' not found|"
+                        r"remote: Repository '[^']*' is disabled", re.I)
+#: A file whose name is longer than the file system allows ("cannot stat '...': File name too long") cannot be
+#: checked out: the clone fails the same way every time.
+_NAME_TOO_LONG = re.compile(r"File name too long", re.I)
+#: What git prints when the network failed under the clone (the transfer broke off, or the host did not resolve):
+#: on a degraded link "RPC failed; curl 92 HTTP/2 stream ... was not closed cleanly ... unexpected disconnect while
+#: reading sideband packet" was the most common clone failure after timeouts.
+_NETWORK = re.compile(r"RPC failed|unexpected disconnect|Could not resolve host|"
+                      r"Failure when receiving data from the peer", re.I)
+#: A clone of a repository without any commit has no HEAD to check out.
+_NO_COMMIT = re.compile(r"ambiguous argument 'HEAD': unknown revision", re.I)
+
+
+def _clone_failure_kind(stderr: Optional[str]) -> str:
+    """The :class:`CloneError` kind of a failed clone, from everything git printed."""
+    text = stderr or ""
+    if _NOT_FOUND.search(text):
+        return "not_found"
+    if _NAME_TOO_LONG.search(text):
+        return "name_too_long"
+    if _NETWORK.search(text):
+        return "network"
+    return "git_failed"
 
 
 @dataclass
@@ -677,7 +707,7 @@ def clone_repo(url: str, dest: Any, *, revision: Optional[str] = None, timeout: 
                     source, str(dest_path)]
             res = git_run(args, None, remaining())
             if res.returncode != 0:
-                raise CloneError("git_failed", "git clone failed: %s" % _tail(res.stderr))
+                raise CloneError(_clone_failure_kind(res.stderr), "git clone failed: %s" % _tail(res.stderr))
         # Persist the hardening in the checkout so later git calls on it stay safe.
         for key, value in (("core.hooksPath", os.devnull), ("core.symlinks", "false"),
                            ("protocol.file.allow", "never"), ("submodule.recurse", "false")):
@@ -685,7 +715,8 @@ def clone_repo(url: str, dest: Any, *, revision: Optional[str] = None, timeout: 
         head = git_run(["-C", str(dest_path), "rev-parse", "HEAD"], None, remaining())
         sha = head.stdout.strip()
         if head.returncode != 0 or not re.match(r"^[0-9a-f]{40,64}$", sha):
-            raise CloneError("git_failed", "could not resolve HEAD: %s" % _tail(head.stderr))
+            kind = "empty" if _NO_COMMIT.search(head.stderr or "") else "git_failed"
+            raise CloneError(kind, "could not resolve HEAD: %s" % _tail(head.stderr))
         if revision and re.match(r"^[0-9a-f]{40}$", revision) and sha != revision:
             raise CloneError("revision_mismatch", "fetched %s but pinned %s" % (sha, revision))
         measured = dir_size_kb(dest_path)

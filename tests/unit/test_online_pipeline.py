@@ -602,7 +602,8 @@ def test_a_stale_checkout_from_a_crashed_attempt_is_removed_first(plain):
 @pytest.mark.parametrize("kind,outcome,retryable", [
     ("too_large", "skipped", False), ("timeout", "failed", True), ("git_failed", "failed", True),
     ("git_missing", "failed", True), ("invalid_url", "failed", False), ("invalid_revision", "failed", False),
-    ("revision_mismatch", "failed", False),
+    ("revision_mismatch", "failed", False), ("not_found", "skipped", False), ("name_too_long", "skipped", False),
+    ("empty", "skipped", False), ("network", "failed", True),
 ])
 def test_clone_failures_are_classified(plain, kind, outcome, retryable):
     def boom(url, dest, **kw):
