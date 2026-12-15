@@ -136,6 +136,7 @@ def test_augment_updates_primary_and_fallback_launches(tmp_path):
     # undeclared imports the online run's apps stopped at (ModuleNotFoundError at start), each one's distribution
     ("dns.resolver", "dnspython"), ("serial", "pyserial"), ("pptx", "python-pptx"), ("yt_dlp", "yt-dlp"), ("pgvector.sqlalchemy", "pgvector"), ("dj_database_url", "dj-database-url"),
     ("asgi_correlation_id", "asgi-correlation-id"), ("feedparser", "feedparser"), ("langgraph.graph", "langgraph"),
+    ("pkg_resources", "setuptools"), ("rank_bm25", "rank-bm25"), ("oracledb", "oracledb"),
 ])
 def test_a_module_an_app_stopped_at_is_installed_from_its_distribution(module, dist):
     log = "Traceback (most recent call last):\n  File \"/app/app/main.py\", line 3, in <module>\n" \

@@ -60,7 +60,8 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "databases": "databases", "celery": "celery", "kombu": "kombu", "rq": "rq", "pika": "pika",
     "elasticsearch": "elasticsearch", "marshmallow": "marshmallow", "mongoengine": "mongoengine",
     "aioredis": "aioredis", "cachetools": "cachetools", "diskcache": "diskcache",
-    "pgvector": "pgvector", "dj_database_url": "dj-database-url", "pyodbc": "pyodbc",
+    "pgvector": "pgvector", "dj_database_url": "dj-database-url", "pyodbc": "pyodbc", "oracledb": "oracledb",
+    "pyarrow": "pyarrow",
     # http, parsing, serialization
     "requests": "requests", "httpx": "httpx", "urllib3": "urllib3", "certifi": "certifi", "idna": "idna",
     "charset_normalizer": "charset-normalizer", "chardet": "chardet", "aiofiles": "aiofiles",
@@ -82,7 +83,10 @@ IMPORT_TO_DIST: Dict[str, str] = {
     "feedparser": "feedparser", "tomlkit": "tomlkit", "rdflib": "rdflib", "curl_cffi": "curl_cffi",
     "dns": "dnspython", "netaddr": "netaddr", "ipwhois": "ipwhois", "asgi_correlation_id": "asgi-correlation-id",
     "snowballstemmer": "snowballstemmer", "serial": "pyserial", "posthog": "posthog",
-    "recombee_api_client": "recombee-api-client", "kiteconnect": "kiteconnect",
+    "recombee_api_client": "recombee-api-client", "kiteconnect": "kiteconnect", "rank_bm25": "rank-bm25",
+    "capstone": "capstone",
+    # setuptools' runtime API, which Python 3.12's virtual environments no longer carry
+    "pkg_resources": "setuptools",
     "paramiko": "paramiko", "fabric": "fabric", "docker": "docker", "boto3": "boto3", "botocore": "botocore",
     "s3fs": "s3fs", "google": "", "azure": "",  # namespace packages: ambiguous, never inferred
     # security
