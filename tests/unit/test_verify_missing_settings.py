@@ -603,6 +603,36 @@ def test_a_setting_reported_as_not_configured_gets_a_test_value_but_a_feature_do
     assert missing_settings("RuntimeError: LLM is not configured", None) == []
 
 
+def test_more_ways_a_startup_check_names_the_setting_it_lacks():
+    # as an online run's apps stopped at startup, in each wording
+    for message, name in (
+            ("RuntimeError: ADMIN_API_KEY must be configured before starting the proxy", "ADMIN_API_KEY"),
+            ("RuntimeError: ALLOWED_ORIGINS is needed outside development", "ALLOWED_ORIGINS"),
+            ("RuntimeError: CORS_ORIGINS must list the frontend origin(s), comma-separated.", "CORS_ORIGINS"),
+            ("app.config.ConfigError: Invalid configuration — APP_API_KEY: required, not set", "APP_API_KEY"),
+            ("Exception: SECRET_KEY не задан в переменных окружения", "SECRET_KEY"),
+            ("RuntimeError: LLM_BACKEND chưa cấu hình — từ chối khởi động", "LLM_BACKEND")):
+        new, kind, _ = remedy(launch(), message)
+        assert kind == "missing-env" and new.env[name], message
+    # a word is no setting: only a variable's name, with an underscore
+    assert missing_settings("RuntimeError: JSON is needed to read the file", None) == []
+
+
+def test_a_setting_that_must_be_an_origin_or_true_gets_that_value():
+    for message, name, value in (
+            ("ValueError: WEB_PUBLIC_ORIGIN must be a lowercase HTTPS origin without a path.", "WEB_PUBLIC_ORIGIN",
+             "https://localhost"),
+            ("ValueError: invalid relay configuration: PUBLIC_ORIGIN must be an http(s) origin without a path",
+             "PUBLIC_ORIGIN", "https://localhost"),
+            ("RuntimeError: Insecure production configuration: COOKIE_SECURE must be true in production",
+             "COOKIE_SECURE", "true")):
+        new, kind, _ = remedy(launch(env={name: "pyspector"}), message)       # replaces the value the app refused
+        assert kind == "missing-env" and new.env[name] == value, message
+    # the origins an app accepts: one origin, or a list of one when the app parses the value as a literal
+    assert value_for("CORS_ORIGINS") == "https://localhost"
+    assert value_for("ALLOWED_ORIGINS", literal=True) == '["https://localhost"]'
+
+
 def test_a_dotenv_file_the_app_opens_and_the_repository_does_not_ship_is_written_empty(tmp_path):
     """``Config(RepositoryEnv(BASE_DIR / ".env"))`` (python-decouple) stopped on ``FileNotFoundError: [Errno 2] No
     such file or directory: '/app/.env'``; the app's settings come from the environment."""

@@ -229,6 +229,19 @@ _NOT_SET = re.compile(
 #: only a variable's name (with an underscore) - "LLM is not configured" names a feature of the app, not a setting.
 _NOT_CONFIGURED = re.compile(r"\b([A-Z][A-Z0-9]*_[A-Z0-9_]{1,80})['\"`]?\s+(?:(?:environment |env )?var(?:iable)?\s+)?"
                              r"is not configured\b")
+#: More ways a startup check names the setting it lacks, each seen in the online run: "ADMIN_API_KEY must be configured
+#: before starting ...", "ALLOWED_ORIGINS is needed outside development", "CORS_ORIGINS must list the frontend
+#: origin(s)", "...: APP_API_KEY: required, not set", "SECRET_KEY не задан в переменных окружения", "LLM_BACKEND chưa
+#: cấu hình"; only a variable's name (with an underscore), as for "is not configured".
+_LACKS_SETTING = re.compile(r"\b([A-Z][A-Z0-9]*_[A-Z0-9_]{1,80})['\"`]?(?:\s+must be configured\b|\s+is needed\b|"
+                            r"\s+must list\b|:\s*required,\s*not set\b|\s+не задан|\s+chưa cấu hình)")
+#: A setting that must hold an origin ("PUBLIC_ORIGIN must be an http(s) origin without a path", "..._ORIGIN must be a
+#: lowercase HTTPS origin without a path"): the sandbox's origin, HTTPS and without a path, is each of them.
+_ORIGIN_REQUIRED = re.compile(r"\b([A-Z][A-Z0-9]*_[A-Z0-9_]{1,80}) must be an? [^\n.]{0,40}?\b(?i:origin)\b")
+#: A setting a check wants true or false ("COOKIE_SECURE must be true in production").
+_MUST_BE_BOOL = re.compile(r"\b([A-Z][A-Z0-9]*_[A-Z0-9_]{1,80}) must be (true|false)\b")
+#: The origin a setting that names the app's own origin gets: HTTPS, lowercase, without a path.
+SANDBOX_ORIGIN = "https://localhost"
 #: python-decouple's ``config('NAME')`` without a default (two repositories): ``UndefinedValueError: DEBUG not
 #: found. Declare it as envvar or define a default value.``
 _DECOUPLE_UNDEFINED = re.compile(r"\b([A-Z][A-Z0-9_]{1,80}) not found\. Declare it as envvar or define a default value")
@@ -307,6 +320,10 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
     lowered = kind.lower()
     if lowered.startswith(("optional[", "union[")):
         lowered = lowered.split("[", 1)[1]
+    if re.search(r"(?:^|_)ORIGINS?$", upper):
+        # the app's own origin, or the list of origins it accepts: one HTTPS origin without a path
+        listed = literal or lowered.startswith(("list", "set", "tuple", "sequence"))
+        return json.dumps([SANDBOX_ORIGIN]) if listed else SANDBOX_ORIGIN
     if lowered.startswith(("list", "set", "tuple", "sequence")) or (literal and re.search(
             r"(?:LIST|ALLOWED|[A-Z]S)$", upper)):            # a plural setting parsed as a literal: a list
         return "[]"
@@ -455,8 +472,12 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
     for name in _SET_IMPERATIVE.findall(text):
         if name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
             found.setdefault(name, (False, None))
-    for name in _NOT_CONFIGURED.findall(text):
+    for name in _NOT_CONFIGURED.findall(text) + _LACKS_SETTING.findall(text):
         found.setdefault(name, (False, None))
+    for name in _ORIGIN_REQUIRED.findall(text):
+        overrides[name] = SANDBOX_ORIGIN
+    for name, value in _MUST_BE_BOOL.findall(text):
+        overrides[name] = value
     for name in _SET_EITHER.findall(text) + _REQUIRES_SET.findall(text):
         found.setdefault(name, (False, None))
     for match in _NOT_SET.finditer(text):
