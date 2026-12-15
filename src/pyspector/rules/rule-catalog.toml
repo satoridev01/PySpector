@@ -163,6 +163,22 @@ verifier = "redos"
 reason = "request data matched by a pattern that backtracks catastrophically is observable as a calibrated matching delay bound to the regex call, against a same-length control"
 
 [[entry]]
+id = "CORS001"
+family = "cross-origin-access"
+sink_family = "cors-grant"
+classification = "causal"
+verifier = "cors"
+reason = "the request's Origin granted with credentials is observable in the response: a request from a per-run foreign origin is answered with that origin in Access-Control-Allow-Origin and Access-Control-Allow-Credentials: true, while the request without an Origin is not"
+
+[[entry]]
+id = "UPLOAD001"
+family = "unrestricted-upload"
+sink_family = "upload-save"
+classification = "causal"
+verifier = "upload"
+reason = "an upload saved under its sender's name is observable from the application's own origin: a per-run .html or .svg upload comes back as a page whose script runs in an isolated browser, while the same upload as .txt runs nothing"
+
+[[entry]]
 id = "PY303"
 family = "xxe"
 sink_family = "xml-parser"

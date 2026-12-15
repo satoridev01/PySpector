@@ -48,6 +48,12 @@ _IMPACT: Dict[str, Tuple[str, str, str, str, str, str, str, str]] = {
                     "the application trusts claims in a token anyone can sign, so a client chooses who it is"),
     "zip-slip": ("N", "H", "H", "N", "N", "N", "N",
                  "an uploaded archive writes attacker-chosen files outside its extraction directory"),
+    "cross-origin-access": ("H", "L", "N", "N", "N", "N", "A",
+                            "a page on any site the user visits reads the application's responses with the user's "
+                            "cookies and acts on what it reads"),
+    "unrestricted-upload": ("N", "N", "N", "L", "L", "N", "A",
+                            "an uploaded page runs attacker script in the victim's browser session on the "
+                            "application's own origin"),
 }
 _OTHER = ("L", "L", "N", "N", "N", "N", "N", "the attacker controls a security-sensitive operation")
 #: the classes PySpector rates with an impact of their own (any other class gets ``_OTHER``)

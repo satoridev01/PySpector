@@ -58,6 +58,45 @@ pub fn call_name(call: &AstNode) -> String {
     parts.join(".")
 }
 
+/// The constant string key of a subscript (`headers["Access-Control-Allow-Origin"]`), looking through the
+/// `Index` wrapper of Python 3.8 ASTs; `None` for any other key.
+pub fn subscript_key(node: &AstNode) -> Option<&str> {
+    if node.node_type != "Subscript" {
+        return None;
+    }
+    let mut slice = child(node, "slice")?;
+    if slice.node_type == "Index" {
+        slice = child(slice, "value")?;
+    }
+    const_str(slice)
+}
+
+/// `container["key"]` for the subscript target of an assignment sink: the container written like a callee
+/// (`response.headers`, or its trailing attribute chain when it is no plain dotted name) and the constant key
+/// quoted as JSON writes a string.
+pub fn subscript_name(node: &AstNode) -> String {
+    let container = match child(node, "value") {
+        Some(value) => dotted_name(value).unwrap_or_else(|| {
+            let mut parts: Vec<&str> = Vec::new();
+            let mut cur = value;
+            while cur.node_type == "Attribute" {
+                if let Some(a) = fstr(cur, "attr") {
+                    parts.push(a);
+                }
+                match child(cur, "value") {
+                    Some(n) => cur = n,
+                    None => break,
+                }
+            }
+            parts.reverse();
+            parts.join(".")
+        }),
+        None => String::new(),
+    };
+    let key = subscript_key(node).unwrap_or("");
+    format!("{}[{}]", container, serde_json::Value::String(key.to_string()))
+}
+
 /// Name at the root of an access chain `a.b(...)[...].c` (through attributes, calls, subscripts,
 /// awaits), if the chain is rooted at a plain name.
 pub fn access_base(node: &AstNode) -> Option<&str> {
@@ -218,4 +257,38 @@ pub fn param_default<'a>(func: &'a AstNode, name: &str) -> Option<&'a AstNode> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> AstNode {
+        serde_json::from_str(json).expect("test AST")
+    }
+
+    const HEADERS: &str = r#"{"node_type":"Attribute","lineno":1,"col_offset":0,"fields":{"attr":"headers"},
+        "children":{"value":[{"node_type":"Name","lineno":1,"col_offset":0,"fields":{"id":"response"}}]}}"#;
+    const KEY: &str = r#"{"node_type":"Constant","lineno":1,"col_offset":17,"fields":{"value":"Access-Control-Allow-Origin"}}"#;
+
+    fn subscript(container: &str, slice: &str) -> AstNode {
+        parse(&format!(r#"{{"node_type":"Subscript","lineno":1,"col_offset":0,"children":{{"value":[{}],"slice":[{}]}}}}"#,
+                       container, slice))
+    }
+
+    #[test]
+    fn the_constant_key_of_a_subscript_names_an_assignment_sink() {
+        let modern = subscript(HEADERS, KEY);
+        assert_eq!(subscript_key(&modern), Some("Access-Control-Allow-Origin"));
+        assert_eq!(subscript_name(&modern), r#"response.headers["Access-Control-Allow-Origin"]"#);
+        // Python 3.8 wraps the key in an `Index`
+        let legacy = subscript(HEADERS, &format!(r#"{{"node_type":"Index","lineno":-1,"col_offset":-1,"children":{{"value":[{}]}}}}"#, KEY));
+        assert_eq!(subscript_key(&legacy), Some("Access-Control-Allow-Origin"));
+        // a number, a variable or no subscript at all is no key
+        let numeric = subscript(HEADERS, r#"{"node_type":"Constant","lineno":1,"col_offset":17,"fields":{"value":0}}"#);
+        assert_eq!(subscript_key(&numeric), None);
+        let variable = subscript(HEADERS, r#"{"node_type":"Name","lineno":1,"col_offset":17,"fields":{"id":"key"}}"#);
+        assert_eq!(subscript_key(&variable), None);
+        assert_eq!(subscript_key(&parse(HEADERS)), None);
+    }
 }

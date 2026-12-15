@@ -536,6 +536,29 @@ function_call = "extract"
 vulnerable_receiver = true
 is_method = true
 
+# An assignment sink (`subscript_key`): request data, the request's Origin, written into the
+# Access-Control-Allow-Origin response header (`response.headers["Access-Control-Allow-Origin"] = origin`), the
+# Python form of JSSpector's `res.setHeader('Access-Control-Allow-Origin', req.headers.origin)`. A value assigned in
+# the body of `if origin in ALLOWED:` is not reported.
+[[taint_sink]]
+id = "SK_CORS001"
+vulnerability_id = "CORS001"
+description = "Request data granted in the Access-Control-Allow-Origin response header."
+function_call = "__setitem__"
+subscript_key = "Access-Control-Allow-Origin"
+
+# An upload saved under the name its sender chose: Werkzeug's `f.save(os.path.join(UPLOADS, f.filename))` or a
+# storage's `save(f.name, f)`, the Python form of JSSpector's express-fileupload `file.mv(path.join(dir, file.name))`.
+# Only the saved path or name triggers it, positionally or as Werkzeug's `dst=`.
+[[taint_sink]]
+id = "SK_UPLOAD001"
+vulnerability_id = "UPLOAD001"
+description = "An upload saved at a path or under a name built from request data (the file name its sender chose)."
+function_call = "save"
+vulnerable_parameter_index = 0
+parameter_name = "dst"
+is_method = true
+
 [[taint_sink]]
 id = "SK001B"
 vulnerability_id = "PY102"
@@ -2873,6 +2896,24 @@ remediation = "Rewrite the pattern without a repeat inside a repeat or adjacent 
 # regular expression matches meets a linear pattern (the verifier refuses those). REGEX870 shares the severity and
 # CWE-1333; on a line both describe, the lower rule id keeps the location (REDOS001, with its taint payload).
 cwe = "CWE-1333"
+
+[[rule]]
+id = "CORS001"
+description = "The request's Origin granted in Access-Control-Allow-Origin — with Access-Control-Allow-Credentials: true, a page on any site reads the responses with the user's cookies."
+severity = "High"
+remediation = "Grant Access-Control-Allow-Origin with credentials only to a fixed list of trusted origins, compared exactly, and never echo the request's Origin back; send no CORS grant to any other origin and never trust the origin null."
+# No pattern - triggered by the taint engine (assignment sink SK_CORS001). CORS780 (a literal `*`, CWE-942) stays a
+# configuration smell: a browser never lets a page read a credentialed response granted to `*`.
+cwe = "CWE-942"
+
+[[rule]]
+id = "UPLOAD001"
+description = "An upload saved under the file name its sender chose — an .html or .svg upload keeps its type, and where the app serves the directory it comes back as a page of the app's own origin (stored cross-site scripting)."
+severity = "High"
+remediation = "Store uploads under a name the server makes (a random id) with an extension from an allowlist, outside any directory the app serves; serve them with Content-Disposition: attachment and a fixed safe content type, or from a separate domain."
+# No pattern - triggered by the taint engine (save sink SK_UPLOAD001). UPLOAD753 shares CWE-434; on a line both
+# describe, the lower rule id keeps the location (UPLOAD001, with its taint payload).
+cwe = "CWE-434"
 
 [[rule]]
 id = "XXE001"

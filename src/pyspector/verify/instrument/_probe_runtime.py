@@ -42,7 +42,7 @@ import sys
 import threading
 import time
 
-__all__ = ["wrap", "install_audit_hook", "record_sink", "flush", "carried_tokens", "VERSION"]
+__all__ = ["wrap", "passthrough", "install_audit_hook", "record_sink", "flush", "carried_tokens", "VERSION"]
 
 VERSION = 1
 
@@ -538,6 +538,12 @@ def wrap(sink_id, file, line, call, arg_index=None, arg_keyword=None, result=Fal
     def decorate(func):
         return _proxy_for(meta, func)
     return decorate
+
+
+def passthrough(value):
+    """``value`` unchanged: an instrumented assignment sink (``container[key] = value``) becomes
+    ``container[key] = wrap(...)(passthrough)(value)``, so the wrapper records the assigned value."""
+    return value
 
 
 # --------------------------------------------------------------------------------------------

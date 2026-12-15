@@ -1,0 +1,2 @@
+# runtime dependencies
+flask>=2.0

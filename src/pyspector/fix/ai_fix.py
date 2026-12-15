@@ -110,6 +110,15 @@ _FAMILY_HINTS = {
            "with lxml pass XMLParser(resolve_entities=False, no_network=True, load_dtd=False); with xml.sax / "
            "pulldom / minidom do not enable feature_external_ges (set it False). The XML the route documents must "
            "still parse and give the same result.",
+    "cross-origin-access": "For CORS with credentials, never echo the request's Origin back: grant "
+                           "Access-Control-Allow-Origin (with Access-Control-Allow-Credentials) only to an origin "
+                           "that equals one of a fixed list of trusted origins from the application's configuration, "
+                           "compared exactly, and send no grant otherwise; never trust the origin null, a name that "
+                           "only starts like a trusted one, or another scheme.",
+    "unrestricted-upload": "For an upload served back as a page, store it under a name the server makes (a random "
+                           "id) with an extension from an allowlist the application already accepts, or serve it with "
+                           "Content-Disposition: attachment and a fixed safe content type; an ordinary upload must "
+                           "keep working.",
 }
 _FAMILY_HINTS["orm-injection"] = _FAMILY_HINTS["sql-injection"]
 

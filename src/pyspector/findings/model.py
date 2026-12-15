@@ -48,6 +48,8 @@ CAUSAL_FAMILIES = (
     "nosql-injection",
     "jwt-forgery",
     "zip-slip",
+    "cross-origin-access",
+    "unrestricted-upload",
 )
 
 #: Rule-level classification (plan section 1).

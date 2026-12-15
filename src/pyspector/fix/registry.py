@@ -30,8 +30,12 @@ from pyspector.fix.operators.base import FixOperator
 #: backtracking has no general rewrite that keeps what the pattern accepts; a query field's type (a string, an
 #: ``ObjectId``, a number) is the application's to state before it reaches a NoSQL filter; a JWT's key and algorithm
 #: are the application's configuration, which no operator can know; an archive's safe extraction depends on the
-#: Python version (tarfile's filter argument) and on what the application keeps of each member.
-AI_FIX_FAMILIES = ("redos", "nosql-injection", "jwt-forgery", "zip-slip")
+#: Python version (tarfile's filter argument) and on what the application keeps of each member.  The origins a response
+#: may grant with credentials are the application's trusted sites, which only its configuration names (granting none,
+#: or only its own origin, would break the cross-origin client it serves); the stored name and served type that keep an
+#: upload usable (which extensions, which directory, inline or as a download) are the application's choice.
+AI_FIX_FAMILIES = ("redos", "nosql-injection", "jwt-forgery", "zip-slip", "cross-origin-access",
+                   "unrestricted-upload")
 
 
 class RegistryError(Exception):

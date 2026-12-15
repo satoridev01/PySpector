@@ -174,6 +174,11 @@ pub struct TaintSinkRule {
     /// keyword would (``params=``, ``json=``, ``headers=`` of a fixed URL are no SSRF).
     #[serde(default)]
     pub parameter_name: Option<String>,
+    /// When set, the sink is no call but an assignment to a subscript whose key is this constant, compared
+    /// without regard to ASCII case (``response.headers["Access-Control-Allow-Origin"] = origin``): the assigned
+    /// value is the dangerous argument, and ``function_call`` only names the sink (it never matches a call).
+    #[serde(default)]
+    pub subscript_key: Option<String>,
 }
 
 fn default_triggers_on() -> String { "all".to_string() }

@@ -110,6 +110,9 @@ pub struct FnEnv<'s, 'a> {
     pub seeds: Vec<String>,
     /// Report only findings the request model adds (functions that only the model asks us to analyse).
     pub additive_only: bool,
+    /// Bodies of the function's `if name in ALLOWED:` tests (name, first line, last line): see
+    /// `taint_analysis::membership_guards`.
+    pub membership_guards: Vec<(String, isize, isize)>,
 }
 
 impl<'s, 'a> FnEnv<'s, 'a> {
@@ -142,7 +145,9 @@ impl<'s, 'a> FnEnv<'s, 'a> {
                 .index(file as usize)
                 .func_by_ptr(func_ptr)
                 .map_or(false, |(fi, _)| sem.entry_info(file as usize, fi).is_entry);
-        FnEnv { sem, file, func_ptr, emit, probe_lines, request_names, describe, rq, seeds, additive_only: false }
+        let membership_guards = super::taint_analysis::membership_guards(func_node);
+        FnEnv { sem, file, func_ptr, emit, probe_lines, request_names, describe, rq, seeds, additive_only: false,
+                membership_guards }
     }
 
     pub fn known(&self) -> bool {

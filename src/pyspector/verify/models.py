@@ -51,6 +51,8 @@ ORACLE_KINDS = (
     "query-operator",       # the request value reached a database query as an operator object ({"$ne": token})
     "forged-claims",        # a token signed with a key the app cannot know was decoded into the attacker's claims
     "archive-escape",       # an uploaded archive's member was written outside the extraction directory, in the call
+    "credentialed-cors",    # a per-run foreign origin was granted Access-Control-Allow-Origin with credentials
+    "served-upload",        # a per-run upload came back from the app's origin as a page whose script ran in the browser
 )
 
 
@@ -696,6 +698,14 @@ class VerificationResult:
             elif oracle_kind == "distinctive-system":
                 target = str((self.oracle.data or {}).get("target") or "the requested system file")
                 evidence += "; the HTTP output below contains data read from %s" % target
+            elif oracle_kind == "credentialed-cors":
+                evidence += ("; the grant is in the response headers below (Access-Control-Allow-Origin naming the "
+                             "request's foreign origin and Access-Control-Allow-Credentials: true)")
+            elif oracle_kind == "served-upload":
+                served = (self.oracle.data or {}).get("served") or {}
+                evidence += ("; the upload is served back at %s from the application's own origin and its script "
+                             "runs in the isolated browser, which may not be visible in the upload's HTTP output "
+                             "below" % (served.get("path") or "a path of the application"))
             full = self.reproduction.stdout or ""
             # what a reader sees first: the out-of-band effect, else the harmless demonstration (``id``)
             lead = effect or demonstration_block(shown)

@@ -16,7 +16,7 @@
 //! findings render to byte-identical JSON; file paths are exactly the `file_path` the caller passed
 //! to `run_scan`; lines are 1-based and columns are UTF-8 byte offsets like Python's `ast`.
 
-use super::astutil::{call_name, children, dotted_name};
+use super::astutil::{call_name, children, dotted_name, subscript_name};
 use super::frameworks::EntryInfo;
 use super::index::{FileIndex, FuncInfo, SemIndex};
 use super::sources::encoding_of_kind;
@@ -320,7 +320,13 @@ fn trace_json(sem: &SemIndex, chain: &Chain, sink_node: &AstNode, sink_file: usi
 
 fn sink_json(file: &FileIndex, s: &SinkSite) -> Value {
     let mut m = Map::new();
-    let call = if s.fstring { "f-string".to_string() } else { call_name(s.node) };
+    let call = if s.fstring {
+        "f-string".to_string()
+    } else if s.node.node_type == "Subscript" {
+        subscript_name(s.node)      // an assignment sink: `response.headers["Access-Control-Allow-Origin"]`
+    } else {
+        call_name(s.node)
+    };
     m.insert("call".into(), json!(call));
     m.insert("arg_index".into(), json!(s.arg_index));
     m.insert("arg_keyword".into(), json!(s.arg_keyword));
@@ -423,6 +429,8 @@ pub fn taint_payload(sem: &SemIndex, t: &TaintFinding) -> String {
     let shape = final_shape(t.sink.shape, chain.as_ref());
     let note = if t.sink.fstring {
         "tainted value interpolated into an f-string".to_string()
+    } else if t.sink.node.node_type == "Subscript" {
+        "tainted value assigned to the subscript".to_string()
     } else if t.sink.receiver {
         "tainted receiver of the sink call".to_string()
     } else if let Some(k) = &t.sink.arg_keyword {

@@ -31,10 +31,18 @@ Invariants
 
 The recorded ``call_text`` and ``line`` are the PLANNED ``SinkTarget.call``/``line``: the static binding
 (file + span + call name) was verified here, and the runtime event then carries it for ``events.py``.
+
+Assignment sinks
+    A sink planned as ``container["key"]`` (the call text the scanner gives a subscript-assignment sink, such as
+    ``response.headers["Access-Control-Allow-Origin"]``) is no call: the assignment's value is wrapped instead,
+    ``container["key"] = value`` becoming ``container["key"] = __pyspector_probe__.wrap(...)(
+    __pyspector_probe__.passthrough)(value)``.  The value is evaluated exactly once, where it was, and assigned
+    unchanged; the target is located by its span and by its container and key (compared without regard to case).
 """
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import tempfile
@@ -58,6 +66,9 @@ _FRAME_DOTTED = {
     "inspect.getouterframes", "inspect.getinnerframes", "inspect.getframeinfo",
 }
 _FSTRING_SAFE = re.compile(r"^[A-Za-z0-9_./ \-\[\]()@+*,=<>:%|&^~$?;]*$")
+#: the call text of a subscript-assignment sink: ``container["key"]`` (the key quoted as JSON writes it)
+_SUBSCRIPT_SINK = re.compile(r'^(?P<container>.*)\[(?P<key>"(?:[^"\\]|\\.)*")\]$', re.S)
+PASSTHROUGH = "passthrough"
 
 
 class InstrumentError(Exception):
@@ -137,6 +148,36 @@ class _CallInfo:
     is_decorator: bool
 
 
+@dataclass
+class _AssignInfo:
+    """An assignment whose target is a subscript with a constant string key (``container["key"] = value``)."""
+
+    node: cst.Assign
+    start: Tuple[int, int]          # (line, byte column) of the target subscript, as in ast
+    end: Tuple[int, int]
+    container: str                  # normalised source text of the subscripted container
+    key: str
+    wrapped_ids: List[str]          # sink ids already wrapping the value
+    fquotes: Tuple[str, ...] = ()   # a statement is never inside an f-string
+
+
+def subscript_sink(call: str) -> Optional[Tuple[str, str]]:
+    """``(container, key)`` of a planned subscript-assignment sink (``response.headers["Origin-Key"]``), else None."""
+    match = _SUBSCRIPT_SINK.match((call or "").strip())
+    if not match:
+        return None
+    try:
+        key = json.loads(match.group("key"))
+    except ValueError:
+        return None
+    return normalise_call(match.group("container")), str(key)
+
+
+def _is_passthrough(node: cst.BaseExpression) -> bool:
+    return (isinstance(node, cst.Attribute) and isinstance(node.value, cst.Name)
+            and node.value.value == PROBE_ALIAS and node.attr.value == PASSTHROUGH)
+
+
 def _is_wrap_call(node: cst.CSTNode) -> bool:
     return (isinstance(node, cst.Call) and isinstance(node.func, cst.Attribute)
             and isinstance(node.func.value, cst.Name) and node.func.value.value == PROBE_ALIAS
@@ -176,6 +217,7 @@ class _Collector(cst.CSTVisitor):
         self._decorators: Set[int] = set()
         self._internal: Set[int] = set()
         self.calls: List[_CallInfo] = []
+        self.assigns: List[_AssignInfo] = []
 
     def _shadowed(self, node: cst.CSTNode, names: Sequence[str]) -> Tuple[str, ...]:
         """Names that resolve, from ``node``'s scope, to something other than the builtin."""
@@ -210,6 +252,35 @@ class _Collector(cst.CSTVisitor):
 
     def visit_Decorator(self, node: cst.Decorator) -> None:
         self._decorators.add(id(node.decorator))
+
+    # -- subscript assignments (assignment sinks) ---------------------------------------------
+    def visit_Assign(self, node: cst.Assign) -> None:
+        wrapped: List[str] = []
+        if isinstance(node.value, cst.Call):
+            inner, ids, _internal = _peel(node.value)
+            if _is_passthrough(inner):
+                wrapped = ids
+        for target in node.targets:
+            sub = target.target
+            if not isinstance(sub, cst.Subscript) or len(sub.slice) != 1:
+                continue
+            index = sub.slice[0].slice
+            if not isinstance(index, cst.Index) or not isinstance(index.value, (cst.SimpleString,
+                                                                                cst.ConcatenatedString)):
+                continue
+            try:
+                key = ast.literal_eval(self._module.code_for_node(index.value))
+            except (ValueError, SyntaxError):
+                continue
+            pos = self._pos.get(sub)
+            if pos is None or not isinstance(key, str):
+                continue
+            self.assigns.append(_AssignInfo(
+                node=node,
+                start=(pos.start.line, self._byte_col(pos.start.line, pos.start.column)),
+                end=(pos.end.line, self._byte_col(pos.end.line, pos.end.column)),
+                container=normalise_call(self._module.code_for_node(sub.value)), key=key, wrapped_ids=wrapped,
+            ))
 
     # -- calls -------------------------------------------------------------------------------
     def _byte_col(self, line: int, char_col: int) -> int:
@@ -288,6 +359,34 @@ def _fail(reason: str) -> _CallInfo:
     raise InstrumentError(reason)
 
 
+def _resolve_assign(sink: SinkTarget, assigns: Sequence[_AssignInfo]) -> _AssignInfo:
+    """The one subscript assignment bound to the assignment sink ``sink`` or :class:`InstrumentError`."""
+    planned = subscript_sink(sink.call)
+    if planned is None:
+        raise InstrumentError("%r is no subscript sink" % (sink.call,))
+    container, key = planned
+    same_key = [ai for ai in assigns if ai.key.lower() == key.lower()]
+    for ai in same_key:
+        if sink.sink_id and sink.sink_id in ai.wrapped_ids:
+            return ai
+    named = [ai for ai in same_key if name_rank(ai.container, container) > 0]
+    if not named:
+        raise InstrumentError("no assignment to %s[%r] at line %d" % (container, key, sink.line))
+    if sink.col is not None:
+        at = [ai for ai in named if ai.start == (sink.line, sink.col)]
+        if len(at) == 1:
+            return at[0]
+        if len(at) > 1:
+            raise InstrumentError("%d assignments share the span at %d:%d" % (len(at), sink.line, sink.col))
+    on_line = [ai for ai in named if ai.start[0] == sink.line]
+    if len(on_line) == 1:
+        return on_line[0]
+    if not on_line:
+        raise InstrumentError("no assignment to %s[%r] at line %d" % (container, key, sink.line))
+    raise InstrumentError("ambiguous: %d assignments to %s[%r] at line %d" % (len(on_line), container, key,
+                                                                              sink.line))
+
+
 # --------------------------------------------------------------------------------------------
 # rewriting
 # --------------------------------------------------------------------------------------------
@@ -307,7 +406,7 @@ def _arg(value: cst.BaseExpression) -> cst.Arg:
     return cst.Arg(value=value)
 
 
-def _wrap_func(sink: SinkTarget, ci: _CallInfo, func: cst.BaseExpression) -> cst.Call:
+def _wrap_func(sink: SinkTarget, ci: Union[_CallInfo, _AssignInfo], func: cst.BaseExpression) -> cst.Call:
     wrap_call = cst.Call(
         func=cst.Attribute(value=cst.Name(PROBE_ALIAS), attr=cst.Name("wrap")),
         args=[
@@ -377,10 +476,25 @@ def _implicit_namespace_args(ci: _CallInfo) -> Optional[Tuple[int, List[cst.Arg]
 
 class _Rewriter(cst.CSTTransformer):
     def __init__(self, plan: Dict[int, List[Tuple[SinkTarget, _CallInfo]]],
-                 extras: Dict[int, Tuple[int, List[cst.Arg]]]) -> None:
+                 extras: Dict[int, Tuple[int, List[cst.Arg]]],
+                 assign_plan: Optional[Dict[int, List[Tuple[SinkTarget, _AssignInfo]]]] = None) -> None:
         super().__init__()
         self._plan = plan
         self._extras = extras
+        self._assign_plan = assign_plan or {}
+
+    def leave_Assign(self, original_node: cst.Assign, updated_node: cst.Assign) -> cst.Assign:
+        items = self._assign_plan.get(id(original_node))
+        if not items:
+            return updated_node
+        value = updated_node.value
+        if isinstance(value, cst.Tuple) and not value.lpar:
+            # `x[k] = a, b` assigns a tuple: as one argument it needs its parentheses
+            value = value.with_changes(lpar=[cst.LeftParen()], rpar=[cst.RightParen()])
+        func: cst.BaseExpression = cst.Attribute(value=cst.Name(PROBE_ALIAS), attr=cst.Name(PASSTHROUGH))
+        for sink, ai in items:
+            func = _wrap_func(sink, ai, func)
+        return updated_node.with_changes(value=cst.Call(func=func, args=[_arg(value)]))
 
     def leave_Call(self, original_node: cst.Call, updated_node: cst.Call) -> cst.BaseExpression:
         items = self._plan.get(id(original_node))
@@ -492,12 +606,23 @@ def instrument_source(source: Union[bytes, str], sinks: Sequence[SinkTarget], *,
 
     plan: Dict[int, List[Tuple[SinkTarget, _CallInfo]]] = {}
     extras: Dict[int, Tuple[int, List[cst.Arg]]] = {}
+    assign_plan: Dict[int, List[Tuple[SinkTarget, _AssignInfo]]] = {}
     for sink in sinks:
         try:
             if not sink.sink_id:
                 raise InstrumentError("sink without sink_id")
             if sink.line <= 0:
                 raise InstrumentError("invalid line %r" % (sink.line,))
+            if subscript_sink(sink.call) is not None:
+                ai = _resolve_assign(sink, collector.assigns)
+                if sink.sink_id in ai.wrapped_ids:
+                    result.rewritten.append(sink.sink_id)  # idempotent: already instrumented
+                    continue
+                items = assign_plan.setdefault(id(ai.node), [])
+                if not any(prev.sink_id == sink.sink_id for prev, _ in items):
+                    _wrap_func(sink, ai, cst.Name(PASSTHROUGH))   # every literal can be emitted
+                    items.append((sink, ai))
+                continue
             ci = _resolve(sink, collector.calls)
             if sink.sink_id in ci.wrapped_ids:
                 result.rewritten.append(sink.sink_id)  # idempotent: already instrumented
@@ -523,10 +648,13 @@ def instrument_source(source: Union[bytes, str], sinks: Sequence[SinkTarget], *,
             result.failed.append((sink.sink_id, str(exc)))
     for items in plan.values():
         result.rewritten.extend(s.sink_id for s, _ in items)
-    needs_import = bool(plan) or any(ci.wrapped_ids for ci in collector.calls)
-    if not plan and not (needs_import and not _has_probe_import(wrapper.module)):
+    for assigned in assign_plan.values():
+        result.rewritten.extend(s.sink_id for s, _ in assigned)
+    needs_import = bool(plan) or bool(assign_plan) or any(ci.wrapped_ids for ci in collector.calls)
+    if not plan and not assign_plan and not (needs_import and not _has_probe_import(wrapper.module)):
         return result
-    new_module = wrapper.module.visit(_Rewriter(plan, extras)) if plan else wrapper.module
+    new_module = (wrapper.module.visit(_Rewriter(plan, extras, assign_plan)) if plan or assign_plan
+                  else wrapper.module)
     if needs_import and not _has_probe_import(new_module):
         new_module = _insert_import(new_module)
     new_code = new_module.code

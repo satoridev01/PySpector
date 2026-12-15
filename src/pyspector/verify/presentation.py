@@ -289,6 +289,11 @@ def effect_block(shown: Mapping[str, Any], oracle_kind: str) -> str:
         lines = [oracle_log_line(entry) for entry in shown["oracle_log"]]
         return ("== request received by the isolated oracle (sandbox network, no internet access) ==\n%s\n"
                 % "\n".join(lines))
+    if oracle_kind == "served-upload" and (shown.get("served_upload") or {}).get("path"):
+        served = shown["served_upload"]
+        return ("== the upload served back by the application ==\nGET %s -> HTTP %s (%s): its script ran in the "
+                "isolated browser with this run's token\n" % (served["path"], served.get("status"),
+                                                               served.get("content_type") or "no content type"))
     return ""
 
 

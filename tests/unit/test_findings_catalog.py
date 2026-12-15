@@ -50,6 +50,7 @@ def test_allowed_verifiers_are_exactly_the_contract_set():
     assert set(cat.ALLOWED_VERIFIERS) == {
         "command", "code", "ssti", "deserialization", "dynamic_import", "sql", "orm", "path", "fileops",
         "ssrf", "redirect", "xss", "log", "attribute", "fmt", "password", "xxe", "redos", "nosql", "jwt", "zipslip",
+        "cors", "upload",
     }
     assert set(cat.FAMILY_VERIFIERS) == set(CAUSAL_FAMILIES)
 
@@ -99,6 +100,8 @@ def test_every_entry_has_family_and_sink_family():
     ("ZIPSLIP002", "zip-slip", "zipslip"),
     ("ZIPSLIP001", "zip-slip", "zipslip"),
     ("REGEX870", "redos", "redos"),
+    ("CORS001", "cross-origin-access", "cors"),
+    ("UPLOAD001", "unrestricted-upload", "upload"),
 ])
 def test_causal_mappings_required_by_the_plan(rule_id, family, verifier):
     entry = cat.classify(rule_id)
@@ -109,7 +112,7 @@ def test_causal_mappings_required_by_the_plan(rule_id, family, verifier):
     "G101", "G110", "G117", "AI404", "PY201", "PY202", "HASH807", "PY203", "TLS001", "G405", "DJANGO_DEBUG001",
     "G403", "CORS780", "DKR001", "K8S001", "AI101", "AI103", "AI503", "AI904", "RAND810", "ORD1014", "CHR1017",
     "CENTER927", "LJUST930", "RJUST933", "BYTEARRAY1008", "PY104", "ENV_URL001",
-    "SER522", "DESER723",
+    "SER522", "DESER723", "UPLOAD753",
 ])
 def test_known_static_only_rules(rule_id):
     entry = cat.classify(rule_id)

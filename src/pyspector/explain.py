@@ -65,7 +65,10 @@ def explain_rule(rule_id: str) -> Dict[str, Any]:
     detection: List[str] = []
     for sink in sinks:
         index = sink.get("vulnerable_parameter_index")
-        line = "taint reaching %s%s" % (sink.get("function_call"), "" if index is None else " (argument %s)" % index)
+        if sink.get("subscript_key"):           # an assignment sink: `response.headers["<key>"] = value`
+            line = "taint assigned to a [%s] subscript" % json.dumps(str(sink["subscript_key"]))
+        else:
+            line = "taint reaching %s%s" % (sink.get("function_call"), "" if index is None else " (argument %s)" % index)
         if line not in detection:               # the same sink declared by two rule files reads once
             detection.append(line)
     if rule.get("ast_match"):

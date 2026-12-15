@@ -34,6 +34,8 @@ _TITLES = {
     "xxe": "XML external entity (XXE)", "redos": "Regular expression denial of service (ReDoS)",
     "nosql-injection": "NoSQL injection", "jwt-forgery": "Forged JWT accepted (signature not verified)",
     "zip-slip": "Archive extraction outside its directory (Zip Slip)",
+    "cross-origin-access": "Cross-origin access to authenticated data (CORS with credentials)",
+    "unrestricted-upload": "Unrestricted file upload served as a page (stored XSS)",
 }
 #: PySpector exploitation outcome -> the outcome Satori's parser understands.
 _OUTCOMES = {"verified": "verified", "not-reproduced": "not-reproduced"}

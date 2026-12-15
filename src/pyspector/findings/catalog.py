@@ -62,6 +62,8 @@ FAMILY_VERIFIERS: Dict[str, str] = {
     "nosql-injection": "nosql",
     "jwt-forgery": "jwt",
     "zip-slip": "zipslip",
+    "cross-origin-access": "cors",
+    "unrestricted-upload": "upload",
 }
 
 #: Every verifier id a causal catalog entry may name.

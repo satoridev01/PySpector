@@ -1621,6 +1621,11 @@ class VerificationEngine:
                     host) else None
                 if relayed:
                     shown["public_callback"] = relayed
+            elif result.oracle is not None and result.oracle.kind == "served-upload":
+                # where the application serves the upload back: what a victim's browser opens
+                served = (result.oracle.data or {}).get("served") or {}
+                if served.get("path"):
+                    shown["served_upload"] = {k: served.get(k) for k in ("path", "status", "content_type")}
             elif result.oracle is not None and result.oracle.kind == "redirect-location" and token:
                 # the redirect named the registered callback host: what a victim's browser opens next
                 location = str((result.oracle.data or {}).get("location") or "")

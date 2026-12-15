@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::enrich::ProbeMap;
 use super::provenance::{merge_preds, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
-use super::sem::astutil::function_params;
+use super::sem::astutil::{const_str, fstr, function_params, subscript_key, walk};
 use super::sem::flow::shape_of;
 use super::sem::payload::{self, SinkSite, TaintFinding};
 use super::sem::requests::{ReqView, REQ_NAME};
@@ -1233,6 +1233,9 @@ fn transfer_function(
                                 let sink_taint = {
                                     let mut found = HashSet::new();
                                     for sink in &ruleset.taint_sinks {
+                                        if sink.subscript_key.is_some() {
+                                            continue;   // an assignment sink, never a call
+                                        }
                                         let matches = if sink.function_call.contains('.') {
                                             // Forward-only: "urllib.request.urlopen".contains("open") would be a FP
                                             call_name.contains(&sink.function_call)
@@ -1474,6 +1477,8 @@ fn transfer_function(
                         }
                     }
                 }
+                // `container["key"] = value`: the assignment sinks (a response header granted from request data)
+                check_subscript_sinks(stmt, &state, ruleset, file_path, content, &mut issues, &*cx);
             }
             // For-loop variable binding: `for x in tainted_collection` → x is tainted.
             // The CFG flattens for-loops so the For node appears as a statement
@@ -1825,6 +1830,9 @@ fn check_sink_and_report(
     // the state as the rules alone would have produced it (built on demand, see `additive` below)
     let mut stripped: Option<TaintState> = None;
     for sink in &ruleset.taint_sinks {
+        if sink.subscript_key.is_some() {
+            continue;   // an assignment sink (see `check_subscript_sinks`), never a call
+        }
         // Matching strategy:
         // - Dotted sink paths ("subprocess.run"): substring match
         // - Method sinks (is_method=true, e.g. "replace", "join", "format"):
@@ -1911,6 +1919,154 @@ fn check_sink_and_report(
             let report = SinkReport { hit: h, state, cx, triggers_on, fstring: false, forced };
             report_issue(ruleset, &sink.vulnerability_id, file_path, call_node, content, issues, Some(&report), additive);
         }
+    }
+}
+
+/// The assignment sinks of `stmt` (`container["key"] = value`, see `TaintSinkRule::subscript_key`): the assigned value
+/// must carry attacker taint (`response.headers["Access-Control-Allow-Origin"] = request.headers.get("Origin")`). A
+/// value assigned only after it was found in an allowlist (`if origin in ALLOWED:`) is not reported. Findings that
+/// fire only because of the request-object model follow the rules of `check_sink_and_report`.
+fn check_subscript_sinks(
+    stmt: &AstNode,
+    state: &TaintState,
+    ruleset: &RuleSet,
+    file_path: &str,
+    content: &str,
+    issues: &mut Vec<Issue>,
+    cx: &FlowCx,
+) {
+    if !ruleset.taint_sinks.iter().any(|s| s.subscript_key.is_some()) {
+        return;
+    }
+    let value = match stmt.children.get("value").and_then(|v| v.get(0)) {
+        Some(v) => v,
+        None => return,
+    };
+    let rq = &cx.env.rq;
+    for target in stmt.children.get("targets").map(|t| t.as_slice()).unwrap_or(&[]) {
+        let key = match subscript_key(target) {
+            Some(k) => k,
+            None => continue,
+        };
+        for sink in &ruleset.taint_sinks {
+            match &sink.subscript_key {
+                Some(wanted) if wanted.eq_ignore_ascii_case(key) => {}
+                _ => continue,
+            }
+            let triggers_on = sink.triggers_on.as_str();
+            let hit = match value_hit(value, state, ruleset, rq, triggers_on) {
+                Some(h) => h,
+                None => continue,
+            };
+            if guarded_by_membership(value, stmt, cx) {
+                continue;
+            }
+            // additive: fires only because of the request-object model (see `TaintOrigin::ReqInput`)
+            let additive = has_req_input(state)
+                && value_hit(value, &strip_req_input(state), ruleset, rq, triggers_on).is_none();
+            if cx.env.additive_only && !additive {
+                continue;
+            }
+            let mut forced: Option<Chain> = None;
+            if additive {
+                // a value wrapped in a sanitizer or a numeric coercion does not reach the sink, and the flow must be
+                // explainable from a request-model source
+                if value.node_type == "Call" && call_neutralises(value, ruleset, triggers_on) {
+                    continue;
+                }
+                let pruned = prune_neutralised(value, ruleset, triggers_on);
+                if value_hit(&pruned, state, ruleset, rq, triggers_on).is_none() {
+                    continue;
+                }
+                if cx.env.known() {
+                    forced = request_chain(&hit, state, cx, triggers_on);
+                    if forced.is_none() {
+                        continue;
+                    }
+                }
+            }
+            vprintln!("[!] VULNERABILITY: Tainted value assigned to the '{}' subscript", key);
+            let report = SinkReport { hit, state, cx, triggers_on, fstring: false, forced };
+            report_issue(ruleset, &sink.vulnerability_id, file_path, target, content, issues, Some(&report), additive);
+        }
+    }
+}
+
+/// Whether the assigned `value` carries attacker taint for a sink with `triggers_on`: one of its names is tainted, or
+/// it calls a taint source that reads attacker data inline (never the operator's own configuration).
+fn value_hit<'n>(value: &'n AstNode, state: &TaintState, ruleset: &RuleSet, rq: &ReqView, triggers_on: &str) -> Option<SinkHit<'n>> {
+    let hit = |inline: Option<&'n AstNode>| SinkHit {
+        arg: Some(value), index: None, keyword: None, receiver: false, direct_names: false, inline,
+    };
+    if extract_names(value, rq).iter().any(|name| is_tainted_for_sink(state, name, triggers_on)) {
+        return Some(hit(None));
+    }
+    let mut calls: Vec<&AstNode> = Vec::new();
+    find_call_sites(value, &mut calls);
+    calls
+        .into_iter()
+        .find(|call| source_call_origin(&get_full_call_name(call), ruleset).map_or(false, |o| o.is_attacker_controlled()))
+        .map(|call| hit(Some(call)))
+}
+
+/// Whether `stmt` sits in the body of an `if name in ALLOWED:` test (see `membership_guards`) of a name its `value`
+/// is built from.
+fn guarded_by_membership(value: &AstNode, stmt: &AstNode, cx: &FlowCx) -> bool {
+    if cx.env.membership_guards.is_empty() {
+        return false;
+    }
+    let names = extract_names(value, &cx.env.rq);
+    cx.env
+        .membership_guards
+        .iter()
+        .any(|(name, first, last)| *first <= stmt.lineno && stmt.lineno <= *last && names.iter().any(|n| n == name))
+}
+
+/// The bodies of the `if name in ALLOWED:` tests of `func` (also as one operand of an `and`), as `(name, first line,
+/// last line)`: inside such a body the value is one of the members of what it was compared with - the Python form of
+/// the allowlist check JSSpector recognises (`if (ALLOWED.includes(origin)) res.setHeader(...)`). `in` a string
+/// literal is a substring test, no such check.
+pub(super) fn membership_guards(func: &AstNode) -> Vec<(String, isize, isize)> {
+    let mut out = Vec::new();
+    walk(func, &mut |node| {
+        if node.node_type == "If" {
+            let body = node.children.get("body").map(|b| b.as_slice()).unwrap_or(&[]);
+            if let (Some(test), Some(first), Some(last)) = (node.children.get("test").and_then(|t| t.get(0)), body.first(), body.last()) {
+                for name in membership_names(test) {
+                    out.push((name, first.lineno, last.end_lineno.max(last.lineno)));
+                }
+            }
+        }
+        true
+    });
+    out
+}
+
+/// The names a test checks for membership: `name in collection`, or such a comparison among the operands of `and`.
+fn membership_names(test: &AstNode) -> Vec<String> {
+    match test.node_type.as_str() {
+        "Compare" => {
+            let ops = test.children.get("ops").map(|o| o.as_slice()).unwrap_or(&[]);
+            let comparators = test.children.get("comparators").map(|c| c.as_slice()).unwrap_or(&[]);
+            let left = test.children.get("left").and_then(|l| l.get(0));
+            let in_collection = ops.len() == 1
+                && ops[0].node_type == "In"
+                && comparators.len() == 1
+                && const_str(&comparators[0]).is_none()
+                && comparators[0].node_type != "JoinedStr";
+            match left {
+                Some(l) if in_collection && l.node_type == "Name" => fstr(l, "id").map(|id| vec![id.to_string()]).unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        }
+        "BoolOp" => {
+            let and = test.children.get("op").and_then(|o| o.get(0)).map_or(false, |o| o.node_type == "And");
+            if !and {
+                return Vec::new();
+            }
+            test.children.get("values").map(|v| v.as_slice()).unwrap_or(&[]).iter().flat_map(membership_names).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2635,5 +2791,47 @@ fn report_issue(ruleset: &RuleSet, vuln_id: &str, file_path: &str, stmt: &AstNod
             vuln_rule.remediation.clone(),
             vuln_rule.cwe.clone(),
         ).with_semantic_ranked(semantic, rank).with_additive(additive));
+    }
+}
+
+#[cfg(test)]
+mod membership_guard_tests {
+    use super::*;
+
+    fn parse(json: &str) -> AstNode {
+        serde_json::from_str(json).expect("test AST")
+    }
+
+    fn name(id: &str, line: isize) -> String {
+        format!(r#"{{"node_type":"Name","lineno":{},"col_offset":0,"fields":{{"id":"{}"}}}}"#, line, id)
+    }
+
+    fn compare_in(left: &str, right: &str, line: isize) -> String {
+        format!(r#"{{"node_type":"Compare","lineno":{},"col_offset":0,"children":{{"left":[{}],"ops":[{{"node_type":"In","lineno":-1,"col_offset":-1}}],"comparators":[{}]}}}}"#,
+                line, left, right)
+    }
+
+    /// `if <test>:` at `line` whose body is one statement per line up to `last`.
+    fn if_stmt(test: &str, line: isize, last: isize) -> String {
+        let body: Vec<String> = ((line + 1)..=last)
+            .map(|l| format!(r#"{{"node_type":"Pass","lineno":{},"col_offset":8,"end_lineno":{},"end_col_offset":12}}"#, l, l))
+            .collect();
+        format!(r#"{{"node_type":"If","lineno":{},"col_offset":4,"children":{{"test":[{}],"body":[{}]}}}}"#, line, test, body.join(","))
+    }
+
+    #[test]
+    fn a_membership_test_guards_its_body_and_a_substring_test_does_not() {
+        let allowlist = if_stmt(&compare_in(&name("origin", 2), &name("ALLOWED", 2), 2), 2, 3);
+        let both = format!(r#"{{"node_type":"BoolOp","lineno":4,"col_offset":7,"children":{{"op":[{{"node_type":"And","lineno":-1,"col_offset":-1}}],"values":[{},{}]}}}}"#,
+                           name("origin", 4), compare_in(&name("origin", 4), &name("ALLOWED", 4), 4));
+        let and_form = if_stmt(&both, 4, 6);
+        let literal = r#"{"node_type":"Constant","lineno":7,"col_offset":17,"fields":{"value":"https://app.example.com"}}"#;
+        let substring = if_stmt(&compare_in(&name("origin", 7), literal, 7), 7, 8);
+        let either = format!(r#"{{"node_type":"BoolOp","lineno":9,"col_offset":7,"children":{{"op":[{{"node_type":"Or","lineno":-1,"col_offset":-1}}],"values":[{},{}]}}}}"#,
+                             name("debug", 9), compare_in(&name("origin", 9), &name("ALLOWED", 9), 9));
+        let or_form = if_stmt(&either, 9, 10);
+        let func = parse(&format!(r#"{{"node_type":"FunctionDef","lineno":1,"col_offset":0,"fields":{{"name":"grant"}},"children":{{"body":[{},{},{},{}]}}}}"#,
+                                  allowlist, and_form, substring, or_form));
+        assert_eq!(membership_guards(&func), vec![("origin".to_string(), 3, 3), ("origin".to_string(), 5, 6)]);
     }
 }

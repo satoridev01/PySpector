@@ -160,7 +160,9 @@
             "redos",
             "nosql-injection",
             "jwt-forgery",
-            "zip-slip"
+            "zip-slip",
+            "cross-origin-access",
+            "unrestricted-upload"
           ]
         },
         "sink_family": {

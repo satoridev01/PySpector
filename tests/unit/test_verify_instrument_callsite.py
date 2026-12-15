@@ -522,3 +522,59 @@ def test_tail_only_name_match_requires_unique_call():
     src = "def f(db):\n    return db.conn.cursor().execute('x')\n"
     res = instrument_source(src, [SinkTarget(sink_id="t", file="m.py", line=2, call="cursor.execute")])
     assert res.rewritten == ["t"]
+
+
+# --------------------------------------------------------------------------------------------
+# assignment sinks: ``container["key"] = value`` (the value is wrapped, the assignment is unchanged)
+# --------------------------------------------------------------------------------------------
+
+HEADERS = '''\
+class Response:
+    def __init__(self):
+        self.headers = {}
+def grant(origin, both=False):
+    response = Response()
+    if origin:
+        response.headers['Access-Control-Allow-Origin'] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+    if both:
+        response.headers["Access-Control-Allow-Origin"] = response.headers["X-Other"] = origin, "x"
+    return response.headers
+print(grant("http://pysassignkey.example"))
+print(grant(None))
+print(grant("pysassignkey", both=True))
+'''
+
+
+def test_an_assignment_sink_records_the_assigned_value_and_assigns_it_unchanged(tmp_path):
+    sink = sink_at(HEADERS, "response.headers['Access-Control-Allow-Origin']",
+                   'response.headers["Access-Control-Allow-Origin"]', sid="cors", col=8)
+    c = compare(tmp_path, {"m.py": HEADERS}, [sink], canaries=["pysassignkey"])
+    assert _assert_equivalent(c, [sink]) == {"cors"}
+    events = [e for e in c.events if e.get("kind") == "sink"]
+    assert len(events) == 2 and all(e["canaries"] == ["pysassignkey"] for e in events)   # grant(None) assigns none
+    assert events[0]["call"] == 'response.headers["Access-Control-Allow-Origin"]' and events[0]["line"] == sink.line
+    text = (c.copy_dir / "m.py").read_text()
+    assert "__pyspector_probe__.passthrough)(origin)" in text
+    # instrumenting the instrumented copy again changes nothing
+    again = instrument_source(text, [sink])
+    assert again.rewritten == ["cors"] and not again.changed
+
+
+def test_an_assignment_sink_is_found_by_its_key_without_regard_to_case_and_never_guessed():
+    src = "def f(r, v):\n    r.headers['access-control-allow-origin'] = v\n    r.headers['X-Other'] = v\n"
+    ok = instrument_source(src, [SinkTarget(sink_id="k", file="m.py", line=2,
+                                            call='r.headers["Access-Control-Allow-Origin"]')])
+    assert ok.rewritten == ["k"] and ok.failed == []
+    for call, line in (('r.headers["X-Missing"]', 2), ('r.headers["Access-Control-Allow-Origin"]', 3),
+                       ('other["Access-Control-Allow-Origin"]', 2)):
+        res = instrument_source(src, [SinkTarget(sink_id="x", file="m.py", line=line, call=call)])
+        assert res.rewritten == [] and res.failed and res.failed[0][0] == "x"
+        assert not res.changed
+
+
+def test_a_tuple_assigned_to_a_subscript_stays_one_value(tmp_path):
+    sink = sink_at(HEADERS, 'response.headers["Access-Control-Allow-Origin"] = response',
+                   'response.headers["Access-Control-Allow-Origin"]', sid="both")
+    c = compare(tmp_path, {"m.py": HEADERS}, [sink], canaries=["pysassignkey"])
+    assert _assert_equivalent(c, [sink]) == {"both"}
