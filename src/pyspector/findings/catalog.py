@@ -28,8 +28,8 @@ import toml
 from pyspector.findings.model import (
     CAUSAL_FAMILIES,
     CLASSIFICATIONS,
+    DRIVEN_SOURCE_KINDS,
     FRAMEWORK_ALIASES,
-    HTTP_SOURCE_KINDS,
     SUPPORTED_FRAMEWORKS,
 )
 
@@ -80,9 +80,9 @@ NON_CAUSAL_FAMILIES: Tuple[str, ...] = (
     "ai-prompt-injection", "ai-agent-tool", "ai-supply-chain", "ai-config",
 )
 
-#: Source kinds that are request-driven: attacker data arrives over HTTP, or as the arguments of an MCP tool, which the
-#: client that calls it chooses.
-REQUEST_DRIVEN_SOURCE_KINDS: Tuple[str, ...] = tuple(HTTP_SOURCE_KINDS) + ("mcp",)
+#: Source kinds that are request-driven: attacker data arrives over HTTP, with a Socket.IO event the app serves, or as
+#: the arguments of an MCP tool, which the client that calls it chooses.
+REQUEST_DRIVEN_SOURCE_KINDS: Tuple[str, ...] = tuple(DRIVEN_SOURCE_KINDS) + ("mcp",)
 
 _UNCLASSIFIED_REASON = "rule id is not present in rule-catalog.toml"
 

@@ -1,6 +1,7 @@
 //! Classification of taint sources into the closed `SOURCE_KINDS` vocabulary
 //! (`http-query|http-form|http-json|http-body|http-header|http-cookie|http-path|http-file|http-any`
-//! for attacker-controlled HTTP input, `cli|env|file|network|unknown` otherwise).
+//! for attacker-controlled HTTP input, `socket-event` for the data of a Socket.IO event, labelled by
+//! the payload from the handler's registration, `cli|env|file|network|unknown` otherwise).
 //!
 //! Classification is purely structural: it looks at the dotted access path of the source
 //! expression (`request.args.get(...)`, `request.GET[...]`, `await request.post()`,
@@ -204,6 +205,7 @@ pub fn location_of_kind(kind: &str) -> &'static str {
         "http-cookie" => "cookie",
         "http-file" => "file",
         "http-body" => "body",
+        "socket-event" => "json",
         _ => "query",
     }
 }
@@ -219,6 +221,7 @@ pub fn encoding_of_kind(kind: &str) -> &'static str {
         "http-cookie" => "cookie",
         "http-file" => "multipart",
         "http-body" => "body",
+        "socket-event" => "socketio",
         _ => "unknown",
     }
 }

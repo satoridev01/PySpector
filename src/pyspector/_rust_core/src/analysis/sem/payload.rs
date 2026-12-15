@@ -114,6 +114,9 @@ pub fn framework_json(entry: Option<&EntryInfo>) -> Value {
     if let (Some(m), Some(map)) = (&e.mcp, out.as_object_mut()) {
         map.insert("mcp".into(), json!({"server": m.server, "name": m.name, "tool": m.tool, "api": m.api}));
     }
+    if let (Some(ev), Some(m)) = (&e.socket, out.as_object_mut()) {
+        m.insert("socketio".into(), json!({"event": ev.event, "namespace": ev.namespace}));
+    }
     out
 }
 
@@ -216,7 +219,13 @@ fn resolve_source(sem: &SemIndex, chain: &Chain, sink_arg: Option<&str>) -> (Val
                 }
                 None if e.request_param.as_deref() == Some(p.as_str()) => "http-any",
                 None => {
-                    if e.is_entry { "http-any" } else { "unknown" }
+                    if e.socket.is_some() {
+                        "socket-event"
+                    } else if e.is_entry {
+                        "http-any"
+                    } else {
+                        "unknown"
+                    }
                 }
             },
             _ => "unknown",
@@ -228,9 +237,13 @@ fn resolve_source(sem: &SemIndex, chain: &Chain, sink_arg: Option<&str>) -> (Val
         // the arguments object of the low-level MCP server's `call_tool` handler: the argument that is read
         let mcp_arguments = kind == Some("mcp")
             && entry.as_ref().and_then(|e| e.mcp.as_ref()).map_or(false, |m| m.api == "lowlevel");
-        // a pydantic/JSON body model: the attacker controls the *field* that reaches the sink; the
-        // `**kwargs` of a Django view: the URL keyword that is read
-        if kind == Some("http-json") || (kind == Some("http-path") && param.as_deref() == Some("kwargs")) || mcp_arguments {
+        // a pydantic/JSON body model or the data of a Socket.IO event: the attacker controls the *field* that
+        // reaches the sink; the `**kwargs` of a Django view: the URL keyword that is read
+        if kind == Some("http-json")
+            || kind == Some("socket-event")
+            || (kind == Some("http-path") && param.as_deref() == Some("kwargs"))
+            || mcp_arguments
+        {
             if let Some(p) = &param {
                 let mut member: Option<String> = None;
                 for s in steps.iter().skip(1) {

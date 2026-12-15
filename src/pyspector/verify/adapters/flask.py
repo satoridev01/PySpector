@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pyspector.findings.model import FindingDescriptor, InputSpec
 from pyspector.verify.adapters import common as C
+from pyspector.verify.adapters._socketio import is_socket_route, socket_request, socket_routes
 from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import LaunchSpec
@@ -1761,6 +1762,11 @@ class FlaskAdapter(FrameworkAdapter):
                 unserved += 0 if r.extras["served"] else 1
             if unserved:
                 notes.append("routes-not-served-by-entrypoint: %d route(s) belong to another application object" % unserved)
+        # Socket.IO event handlers: Flask-SocketIO serves them through the Flask application it wraps
+        sockets = socket_routes(root, proj.files)
+        if sockets:
+            routes.extend(sockets)
+            notes.append("socketio-events: %d event handler(s)" % len(sockets))
         launch, alts, launch_notes = self._plan_launch(root, app_dir, proj, deps, hints, flaskenv, entry, python_version,
                                                        health, databases, native_ok=not wanted)
         notes.extend(launch_notes)
@@ -2128,6 +2134,8 @@ class FlaskAdapter(FrameworkAdapter):
         """Ordered strategies: the one matching the finding's source kind first, then the other
         locations from which the handler reads the same input, filtered to what the route can take
         (body variants need POST/PUT/PATCH/DELETE; ``path`` needs a text-accepting converter)."""
+        if is_socket_route(route):
+            return ["socketio"]
         kind = descriptor.source.kind if descriptor.source else None
         name = self._source_name(descriptor)
         body_method = any(m in C.BODY_METHODS for m in route.methods) or not route.methods
@@ -2193,7 +2201,10 @@ class FlaskAdapter(FrameworkAdapter):
                       value: str, variant: str) -> RequestSpec:
         """Carry ``value`` in the tainted input via ``variant``; siblings get benign values.
 
-        See :func:`pyspector.verify.adapters.common.assemble_request`."""
+        See :func:`pyspector.verify.adapters.common.assemble_request`; a Socket.IO event route gets its event
+        (:func:`pyspector.verify.adapters._socketio.socket_request`)."""
+        if variant == "socketio" and is_socket_route(route):
+            return socket_request(route, descriptor, value)
         if variant not in ("query", "form", "json", "path", "header", "cookie", "multipart", "body"):
             raise ValueError("unknown request variant %r" % (variant,))
         name = self._tainted_name(route, descriptor, variant)

@@ -2703,6 +2703,19 @@ fn extract_cli_tainted_params(func_node: &AstNode) -> EntryPointParams {
         names
     };
 
+    // Socket.IO event handlers (`@socketio.on("run")`, `@sio.event`): what the client sends with the event is
+    // attacker-controlled; python-socketio passes the connection's session id first (`sid`), which the server assigns
+    if super::sem::frameworks::socket_event_of(func_node).is_some() {
+        if let Some(args_node) = func_node.children.get("args").and_then(|v| v.get(0)) {
+            for name in collect_params(args_node) {
+                if name != "sid" {
+                    result.http.push(name);
+                }
+            }
+        }
+        return result;
+    }
+
     if has_http_taint_decorator {
         // HTTP entry point: all params → HttpRequest (attacker-controlled via network)
         if let Some(args_node) = func_node.children.get("args").and_then(|v| v.get(0)) {

@@ -64,6 +64,7 @@ _SOURCE_KIND_TO_LOCATION = {
     "http-path": "path",
     "http-file": "file",
     "mcp": "json",          # a tool's arguments travel as the JSON object of a tools/call request
+    "socket-event": "json",
 }
 _SOURCE_KIND_TO_ENCODING = {
     "http-query": "query",
@@ -75,6 +76,7 @@ _SOURCE_KIND_TO_ENCODING = {
     "http-path": "path",
     "http-file": "multipart",
     "mcp": "json",
+    "socket-event": "socketio",
 }
 _CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
 _NOT_CALLS = frozenset((

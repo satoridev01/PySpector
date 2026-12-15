@@ -162,6 +162,8 @@ def perform_request(
     ``body_b64``, ``elapsed_s``, ``error``, ``final_url``, ``truncated``, ``redirects`` and
     ``redirect_blocked`` (the off-origin URL a followed redirect refused to visit).
     """
+    if spec.get("socketio"):
+        return perform_socketio(spec, base_url, timeout_s=timeout_s)
     started = time.monotonic()
     timeout = float(timeout_s if timeout_s is not None else spec.get("timeout_s") or 10.0)
     deadline = started + timeout
@@ -229,6 +231,127 @@ def perform_request(
         result["error"] = "%s: %s" % (kind, exc)
         if not result["status"]:
             result["status"] = 0
+    result["elapsed_s"] = round(time.monotonic() - started, 6)
+    return result
+
+
+# --------------------------------------------------------------------------------------------
+# Socket.IO events
+# --------------------------------------------------------------------------------------------
+
+_SIO_SEPARATOR = "\x1e"          # Engine.IO v4 separates the packets of one polling payload with a record separator
+_SIO_FILLER = "pyspector"
+
+
+def _sio_call(base_url: str, method: str, target: str, headers: Dict[str, str], body: Optional[str],
+              deadline: float) -> Tuple[int, str]:
+    """One long-polling HTTP call: ``(status, text)``; a timeout or a closed connection raises."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout("deadline exceeded")
+    scheme, host, port = _origin(base_url.rstrip("/") + "/")
+    conn = _connection(scheme, host, port, remaining)
+    hdrs = dict(headers)
+    hdrs.setdefault("Host", "%s:%d" % (host, port) if ":" not in host else "[%s]:%d" % (host, port))
+    data = None
+    if body is not None:
+        data = body.encode("utf-8")
+        hdrs["Content-Type"] = "text/plain;charset=UTF-8"
+        hdrs["Content-Length"] = str(len(data))
+    try:
+        conn.request(method, target, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        raw, _truncated = _read_capped(resp, DEFAULT_MAX_BODY, deadline)
+        return resp.status, raw.decode("utf-8", "replace")
+    finally:
+        conn.close()
+
+
+def perform_socketio(spec: Dict[str, Any], base_url: str, *, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+    """Emit the Socket.IO event ``spec["socketio"]`` describes and report its acknowledgement as a result dict shaped
+    like :func:`perform_request`'s (never raises).
+
+    Speaks Engine.IO v4 long-polling (the transport a Socket.IO client starts on, plain HTTP): open a session, connect
+    the namespace, emit ``[event, *args]`` with an acknowledgement id, poll until the server acknowledges it, then
+    disconnect.  ``spec["json"]`` is the argument at ``position`` among the handler's ``arity`` data arguments; the
+    others carry a fixed filler.  The result's body is ``{"ack": [...], "emitted": [[event, ...], ...]}``: the
+    handler's reply and the events the server emitted to this client meanwhile; status 200 once acknowledged, 204 when
+    the event was delivered but no acknowledgement came before the deadline.  Only the protocol revision Socket.IO 3+
+    servers speak (``EIO=4``) at the path the app serves it under is supported."""
+    started = time.monotonic()
+    timeout = float(timeout_s if timeout_s is not None else spec.get("timeout_s") or 10.0)
+    deadline = started + timeout
+    info = spec.get("socketio") or {}
+    path = "/" + str(info.get("path") or "socket.io").strip("/") + "/"
+    namespace = str(info.get("namespace") or "/")
+    prefix = "" if namespace == "/" else namespace + ","
+    arity = max(int(info.get("arity") or 1), 1)
+    position = min(max(int(info.get("position") or 0), 0), arity - 1)
+    args: List[Any] = [_SIO_FILLER] * arity
+    args[position] = spec.get("json")
+    headers: Dict[str, str] = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
+    cookies = spec.get("cookies") or {}
+    if cookies and "cookie" not in {k.lower() for k in headers}:
+        headers["Cookie"] = "; ".join("%s=%s" % (k, v) for k, v in cookies.items())
+    for key, value in (("Accept-Encoding", "identity"), ("Connection", "close"), ("User-Agent", "pyspector-verify/1")):
+        if key.lower() not in {k.lower() for k in headers}:
+            headers[key] = value
+    opening = path + "?EIO=4&transport=polling&t=%x" % int(time.time() * 1000)
+    result: Dict[str, Any] = {
+        "status": 0, "headers": {}, "header_list": [], "body_b64": "", "elapsed_s": 0.0, "error": None,
+        "final_url": base_url.rstrip("/") + opening, "truncated": False, "redirects": [], "redirect_blocked": None,
+    }
+    session = ""
+    try:
+        status, text = _sio_call(base_url, "GET", opening, headers, None, deadline)
+        first = text.split(_SIO_SEPARATOR)[0]
+        if status != 200 or not first.startswith("0{"):
+            raise ValueError("no Engine.IO open packet (HTTP %d: %s)" % (status, text[:120]))
+        sid = str(json.loads(first[1:]).get("sid") or "")
+        session = path + "?EIO=4&transport=polling&sid=" + quote(sid, safe="")
+        _sio_call(base_url, "POST", session, headers, "40" + prefix, deadline)
+        connected = False
+        while not connected:
+            _status, text = _sio_call(base_url, "GET", session, headers, None, deadline)
+            for packet in text.split(_SIO_SEPARATOR):
+                if packet.startswith("44" + prefix):
+                    raise ValueError("the namespace refused the connection: %s" % packet[2 + len(prefix):][:200])
+                if packet.startswith("40" + prefix):
+                    connected = True
+                elif packet == "2":
+                    _sio_call(base_url, "POST", session, headers, "3", deadline)
+        packet = "42%s1%s" % (prefix, json.dumps([str(info.get("event") or "")] + args, separators=(",", ":")))
+        _sio_call(base_url, "POST", session, headers, packet, deadline)
+        ack: Any = None
+        emitted: List[Any] = []
+        acknowledged = False
+        try:
+            while not acknowledged:
+                _status, text = _sio_call(base_url, "GET", session, headers, None, deadline)
+                for item in text.split(_SIO_SEPARATOR):
+                    if item.startswith("43%s1[" % prefix):
+                        ack, acknowledged = json.loads(item[3 + len(prefix):]), True
+                    elif item.startswith("42" + prefix) and "[" in item:
+                        emitted.append(json.loads(item[item.index("["):]))
+                    elif item == "2":
+                        _sio_call(base_url, "POST", session, headers, "3", deadline)
+                    elif item.startswith("1"):
+                        raise ValueError("the server closed the session")
+        except socket.timeout:
+            pass                    # delivered, not acknowledged before the deadline
+        body = json.dumps({"ack": ack, "emitted": emitted}).encode("utf-8")
+        result.update(status=200 if acknowledged else 204, body_b64=base64.b64encode(body).decode("ascii"),
+                      headers={"content-type": "application/json"},
+                      header_list=[["Content-Type", "application/json"]])
+    except (OSError, http.client.HTTPException, ValueError, UnicodeError) as exc:
+        kind = "timeout" if isinstance(exc, socket.timeout) else type(exc).__name__
+        result["error"] = "%s: %s" % (kind, exc)
+    finally:
+        if session:
+            try:
+                _sio_call(base_url, "POST", session, headers, "41" + prefix, time.monotonic() + 2.0)
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
     result["elapsed_s"] = round(time.monotonic() - started, 6)
     return result
 

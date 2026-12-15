@@ -37,8 +37,8 @@ if TYPE_CHECKING:  # pragma: no cover
 BODY_KINDS = ("json", "form", "multipart", "raw", "none")
 #: Database kinds understood by the engine (``external`` ones yield ``needs-external-database``).
 DB_KINDS = ("sqlite", "postgres", "mysql", "mongo", "other", "none")
-#: Strategy names accepted by :meth:`FrameworkAdapter.build_request`.
-VARIANTS = ("query", "form", "json", "path", "header", "cookie", "multipart", "body")
+#: Strategy names accepted by :meth:`FrameworkAdapter.build_request` (``socketio``: the event of a Socket.IO route).
+VARIANTS = ("query", "form", "json", "path", "header", "cookie", "multipart", "body", "socketio")
 
 
 class AdapterError(Exception):

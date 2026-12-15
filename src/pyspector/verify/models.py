@@ -30,6 +30,9 @@ OUTCOMES = (
     "not-attempted",         # verification was not requested
 )
 
+#: The value a Socket.IO event carries in a data argument of its handler other than the one under test.
+SOCKETIO_FILLER = "pyspector"
+
 #: Oracle kinds that can never be causal proof on their own.
 WEAK_ORACLE_KINDS = ("http-status", "status-code", "error-response", "response-time")
 
@@ -78,6 +81,10 @@ class RequestSpec:
     follow_redirects: bool = False
     timeout_s: float = 10.0
     route: str = ""                                   # the route it targets, parameters written {name}: how it is named
+    #: a Socket.IO event instead of an HTTP request: ``{"event", "namespace", "path", "position", "arity"}``; ``json``
+    #: is the event argument at ``position`` among the handler's ``arity`` data arguments (``oracle/client.py`` sends it
+    #: over Engine.IO long-polling)
+    socketio: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -100,10 +107,23 @@ class RequestSpec:
             follow_redirects=bool(data.get("follow_redirects", False)),
             timeout_s=float(data.get("timeout_s", 10.0)),
             route=str(data.get("route") or ""),
+            socketio=dict(data["socketio"]) if isinstance(data.get("socketio"), dict) else None,
         )
+
+    def socketio_packet(self) -> str:
+        """The Socket.IO packet that emits this event with acknowledgement id 1 (``421["event",...]``)."""
+        info = self.socketio or {}
+        args: List[Any] = [SOCKETIO_FILLER] * max(int(info.get("arity") or 1), 1)
+        position = min(max(int(info.get("position") or 0), 0), len(args) - 1)
+        args[position] = self.json
+        namespace = str(info.get("namespace") or "/")
+        prefix = "" if namespace == "/" else namespace + ","
+        return "42%s1%s" % (prefix, json.dumps([str(info.get("event") or "")] + args, separators=(",", ":")))
 
     def curl(self, base_url: str = "http://127.0.0.1:8000") -> str:
         """A runnable ``curl`` reproduction of this request against ``base_url``."""
+        if self.socketio is not None:
+            return self._socketio_curl(base_url)
         url = base_url.rstrip("/") + self.path
         if self.query:
             pairs = [(k, v) for k, vals in self.query.items() for v in vals]
@@ -134,6 +154,27 @@ class RequestSpec:
             parts += ["--data-raw", self.body]
         parts.append(url)
         return " ".join(shlex.quote(p) for p in parts)
+
+    def _socketio_curl(self, base_url: str) -> str:
+        """The event as ``curl`` calls over Engine.IO long-polling: open a session, connect the namespace, read the
+        connection's answer, emit the event with an acknowledgement id, read the acknowledgement."""
+        info = self.socketio or {}
+        url = base_url.rstrip("/") + "/" + str(info.get("path") or "socket.io").strip("/") + "/?EIO=4&transport=polling"
+        namespace = str(info.get("namespace") or "/")
+        prefix = "" if namespace == "/" else namespace + ","
+        cookie = "; ".join("%s=%s" % (k, v) for k, v in self.cookies.items())
+        common = ["-sS"] + (["-H", "Cookie: " + cookie] if cookie else [])
+        common += [x for k, v in self.headers.items() for x in ("-H", "%s: %s" % (k, v))]
+        quoted = " ".join(shlex.quote(c) for c in common)
+        session = '"%s&sid=$sid"' % url
+        post = "curl %s -X POST -H 'Content-Type: text/plain;charset=UTF-8' --data-raw %%s %s" % (quoted, session)
+        return " && ".join([
+            "sid=$(curl %s %s | sed -E 's/.*\"sid\":\"([^\"]+)\".*/\\1/')" % (quoted, shlex.quote(url)),
+            post % shlex.quote("40" + prefix),
+            "curl %s %s" % (quoted, session),
+            post % shlex.quote(self.socketio_packet()),
+            "curl %s %s" % (quoted, session),
+        ])
 
 
 @dataclass

@@ -122,6 +122,7 @@ from pyspector.verify.adapters.depinfer import (
 )
 from pyspector.verify.sandbox import select_sandbox
 from pyspector.verify.sandbox.base import LaunchSpec, PreparedApp, RunningApp, StartError, VerificationCancelled
+from pyspector.verify.adapters._socketio import socket_refusal
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, postgres_objects_for_failure, services_for_failure
@@ -772,7 +773,8 @@ class VerificationEngine:
         if serving is not None:
             detection, app = serving
             route = adapter.resolve_route(app, descriptor) or route
-        refusal = None if guessed else carrier_refusal(route, descriptor)
+        # a Socket.IO event drives only the families its driver serves, and only from the handler's own route
+        refusal = (None if guessed else carrier_refusal(route, descriptor)) or socket_refusal(route, descriptor)
         if refusal:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason=refusal,
                                       framework=app.framework)

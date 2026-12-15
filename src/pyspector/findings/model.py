@@ -76,6 +76,7 @@ SOURCE_KINDS = (
     "http-file",
     "http-any",
     "mcp",               # an argument of an MCP tool, chosen by the client that calls the tool
+    "socket-event",      # the data a client sends with a Socket.IO event (an argument of its handler)
     "cli",
     "env",
     "file",
@@ -83,9 +84,12 @@ SOURCE_KINDS = (
     "unknown",
 )
 HTTP_SOURCE_KINDS = tuple(k for k in SOURCE_KINDS if k.startswith("http-"))
+#: Source kinds a client of the running app controls: HTTP requests, and Socket.IO events the app serves.
+DRIVEN_SOURCE_KINDS = HTTP_SOURCE_KINDS + ("socket-event",)
 
-#: How the attacker-controlled value is carried by the request.
-REQUEST_ENCODINGS = ("query", "form", "json", "multipart", "path", "header", "cookie", "body", "unknown")
+#: How the attacker-controlled value is carried by the request (``socketio``: an event's data, sent over the
+#: Socket.IO protocol the app serves).
+REQUEST_ENCODINGS = ("query", "form", "json", "multipart", "path", "header", "cookie", "body", "socketio", "unknown")
 
 #: Flow-shape metadata used to select exploit and fix operators.
 FLOW_SHAPES = (
@@ -459,8 +463,8 @@ class FindingDescriptor:
     # Convenience ------------------------------------------------------------------------
     @property
     def is_request_driven(self) -> bool:
-        """True when attacker-controlled data arrives over HTTP."""
-        return self.source is not None and self.source.kind in HTTP_SOURCE_KINDS
+        """True when attacker-controlled data arrives over HTTP (or a Socket.IO event the app serves)."""
+        return self.source is not None and self.source.kind in DRIVEN_SOURCE_KINDS
 
     @property
     def normalized_framework(self) -> Optional[str]:

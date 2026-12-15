@@ -93,6 +93,9 @@ pub struct EntryInfo {
     pub route_paths: Vec<String>,
     /// The MCP server and tool a tool function is registered as (`framework == "mcp"`).
     pub mcp: Option<McpInfo>,
+    /// The Socket.IO event the function handles (`@socketio.on("run")`): its arguments are what the client sends
+    /// with the event, not an HTTP request.
+    pub socket: Option<SocketEvent>,
 }
 
 /// An MCP tool registration: the server object it is registered on and the tool's name.
@@ -107,6 +110,57 @@ pub struct McpInfo {
     pub tool: Option<String>,
     /// `fastmcp` (`@mcp.tool()`) or `lowlevel` (`@server.call_tool()`).
     pub api: &'static str,
+}
+
+/// A Socket.IO event a handler is registered for, and the namespace it is registered in (`None`: the default `/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketEvent {
+    pub event: String,
+    pub namespace: Option<String>,
+}
+
+/// Names Socket.IO servers are bound to in the handlers' modules: Flask-SocketIO's `socketio = SocketIO(app)` and
+/// python-socketio's `sio = socketio.Server()`.
+const SOCKET_SERVERS: [&str; 2] = ["socketio", "sio"];
+/// Events the Socket.IO server raises itself when a connection opens or closes: no event data comes with them.
+const SOCKET_BUILTIN_EVENTS: [&str; 2] = ["connect", "disconnect"];
+
+/// The Socket.IO event `func` is registered for by its decorators: Flask-SocketIO and python-socketio
+/// `@socketio.on("run")` / `@sio.on("run", namespace="/jobs")`, and python-socketio `@sio.event` (the event is the
+/// function's name).  `None` for any other function and for the connection events.
+pub fn socket_event_of(func: &AstNode) -> Option<SocketEvent> {
+    for dec in children(func, "decorator_list") {
+        let (call, target) = if dec.node_type == "Call" {
+            match child(dec, "func") {
+                Some(f) => (Some(dec), f),
+                None => continue,
+            }
+        } else {
+            (None, dec)
+        };
+        if target.node_type != "Attribute" {
+            continue;
+        }
+        let receiver = child(target, "value").filter(|v| v.node_type == "Name").and_then(|v| fstr(v, "id")).unwrap_or("");
+        if !SOCKET_SERVERS.contains(&receiver) {
+            continue;
+        }
+        let event = match (fstr(target, "attr"), call) {
+            (Some("on"), Some(c)) => children(c, "args").first().and_then(const_str).map(|s| s.to_string()),
+            (Some("event"), None) => fstr(func, "name").map(|s| s.to_string()),
+            _ => None,
+        };
+        let event = match event {
+            Some(e) => e,
+            None => continue,
+        };
+        if SOCKET_BUILTIN_EVENTS.contains(&event.as_str()) {
+            return None;
+        }
+        let namespace = call.and_then(|c| keyword(c, "namespace")).and_then(const_str).map(|s| s.to_string());
+        return Some(SocketEvent { event, namespace });
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1780,6 +1834,24 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
         return mcp;
     }
 
+    // ---- Socket.IO event handlers ------------------------------------------------------------------
+    // Not an HTTP route: the handler's arguments arrive with an event over a Socket.IO connection, which the
+    // application object of its module serves (Flask-SocketIO wraps the Flask app it is created with).
+    if let Some(ev) = socket_event_of(func.node) {
+        let flask_socketio = facts.imports.values().any(|m| m == "flask_socketio" || m.starts_with("flask_socketio."));
+        info.framework = if facts.frameworks.len() == 1 {
+            facts.frameworks.iter().next().copied()
+        } else if flask_socketio || facts.frameworks.contains("flask") {
+            Some("flask")
+        } else {
+            None
+        };
+        info.evidence.push(format!("socket.io event {:?}", ev.event));
+        info.is_entry = true;
+        info.socket = Some(ev);
+        return info;
+    }
+
     // ---- framework + route ---------------------------------------------------------------------
     let decorators: Vec<&AstNode> = children(func.node, "decorator_list").iter().collect();
     let mut deco_route: Option<DecoratorRoute> = None;
@@ -2308,5 +2380,49 @@ mod tests {
         for risky in ["", "str", "string", "path", "any", "[^/]+", ".+", "[\\w.-]+", "[a-z/]+", "\\S+", "(a|b)+", "[^a-z]+", "[a-z", "\\d+\\."] {
             assert!(!spec_is_inert(risky), "{:?} must not be inert", risky);
         }
+    }
+
+    fn node(ty: &str, fields: Vec<(&str, serde_json::Value)>, kids: Vec<(&str, Vec<AstNode>)>) -> AstNode {
+        AstNode {
+            node_type: ty.into(),
+            lineno: 1,
+            col_offset: 0,
+            end_lineno: 1,
+            end_col_offset: 1,
+            children: kids.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            fields: fields.into_iter().map(|(k, v)| (k.to_string(), Some(v))).collect(),
+        }
+    }
+
+    fn handler(name: &str, decorator: AstNode) -> AstNode {
+        node("FunctionDef", vec![("name", serde_json::json!(name))], vec![("decorator_list", vec![decorator])])
+    }
+
+    fn on(receiver: &str, attr: &str, event: Option<&str>, namespace: Option<&str>) -> AstNode {
+        let target = node("Attribute", vec![("attr", serde_json::json!(attr))],
+                          vec![("value", vec![node("Name", vec![("id", serde_json::json!(receiver))], vec![])])]);
+        let mut kids = vec![("func", vec![target])];
+        if let Some(e) = event {
+            kids.push(("args", vec![node("Constant", vec![("value", serde_json::json!(e))], vec![])]));
+        }
+        if let Some(ns) = namespace {
+            let value = node("Constant", vec![("value", serde_json::json!(ns))], vec![]);
+            kids.push(("keywords", vec![node("keyword", vec![("arg", serde_json::json!("namespace"))], vec![("value", vec![value])])]));
+        }
+        node("Call", vec![], kids)
+    }
+
+    #[test]
+    fn socket_io_decorators_name_the_event_their_handler_receives() {
+        let ev = socket_event_of(&handler("run", on("socketio", "on", Some("run job"), None))).unwrap();
+        assert_eq!((ev.event.as_str(), ev.namespace), ("run job", None));
+        let ev = socket_event_of(&handler("h", on("sio", "on", Some("run"), Some("/jobs")))).unwrap();
+        assert_eq!((ev.event.as_str(), ev.namespace.as_deref()), ("run", Some("/jobs")));
+        let bare = node("Attribute", vec![("attr", serde_json::json!("event"))],
+                        vec![("value", vec![node("Name", vec![("id", serde_json::json!("sio"))], vec![])])]);
+        assert_eq!(socket_event_of(&handler("convert", bare)).map(|e| e.event), Some("convert".to_string()));
+        // connection events carry no event data; other receivers are not Socket.IO servers
+        assert!(socket_event_of(&handler("c", on("socketio", "on", Some("connect"), None))).is_none());
+        assert!(socket_event_of(&handler("h", on("emitter", "on", Some("run"), None))).is_none());
     }
 }

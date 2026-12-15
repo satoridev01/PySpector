@@ -137,7 +137,14 @@ def tainted_slot(request: RequestSpec, tokens: Sequence[str], name: Optional[str
         fields.extend(("query", key, str(v)) for v in values)
     for key, values in (request.form or {}).items():
         fields.extend(("form field", key, str(v)) for v in values)
-    fields.extend(_json_fields(request.json))
+    event = (request.socketio or {}).get("event") if request.socketio else None
+    if event and isinstance(request.json, dict):
+        label = "Socket.IO event %r field" % event
+        fields.extend((label, str(k), v if isinstance(v, str) else json.dumps(v)) for k, v in request.json.items())
+    elif event and request.json is not None:
+        fields.append(("Socket.IO event %r data" % event, "", str(request.json)))
+    else:
+        fields.extend(_json_fields(request.json))
     for key, value in (request.cookies or {}).items():
         fields.append(("cookie", key, str(value)))
     if request.body:

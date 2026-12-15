@@ -182,6 +182,7 @@
             "http-file",
             "http-any",
             "mcp",
+            "socket-event",
             "cli",
             "env",
             "file",

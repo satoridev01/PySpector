@@ -184,6 +184,7 @@
             "http-file",
             "http-any",
             "mcp",
+            "socket-event",
             "cli",
             "env",
             "file",
@@ -1227,6 +1228,7 @@
                 "header",
                 "cookie",
                 "body",
+                "socketio",
                 "unknown"
               ]
             }

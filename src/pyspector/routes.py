@@ -4,6 +4,8 @@ Every framework adapter (Flask, FastAPI/Starlette, Django/DRF, aiohttp) recovers
 statically - nothing of the project runs - with the inputs each handler reads and whether it checks
 authentication.  This module lists them as a table, as JSON, or as an OpenAPI 3.1 document.  The tools of an MCP
 server are entry points too: they are listed with the method ``TOOL`` and the tool's name (no OpenAPI operation).
+The Socket.IO events an application serves are listed too (method ``SOCKETIO``, the server's path and the event);
+OpenAPI has no place for them.
 
 Python 3.9 compatible.
 """
@@ -76,6 +78,9 @@ def collect(root: Path) -> List[Dict[str, Any]]:
                 entry.update(methods=["TOOL"], path=str(route.extras.get("mcp_tool") or "*"),
                              server=route.extras.get("mcp_server_name") or route.extras.get("mcp_server"),
                              transport=route.extras.get("mcp_transport"))
+            event = route.extras.get("socketio")
+            if event:
+                entry["socketio"] = {"event": event.get("event"), "namespace": event.get("namespace") or "/"}
             out.append(entry)
     out.sort(key=lambda r: (r.get("app_dir", ""), r.get("path", ""), ",".join(r.get("methods", [])), r.get("file") or ""))
     return out
@@ -94,7 +99,11 @@ def render_table(routes: Sequence[Dict[str, Any]]) -> str:
         handler = "%s (%s)" % (r["handler"], where) if r.get("handler") else where
         if not r["served"]:
             handler += " [another application object serves it]"
-        rows.append((",".join(r["methods"]), r["path"], r["auth"], inputs, handler))
+        path = r["path"]
+        event = r.get("socketio")
+        if event:
+            path += " event %r%s" % (event["event"], "" if event["namespace"] == "/" else " in " + event["namespace"])
+        rows.append((",".join(r["methods"]), path, r["auth"], inputs, handler))
     if len(rows) == 1:
         return "\n".join(["No HTTP routes found."] + ["error: " + e for e in errors]) + "\n"
     widths = [max(len(row[i]) for row in rows) for i in range(4)]
