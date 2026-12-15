@@ -107,7 +107,8 @@ class Reporter:
     ``schema_version``, ``scanner``, ``git`` and ``verify``.  The v2 keys are emitted as soon as any of the
     keyword-only context arguments (``scan_root``, ``descriptors``, ``verification``, ``fixes``, ``meta``) is
     given - the CLI always gives them; a ``Reporter(issues, fmt)`` built exactly as before produces exactly the
-    v1 output it always did.  Console, SARIF and HTML are v1-shaped.
+    v1 output it always did.  Console, SARIF and HTML are v1-shaped; after a verification, console and HTML add
+    below each verified finding its proof and fix (``explain.render_proof``).
     """
 
     def __init__(
@@ -144,6 +145,28 @@ class Reporter:
             self.descriptors = None
         return self.descriptors
 
+    def _proofs(self) -> Dict[int, Dict[str, Any]]:
+        """The JSON report's ``exploitation``, ``poc`` and ``fix`` fields of each verified finding, by its index in
+        ``issues`` (empty when the scan did not verify)."""
+        if not self.verification:
+            return {}
+        descriptors = self._descriptors()
+        if descriptors is None:
+            return {}
+        proofs: Dict[int, Dict[str, Any]] = {}
+        for index, descriptor in enumerate(descriptors):
+            verification = self.verification.get(descriptor.finding_id)
+            if verification is None:
+                continue
+            fields = verification.to_report_fields()
+            if fields["exploitation"].get("outcome") != "verified":
+                continue
+            fix = (self.fixes or {}).get(descriptor.finding_id)
+            if fix is not None:
+                fields.update(fix.to_report_fields())
+            proofs[index] = fields
+        return proofs
+
     def generate(self) -> str:
         if self.format == "json":
             return self.to_json()
@@ -160,6 +183,8 @@ class Reporter:
 
         output = []
         severity_order = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+        proofs = self._proofs()
+        position = {id(issue): index for index, issue in enumerate(self.issues)} if proofs else {}
 
         issues_by_severity: dict[str, list] = {}
         for issue in self.issues:
@@ -182,12 +207,18 @@ class Reporter:
             output.append(f"{'='*60}")
 
             for issue in sorted_issues:
-                output.append(
+                block = (
                     f"\n[+] Rule ID: {issue.rule_id}\n"
                     f"    Description: {issue.description}\n"
                     f"    File: {issue.file_path}:{issue.line_number}\n"
                     f"    Code: `{issue.code.strip()}`"
                 )
+                proof = proofs.get(position.get(id(issue), -1))
+                if proof is not None:
+                    from pyspector.explain import render_proof
+
+                    block += "".join("\n    " + line for line in render_proof(proof))
+                output.append(block)
 
         return "\n".join(output)
 
@@ -409,7 +440,8 @@ class Reporter:
         </tr>
         """
 
-        for issue in self.issues:
+        proofs = self._proofs()
+        for index, issue in enumerate(self.issues):
             html += f"""
             <tr>
                 <td style='padding: 8px;'>{html_module.escape(issue.file_path)}</td>
@@ -417,6 +449,15 @@ class Reporter:
                 <td style='padding: 8px;'>{html_module.escape(str(issue.severity))}</td>
                 <td style='padding: 8px;'>{html_module.escape(issue.description)}</td>
                 <td style='padding: 8px;'><pre><code>{html_module.escape(issue.code)}</code></pre></td>
+            </tr>
+            """
+            if index in proofs:
+                from pyspector.explain import render_proof
+
+                proof = html_module.escape("\n".join(render_proof(proofs[index])))
+                html += f"""
+            <tr>
+                <td colspan='5' style='padding: 8px;'><pre><code>{proof}</code></pre></td>
             </tr>
             """
 

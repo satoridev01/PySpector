@@ -126,6 +126,56 @@ def find_in_report(report: Dict[str, Any], ref: str) -> Dict[str, Any]:
     return matches[0]
 
 
+#: Lines of a proven fix diff the console and HTML reports show (the JSON report and this command show all of it):
+#: 63 of the 65 proven diffs of verified findings in the online runs had at most 120 lines.
+PROOF_DIFF_LINES = 120
+#: Characters of their evidence line (the ``how`` of a verified exploitation had at most 249 in the same runs).
+PROOF_EVIDENCE_CHARS = 500
+
+
+def exploitation_line(exploitation: Dict[str, Any]) -> str:
+    return "Exploitation: %s%s" % (exploitation.get("outcome"),
+                                   ": %s" % exploitation["reason"] if exploitation.get("reason") else "")
+
+
+def reproduction_line(poc: Dict[str, Any]) -> Optional[str]:
+    return "Reproduction: %s" % poc["command"] if poc.get("command") else None
+
+
+def fix_line(fix: Dict[str, Any]) -> str:
+    return "Fix: %s%s" % (fix.get("outcome"), " (%s)" % fix["operator"] if fix.get("operator") else "")
+
+
+def render_proof(issue: Dict[str, Any], max_diff_lines: int = PROOF_DIFF_LINES,
+                 max_evidence_chars: int = PROOF_EVIDENCE_CHARS) -> List[str]:
+    """The proof of a *verified* finding of a v2 report, as the console and HTML reports show it below the finding:
+    the outcome, the reproduction command, one evidence line and the fix - with its diff, indented, when the fix
+    was proven (at most ``max_diff_lines`` lines, then a note).  Empty for a finding that was not verified."""
+    exploitation = issue.get("exploitation") or {}
+    if exploitation.get("outcome") != "verified":
+        return []
+    lines = [exploitation_line(exploitation)]
+    reproduction = reproduction_line(issue.get("poc") or {})
+    if reproduction:
+        lines.append(reproduction)
+    evidence = " ".join(str(exploitation.get("how") or "").split())
+    if evidence:
+        if len(evidence) > max_evidence_chars:
+            evidence = evidence[:max_evidence_chars - 3].rstrip() + "..."
+        lines.append("Evidence: %s" % evidence)
+    fix = issue.get("fix") or {}
+    if fix:
+        lines.append(fix_line(fix))
+        diff = str(fix.get("diff") or "").rstrip("\n") if fix.get("outcome") == "proven" else ""
+        if diff:
+            diff_lines = diff.split("\n")
+            lines.extend("  " + line for line in diff_lines[:max_diff_lines])
+            if len(diff_lines) > max_diff_lines:
+                lines.append("  [%d more lines of the diff: the JSON report (-f json) has all of it]"
+                             % (len(diff_lines) - max_diff_lines))
+    return lines
+
+
 def render_finding(issue: Dict[str, Any]) -> str:
     """One finding: what, where, the flow, whether it was proven exploitable, and its fix."""
     lines = ["%s  %s" % (issue.get("finding_id") or issue.get("fingerprint", "")[:16], issue.get("description", "")),
@@ -143,16 +193,15 @@ def render_finding(issue: Dict[str, Any]) -> str:
                                                " (%s)" % issue["family"] if issue.get("family") else ""))
     exploitation = issue.get("exploitation") or {}
     if exploitation:
-        lines.append("Exploitation: %s%s" % (exploitation.get("outcome"),
-                                             ": %s" % exploitation["reason"] if exploitation.get("reason") else ""))
+        lines.append(exploitation_line(exploitation))
     if issue.get("cvss_vector") or issue.get("cvss"):
         lines.append("CVSS: %s" % (issue.get("cvss_vector") or json.dumps(issue.get("cvss"))))
-    poc = issue.get("poc") or {}
-    if poc.get("command"):
-        lines.append("Reproduction: %s" % poc["command"])
+    reproduction = reproduction_line(issue.get("poc") or {})
+    if reproduction:
+        lines.append(reproduction)
     fix = issue.get("fix") or {}
     if fix:
-        lines.append("Fix: %s%s" % (fix.get("outcome"), " (%s)" % fix["operator"] if fix.get("operator") else ""))
+        lines.append(fix_line(fix))
         if fix.get("diff"):
             lines.append(fix["diff"].rstrip())
     if issue.get("remediation"):
