@@ -2,7 +2,8 @@
 
 Every framework adapter (Flask, FastAPI/Starlette, Django/DRF, aiohttp) recovers its applications' routes
 statically - nothing of the project runs - with the inputs each handler reads and whether it checks
-authentication.  This module lists them as a table, as JSON, or as an OpenAPI 3.1 document.
+authentication.  This module lists them as a table, as JSON, or as an OpenAPI 3.1 document.  The tools of an MCP
+server are entry points too: they are listed with the method ``TOOL`` and the tool's name (no OpenAPI operation).
 
 Python 3.9 compatible.
 """
@@ -60,7 +61,7 @@ def collect(root: Path) -> List[Dict[str, Any]]:
             if key in seen:
                 continue
             seen.add(key)
-            out.append({
+            entry = {
                 "framework": app.framework, "app_dir": app.app_dir or ".",
                 "entry": app.entrypoint, "served": route.extras.get("served", True) is not False,
                 "methods": sorted(m.upper() for m in route.methods) or ["GET"], "path": route.path,
@@ -68,7 +69,14 @@ def collect(root: Path) -> List[Dict[str, Any]]:
                 "auth": _auth(route.auth_required), "body": route.body_kind,
                 "inputs": [{"name": p.name, "location": p.location, "required": p.required, "type": p.type_hint}
                            for p in route.params],
-            })
+            }
+            if route.extras.get("mcp_api"):
+                # an MCP tool: called by name over the server's transport, not at an HTTP path of its own (``*``:
+                # the low-level server's call_tool handler, which serves every tool the server lists)
+                entry.update(methods=["TOOL"], path=str(route.extras.get("mcp_tool") or "*"),
+                             server=route.extras.get("mcp_server_name") or route.extras.get("mcp_server"),
+                             transport=route.extras.get("mcp_transport"))
+            out.append(entry)
     out.sort(key=lambda r: (r.get("app_dir", ""), r.get("path", ""), ",".join(r.get("methods", [])), r.get("file") or ""))
     return out
 
@@ -101,7 +109,7 @@ def openapi_document(routes: Sequence[Dict[str, Any]], title: str, version: str 
     paths: Dict[str, Dict[str, Any]] = {}
     used_ids: Dict[str, int] = {}
     for r in routes:
-        if "error" in r:
+        if "error" in r or r.get("methods") == ["TOOL"]:      # an MCP tool is no HTTP operation of the app
             continue
         item = paths.setdefault(openapi_path(r["path"]), {})
         templated = set(re.findall(r"\{([A-Za-z_]\w*)\}", openapi_path(r["path"])))

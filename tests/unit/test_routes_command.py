@@ -87,3 +87,32 @@ def test_a_project_without_a_web_application_has_no_routes(tmp_path):
     from pyspector.routes import render_table
 
     assert collect(tmp_path) == [] and render_table([]) == "No HTTP routes found.\n"
+
+
+def test_the_tools_of_an_mcp_server_are_listed_as_entry_points(tmp_path):
+    from pyspector.routes import render_table
+
+    (tmp_path / "requirements.txt").write_text("mcp\n")
+    (tmp_path / "server.py").write_text(textwrap.dedent('''
+        from mcp.server.fastmcp import FastMCP
+
+        mcp = FastMCP("notes")
+
+
+        @mcp.tool()
+        def count_lines(name: str, limit: int = 10) -> str:
+            return name
+
+
+        if __name__ == "__main__":
+            mcp.run()
+    '''))
+    (tool,) = collect(tmp_path)
+    assert (tool["framework"], tool["methods"], tool["path"], tool["handler"]) == (
+        "mcp", ["TOOL"], "count_lines", "count_lines")
+    assert tool["server"] == "notes" and tool["transport"] == "stdio"
+    assert [(i["name"], i["required"], i["type"]) for i in tool["inputs"]] == [("name", True, "str"),
+                                                                             ("limit", False, "int")]
+    row = next(line for line in render_table([tool]).splitlines() if line.startswith("TOOL"))
+    assert row.split()[:2] == ["TOOL", "count_lines"]
+    assert openapi_document([tool], title="notes")["paths"] == {}         # a tool is no HTTP operation
