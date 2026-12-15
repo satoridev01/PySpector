@@ -113,7 +113,7 @@ from pyspector.verify.adapters.depinfer import (
     with_install,
 )
 from pyspector.verify.sandbox import select_sandbox
-from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError, VerificationCancelled
+from pyspector.verify.sandbox.base import LaunchSpec, PreparedApp, RunningApp, StartError, VerificationCancelled
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, postgres_objects_for_failure, services_for_failure
@@ -175,6 +175,34 @@ def _http_transcript(response: Any, limit: int = _POC_OUTPUT_LIMIT) -> Tuple[str
     return transcript, "", 0
 #: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
 MAX_DEPENDENCY_RETRIES = 5
+#: Restarts of one app that make writable a directory a request found read-only (``Read-only file system`` while it
+#: served a finding's attempts: 34 repositories of run43-30d in two and a half days, after a start that wrote nothing).
+MAX_RUNTIME_WRITABLE = 2
+_READ_ONLY_LINE = re.compile(r"[^\n]*Read-only file system: '[^'\n]+'[^\n]*")
+
+
+def runtime_writable(launch: LaunchSpec, result: "VerificationResult", logs: str,
+                     root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str]]:
+    """``(launch, note)`` with the directory writable that the app could not write while serving ``result``'s
+    attempts (their responses, then the app's log), as the start remedies make it for a write at startup; ``None``
+    when nothing it served met a read-only directory, or that directory is writable already."""
+    texts = [a.body_excerpt + "\n" + a.detail for a in result.attempts] + [logs or ""]
+    lines: List[str] = []
+    for text in texts:
+        for match in _READ_ONLY_LINE.finditer(text):
+            if match.group(0) not in lines:
+                lines.append(match.group(0))
+    new = launch
+    for line in lines:
+        # every directory the requests met (an export directory, then the uploads beside it): one restart for all
+        found = remedy(new, line, root=root)
+        if found is not None and found[1] in ("writable-dir", "scratch-dir"):
+            new = found[0]
+    made = [d for d in list(new.seeded_dirs) + list(new.writable_dirs) + list(new.scratch_dirs)
+            if d not in list(launch.seeded_dirs) + list(launch.writable_dirs) + list(launch.scratch_dirs)]
+    if not made:
+        return None
+    return new, "verify: requests make the app write %s; made it writable" % ", ".join(made)
 #: Start failures that no other launch or extra dependency can fix.
 _FATAL_START_REASONS = frozenset({"docker-unavailable", "not-disposable", "needs-external-database", "copy-failed"})
 _DEFAULT_LEGIT_STATUSES = tuple(range(200, 400))
@@ -833,6 +861,7 @@ class VerificationEngine:
                 with events.phase("verify.routes", app=group.key[1]) as extra:
                     extra["aligned"] = self._align_routes(group.app, group.descriptors, running)
                 gated: List[Tuple[str, str]] = []   # (gate, route) of each consecutive finding stopped at a gate
+                writable_restarts = 0
                 for descriptor in group.descriptors:
                     self._check_cancelled()
                     if descriptor.finding_id in results:
@@ -850,17 +879,35 @@ class VerificationEngine:
                     verifier = getattr(descriptor, "_pyspector_verifier")
                     route = getattr(descriptor, "_pyspector_route")
                     with events.phase("verify.plan", finding=descriptor.finding_id) as extra:
-                        try:
-                            result = self._verify_one(descriptor, verifier, group.app, route, group.adapter,
-                                                      running, instrumented, prepared, events)
-                        except VerificationCancelled:
-                            raise
-                        except Exception as exc:  # noqa: BLE001 - one bad finding must not sink the others
-                            result = VerificationResult(
-                                finding_id=descriptor.finding_id, outcome="inconclusive",
-                                reason="verifier-error: %s: %s" % (type(exc).__name__, exc),
-                                verifier=verifier.id, framework=group.app.framework)
+                        result = self._verify_guarded(descriptor, verifier, group, route, running, instrumented,
+                                                      prepared, events)
                         extra["outcome"] = result.outcome
+                    while result.outcome != "verified" and writable_restarts < MAX_RUNTIME_WRITABLE:
+                        remedied = runtime_writable(group.app.launch, result, _recent_logs(running), copy_dir)
+                        if remedied is None:
+                            break
+                        # the app could not write a directory while it served the attempts: it restarts with that
+                        # directory writable (the image is the same) and the finding is tried again
+                        writable_restarts += 1
+                        previous = group.app.launch
+                        running.stop()
+                        prepared.cleanup()
+                        group.app.launch = remedied[0]
+                        events.emit("verify.runtime.remedy", app=group.key[1], remedy="writable")
+                        try:
+                            prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
+                                                                        events, run_id)
+                        except StartError:
+                            group.app.launch = previous
+                            prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
+                                                                        events, run_id)
+                            break
+                        if remedied[1] not in group.app.notes:
+                            group.app.notes.append(remedied[1])
+                        with events.phase("verify.plan", finding=descriptor.finding_id) as extra:
+                            result = self._verify_guarded(descriptor, verifier, group, route, running,
+                                                          instrumented, prepared, events)
+                            extra["outcome"] = result.outcome
                     results[descriptor.finding_id] = result
                     gate = _gate_of(result)
                     gated = gated + [(gate, str(getattr(route, "path", "")))] if gate else []
@@ -872,6 +919,21 @@ class VerificationEngine:
             if not self.options.keep_artifacts:
                 _rmtree_quiet(copy_dir)
                 _rmtree_quiet(probe_dir)
+
+    def _verify_guarded(self, descriptor: FindingDescriptor, verifier: FamilyVerifier, group: "_AppGroup",
+                        route: Any, running: RunningApp, instrumented: InstrumentResult, prepared: PreparedApp,
+                        events: EventLog) -> VerificationResult:
+        """:meth:`_verify_one`, with an unexpected error of the verifier as this finding's inconclusive result."""
+        try:
+            return self._verify_one(descriptor, verifier, group.app, route, group.adapter, running, instrumented,
+                                    prepared, events)
+        except VerificationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bad finding must not sink the others
+            return VerificationResult(
+                finding_id=descriptor.finding_id, outcome="inconclusive",
+                reason="verifier-error: %s: %s" % (type(exc).__name__, exc),
+                verifier=verifier.id, framework=group.app.framework)
 
     @staticmethod
     def _align_routes(app: Any, descriptors: Sequence[FindingDescriptor], running: RunningApp) -> int:
@@ -1766,6 +1828,14 @@ GATE_STREAK = 4       # consecutive findings refused by the same gate of the app
 GATE_ROUTES = 3       # ... on at least this many different routes, before its other findings are skipped
 _LOCAL_ONLY = re.compile(r"local_peer|loopback|localhost only|only (?:reachable|accessible|available) from|this "
                          r"computer|local (?:requests|clients|connections) only|requêtes locales|lokale", re.I)
+
+
+def _recent_logs(running: RunningApp, limit: int = 20000) -> str:
+    """The end of the running app's log (empty when the sandbox cannot read it)."""
+    try:
+        return (running.logs() or "")[-limit:]
+    except Exception:  # noqa: BLE001 - a log is evidence, never a reason to stop
+        return ""
 
 
 def _gate_of(result: Any) -> Optional[str]:

@@ -171,6 +171,11 @@ def _writable_rel(path: str, root: Optional[Path], workdir: str) -> Optional[Tup
         return None
     if root is None:
         return rel, False
+    parent = posixpath.dirname(rel)
+    if parent and not (Path(root) / rel).exists() and (Path(root) / parent).is_dir():
+        # a directory the app creates inside one the project ships (``storage/exports/<id>`` in a shipped
+        # ``storage/exports``): the next request creates another one there, so the shipped one becomes writable
+        rel = parent
     target = (Path(root) / rel) if rel != "." else Path(root)
     populated = target.is_dir() and any(target.iterdir())
     return rel, populated
