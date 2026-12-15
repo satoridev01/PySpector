@@ -109,6 +109,10 @@ DISCOVERY_COVERAGE = "discovery.json"
 IMAGE_MAX_AGE_S = 3600.0
 #: Seconds an idle worker waits before it looks at the free-disk floor again.
 DISK_LEASE_POLL_S = 1.0
+#: While Satori's first listing of the repositories it already holds fails, the pass waits this long before it
+#: lists again, doubling up to :data:`REPORTED_RETRY_CAP_S`.
+REPORTED_RETRY_S = 60.0
+REPORTED_RETRY_CAP_S = 600.0
 
 
 def _verification_concurrency(plan: ResourcePlan, worker_ceiling: int) -> int:
@@ -508,11 +512,14 @@ class OnlineController:
         self._resources = {}
         run_dir.clear_stop()           # we hold the lock: a stop flag found now is stale
 
-    def _reported_repositories(self, events: EventLog) -> Optional[Any]:
+    def _reported_repositories(self, events: EventLog, run_dir: Optional[RunDir] = None) -> Optional[Any]:
         """The repositories Satori already holds an issue or advisory for, listed before the first job: a run that
         synchronizes with Satori does not analyze them again (``--analyze-reported`` does).  The listing is
-        mandatory, as JSSpector's: when it fails the pass stops (it would report those repositories twice); a later
-        refresh that fails keeps the last set."""
+        mandatory, as JSSpector's: no repository starts before it succeeded (it would report those repositories
+        twice).  While it fails, the pass waits and lists again (after :data:`REPORTED_RETRY_S`, doubling up to
+        :data:`REPORTED_RETRY_CAP_S`) instead of failing: on a slow or unreachable Satori a failed pass was relaunched
+        only to fail the same way.  A stop request ends the wait (the pass then starts nothing); a later refresh that
+        fails keeps the last set."""
         opts = self.options
         if not opts.satori_sync or opts.analyze_reported or opts.dry_run or opts.local_only:
             return None
@@ -522,14 +529,32 @@ class OnlineController:
         from pyspector.online.satori import ReportedRepositories
 
         reported = ReportedRepositories(client)
-        count = reported.load()
-        if count is None:
-            from pyspector.online.satori import SatoriError
+        wait = REPORTED_RETRY_S
+        while True:
+            count = reported.load()
+            if count is not None:
+                events.emit("satori.reported", ok=True, repositories=count)
+                return reported
+            events.emit("satori.reported", ok=False, error=reported.error, retry_s=wait)
+            self.progress("Satori's listing of the repositories it already holds failed (%s): no repository starts "
+                          "until it succeeds; listing again in %.0fs" % (reported.error, wait))
+            if self._stop_while_waiting(wait, run_dir):
+                return None
+            wait = min(wait * 2, REPORTED_RETRY_CAP_S)
 
-            events.emit("satori.reported", ok=False, error=reported.error)
-            raise SatoriError("cannot list the repositories Satori already holds: %s" % reported.error)
-        events.emit("satori.reported", ok=True, repositories=count)
-        return reported
+    def _stop_while_waiting(self, seconds: float, run_dir: Optional[RunDir]) -> bool:
+        """Wait ``seconds`` before work starts; ``True`` as soon as the pass is asked to stop (a signal, a request or
+        the stop flag, which is then requested)."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if not self._stop.is_set() and run_dir is not None and run_dir.stop_requested():
+                self.request_stop("stop flag")
+            if self._stop.is_set() or self._hard.is_set():
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self._stop.wait(min(1.0, left))
 
     def _install_signal_handlers(self) -> Dict[int, Any]:
         if threading.current_thread() is not threading.main_thread():
@@ -613,7 +638,7 @@ class OnlineController:
             self._clone_health.on_change = lambda change: self._network_changed(events, change)
             if opts.satori_sync and not opts.dry_run:
                 self._install_callbacks(events)
-            self._reported = self._reported_repositories(events)
+            self._reported = self._reported_repositories(events, run_dir)
             if opts.resume:
                 counts["recovered"] = queue.recover_inflight()
                 if counts["recovered"]:

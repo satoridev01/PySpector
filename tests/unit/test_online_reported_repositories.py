@@ -111,16 +111,92 @@ def test_the_controller_lists_them_only_for_a_run_that_synchronizes_with_satori(
         assert OnlineController(options)._reported_repositories(events) is None
 
 
-def test_a_pass_whose_first_listing_fails_does_not_start(tmp_path: Path):
+def failing_calls(n):
+    """``fail`` for :func:`listing_runner`: the first ``n`` calls fail."""
+    count = [0]
+
+    def fail():
+        count[0] += 1
+        return count[0] <= n
+
+    return fail
+
+
+def test_a_page_that_fails_is_asked_again_with_the_listing_timeout():
+    from pyspector.online.satori import LISTING_PAGE_TIMEOUT_S, LISTING_PAGE_TRIES
+
+    calls, timeouts = [], []
+    runner = listing_runner({"issues": [[{"repository": "owner/app"}]]}, calls, fail=failing_calls(LISTING_PAGE_TRIES - 1))
+
+    def timed(argv, env, timeout):
+        timeouts.append(timeout)
+        return runner(argv, env, timeout)
+
+    client = SatoriClient(runner=timed, env={"PATH": "/bin"})
+    assert client.listed_repositories("issues") == {"owner/app"}
+    assert len(calls) == LISTING_PAGE_TRIES and set(timeouts) == {LISTING_PAGE_TIMEOUT_S}
+
+
+def test_a_page_that_times_out_every_try_fails_the_listing_and_a_refused_account_is_not_asked_again():
     import pytest
 
+    from pyspector.online.satori import LISTING_PAGE_TRIES, SatoriError
+
+    calls = []
+
+    def slow(argv, env, timeout):
+        calls.append(argv)
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    with pytest.raises(SatoriError, match="timed out"):
+        SatoriClient(runner=slow, env={"PATH": "/bin"}).listed_repositories("issues")
+    assert len(calls) == LISTING_PAGE_TRIES
+    refused = []
+
+    def unauthorized(argv, env, timeout):
+        refused.append(argv)
+        return subprocess.CompletedProcess(argv, 1, stdout='{"status_code": 401, "detail": "Invalid token"}', stderr="")
+
+    with pytest.raises(SatoriError) as raised:
+        SatoriClient(runner=unauthorized, env={"PATH": "/bin"}).listed_repositories("issues")
+    assert raised.value.account_refused and len(refused) == 1
+
+
+def controller_with(tmp_path: Path, runner):
     from pyspector.online.controller import OnlineController
     from pyspector.online.pipeline import OnlineOptions
-    from pyspector.online.satori import SatoriError
+
+    client = SatoriClient(runner=runner, env={"PATH": "/bin"})
+    return OnlineController(OnlineOptions(state_dir=str(tmp_path / "state"), runtime="docker", repos_file="x",
+                                          satori_client=client, satori_sync=True))
+
+
+def test_a_pass_whose_first_listing_fails_starts_nothing_and_lists_again_until_it_succeeds(tmp_path: Path, monkeypatch):
+    from pyspector.online import controller as ctl
+    from pyspector.online.satori import LISTING_PAGE_TRIES
     from pyspector.telemetry import EventLog
 
-    client = SatoriClient(runner=listing_runner({}, [], fail=lambda: True), env={"PATH": "/bin"})
-    controller = OnlineController(OnlineOptions(state_dir=str(tmp_path / "state"), runtime="docker", repos_file="x",
-                                                satori_client=client, satori_sync=True))
-    with pytest.raises(SatoriError, match="cannot list the repositories Satori already holds"):
-        controller._reported_repositories(EventLog())
+    monkeypatch.setattr(ctl, "REPORTED_RETRY_S", 0.01)
+    pages = {"issues": [[{"repository": "owner/app"}]], "advisories": [[]]}
+    controller = controller_with(tmp_path, listing_runner(pages, [], fail=failing_calls(2 * LISTING_PAGE_TRIES)))
+    log = tmp_path / "events.jsonl"
+    events = EventLog(log)
+    reported = controller._reported_repositories(events)
+    events.close()
+    assert reported is not None and reported.contains("owner/app")
+    seen = [json.loads(line) for line in log.read_text().splitlines()]
+    listed = [(e.get("ok"), e.get("retry_s")) for e in seen if e.get("event") == "satori.reported"]
+    assert listed == [(False, 0.01), (False, 0.02), (True, None)]
+
+
+def test_a_stop_request_ends_the_wait_for_the_first_listing(tmp_path: Path, monkeypatch):
+    from pyspector.online import controller as ctl
+    from pyspector.online.state import RunDir
+    from pyspector.telemetry import EventLog
+
+    monkeypatch.setattr(ctl, "REPORTED_RETRY_S", 30.0)
+    controller = controller_with(tmp_path, listing_runner({}, [], fail=lambda: True))
+    run_dir = RunDir(tmp_path / "state", run_id="run-1")
+    run_dir.request_stop("swap")
+    assert controller._reported_repositories(EventLog(), run_dir) is None
+    assert controller._stop.is_set() and controller._stop_reason == "stop flag"

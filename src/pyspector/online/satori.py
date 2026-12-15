@@ -60,6 +60,13 @@ _BOX_ERROR = re.compile(r"╭─ Error ─+╮\n(.*?)╰", re.S)
 CAMPAIGN = "verified_research"
 
 
+#: A page of a listing (issues, advisories) can take more than a minute on a slow link: on a degraded network a page
+#: of 100 issues took about 75 seconds, close to the 90 an ordinary query gets, and the listing failed.
+LISTING_PAGE_TIMEOUT_S = 300.0
+#: A page that fails other than by the account being refused is asked again, up to this many tries in all.
+LISTING_PAGE_TRIES = 3
+
+
 class SatoriError(RuntimeError):
     def __init__(self, message: str, status: Optional[int] = None) -> None:
         super().__init__(message)
@@ -137,8 +144,8 @@ class SatoriClient:
         except OSError as exc:
             raise SatoriError("satori-v2 could not run: %s" % exc)
 
-    def query(self, args: Sequence[str]) -> Dict[str, Any]:
-        done = self.run(["--json"] + list(args), timeout_s=90.0)
+    def query(self, args: Sequence[str], timeout_s: float = 90.0) -> Dict[str, Any]:
+        done = self.run(["--json"] + list(args), timeout_s=timeout_s)
         if done.returncode:
             status, message = satori_error(done.stdout or "", done.stderr or "")
             raise SatoriError("satori query failed: %s" % (message or "exit %d" % done.returncode), status)
@@ -210,7 +217,7 @@ class SatoriClient:
         found: Set[str] = set()
         seen = 0
         for page in range(1, max_pages + 1):
-            payload = self.query([listing, "--page", str(page), "--quantity", str(quantity)])
+            payload = self._listing_page(listing, page, quantity)
             items = payload.get("items")
             if not isinstance(items, list):
                 raise SatoriError("satori %s listing returned no items array" % listing)
@@ -223,6 +230,18 @@ class SatoriClient:
             if len(items) < quantity or (isinstance(total, int) and seen >= total):
                 break
         return found
+
+    def _listing_page(self, listing: str, page: int, quantity: int) -> Dict[str, Any]:
+        """One page of a listing, with :data:`LISTING_PAGE_TIMEOUT_S` and up to :data:`LISTING_PAGE_TRIES` tries: a
+        page that failed other than by the account being refused is asked again."""
+        for attempt in range(1, LISTING_PAGE_TRIES + 1):
+            try:
+                return self.query([listing, "--page", str(page), "--quantity", str(quantity)],
+                                  timeout_s=LISTING_PAGE_TIMEOUT_S)
+            except SatoriError as exc:
+                if exc.account_refused or attempt == LISTING_PAGE_TRIES:
+                    raise
+        raise SatoriError("satori %s listing: no page %d" % (listing, page))     # unreachable
 
     def delete_report(self, report_id: str) -> None:
         done = self.run(["report", report_id, "delete"], timeout_s=60.0)
@@ -241,8 +260,9 @@ class ReportedRepositories:
     """The repositories Satori already holds an issue or advisory for: an online run does not analyze them again
     (as JSSpector's discovery).  :meth:`load` lists them (the controller does it before the first job);
     :meth:`contains` lists them again once ``refresh_s`` has passed, in the asking thread while the others keep the
-    previous set.  A listing that fails keeps the last set and is retried after ``retry_s`` (the controller stops the
-    pass when the first one fails).  :meth:`add` records a repository this run synchronized."""
+    previous set.  A listing that fails keeps the last set and is retried after ``retry_s`` (while the first one
+    fails, the controller starts no repository and lists again).  :meth:`add` records a repository this run
+    synchronized."""
 
     LISTINGS = ("issues", "advisories")
 
