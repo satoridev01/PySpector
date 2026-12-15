@@ -133,6 +133,7 @@ class DashboardState:
     verify_request: Optional[Dict[str, Any]] = None  # ... for the verification slots
     resources: Dict[str, Any] = field(default_factory=dict)   # the governor's last sample (online.resources)
     disk_floor: Dict[str, Any] = field(default_factory=dict)  # the free-disk floor (online.status / online.disk_floor)
+    network: Dict[str, Any] = field(default_factory=dict)     # the clones' verdict on the network (online.network)
     build_cache: Dict[str, Any] = field(default_factory=dict)  # the BuildKit cache size (online.docker_cache)
     stop_requested: bool = False
     recipes_consulted: Counter = field(default_factory=Counter)   # recipe uses by kind this pass
@@ -181,6 +182,7 @@ class DashboardState:
         self.verify_request = None
         self.resources.clear()
         self.disk_floor.clear()
+        self.network.clear()
         self.build_cache.clear()
         self.stop_requested = False
         self.recipes_consulted.clear()
@@ -222,6 +224,13 @@ class DashboardState:
                 self.disk_floor = dict(event["disk_floor"])
         elif kind == "online.verification_slots":
             self._verification_change(event)
+        elif kind == "online.network":
+            self.network = {k: event.get(k) for k in ("degraded", "timeouts", "clones", "window_s", "retry_s")}
+            if event.get("degraded"):
+                self.note("network degraded: %s of %s recent clones ran out of time; timed-out repositories are "
+                          "retried later without spending an attempt" % (event.get("timeouts"), event.get("clones")))
+            else:
+                self.note("network healthy again")
         elif kind == "online.disk_floor":
             self.disk_floor = {**self.disk_floor,
                                **{k: event.get(k) for k in ("below", "free_gib", "floor_gib", "free")}}
@@ -435,6 +444,11 @@ class DashboardState:
             return ("disk: %s GiB free, under the %s GiB floor (--min-free-gb): no new clone, build or verification "
                     "starts until disk is freed (%d job(s) waiting)" % (self.disk_floor.get("free_gib"),
                                                                        self.disk_floor.get("floor_gib"), held))
+        if self.network.get("degraded"):
+            return ("network: %s of the %s clones of the last %.0f minutes ran out of time; timed-out repositories "
+                    "are retried in %.0f minutes without spending an attempt"
+                    % (self.network.get("timeouts"), self.network.get("clones"),
+                       float(self.network.get("window_s") or 0) / 60, float(self.network.get("retry_s") or 0) / 60))
         if limit and active >= limit and waiting:
             if self.resources.get("governed"):
                 return ("verification: every slot is busy and %d repositories wait; the governor adds slots while "

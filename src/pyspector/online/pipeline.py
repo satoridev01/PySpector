@@ -63,6 +63,7 @@ from pyspector.evolve.stats import OutcomeEvent, StatsStore, independent_shape_c
 from pyspector.online.delivery import AccountRefusal
 from pyspector.online.github import CloneError, clone_repo
 from pyspector.online.governor import DEFAULT_MIN_FREE_GIB, DISK_WAIT_PHASE
+from pyspector.online.network_health import NETWORK_RETRY_S
 from pyspector.online.report import RepoResult, is_startup_reason, read_repo_result, reason_code, write_repo_result
 from pyspector.online.resources import (Budget, DockerLimits, JobSlots, ResourcePlan, parse_memory, plan_resources)
 from pyspector.online.state import RunDir, atomic_write_json, read_json
@@ -1128,6 +1129,7 @@ class RepoContext:
     github: Optional[Any] = None           # GitHub client for the maintainers' contacts (None: checkout only)
     verification_slots: Optional[JobSlots] = None  # shared gate: scans must not flood Docker builds
     disk_floor: Optional[Any] = None       # online.governor.DiskFloor: no clone or verification starts below it
+    clone_health: Optional[Any] = None     # online.network_health.CloneHealth: the pass's clones, shared
     source_trees: Optional[Dict[str, str]] = None   # exact Python/manifests seen in this pass -> first repository
     source_trees_lock: Optional[threading.Lock] = None
     reported: Optional[Any] = None         # online.satori.ReportedRepositories: not analyzed again
@@ -1410,7 +1412,14 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         except CloneError as err:
             result.outcome, result.retryable = _classify_clone_error(err)
             result.reason = "clone %s: %s" % (err.kind, _short(err.detail, 200))
+            if err.kind == "timeout" and ctx.clone_health is not None and ctx.clone_health.record(timed_out=True):
+                # the run's other clones run out of their time too: the network is degraded, not this repository
+                result.retry_after_s = NETWORK_RETRY_S
+                result.reason += " (the run's network is degraded: retried later without spending an attempt)"
+                ctx.clone_health.note_deferred()
             return result
+        if ctx.clone_health is not None:
+            ctx.clone_health.record(timed_out=False)
         result.timings["clone_s"] = round(time.monotonic() - t0, 4)
         result.revision = str(getattr(cloned, "sha", "") or "")
         check()

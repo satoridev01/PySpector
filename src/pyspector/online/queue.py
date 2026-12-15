@@ -327,12 +327,19 @@ class RepoQueue:
                          (error, max(float(until), now), now, repo_id))
             return True
 
-    def reopen_failed(self) -> int:
-        """Make failed rows pending again with a fresh attempt budget (operator-requested retry)."""
+    def reopen_failed(self, error_prefix: Optional[str] = None) -> int:
+        """Make failed rows pending again with a fresh attempt budget (operator-requested retry); with
+        ``error_prefix``, only the rows whose last error starts with it (``"clone timeout:"``: the repositories whose
+        clones a degraded network stopped)."""
         now = self.clock()
         with self._tx() as conn:
-            cur = conn.execute("UPDATE repos SET status='pending', attempts=0, next_attempt_at=0, updated_at=?"
-                               " WHERE status='failed'", (now,))
+            if error_prefix:
+                cur = conn.execute("UPDATE repos SET status='pending', attempts=0, next_attempt_at=0, updated_at=?"
+                                   " WHERE status='failed' AND substr(COALESCE(last_error, ''), 1, ?)=?",
+                                   (now, len(error_prefix), error_prefix))
+            else:
+                cur = conn.execute("UPDATE repos SET status='pending', attempts=0, next_attempt_at=0, updated_at=?"
+                                   " WHERE status='failed'", (now,))
             return cur.rowcount
 
     # ------------------------------------------------------------ queries

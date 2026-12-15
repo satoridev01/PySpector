@@ -83,6 +83,7 @@ from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
 from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
+from pyspector.online.network_health import CloneHealth
 from pyspector.online.governor import (DISK_WAIT_PHASE, DiskFloor, Governor, UsageReader, VerificationControl,
                                        buildkit_cache_usage, governed_ceiling)
 from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan, docker_root_dir, free_disk_gib
@@ -389,6 +390,7 @@ class OnlineController:
         self._source_trees_lock = threading.Lock()
         self._reported: Optional[Any] = None             # repositories Satori already holds (not analyzed again)
         self._satori_refusal = AccountRefusal()          # one for the pass: every job, lane and delivery shares it
+        self._clone_health = CloneHealth(clock=clock)    # the pass's clones: is the network degraded?
         self._delivery: Counter = Counter()              # syncs and review retries of the pass (the summary's)
         self._max_active = 0
         self._resources: Dict[str, Any] = {}           # what the governors and the disk floor did (the summary's)
@@ -500,6 +502,7 @@ class OnlineController:
         self._latest = {}
         self._source_trees = {}
         self._satori_refusal = AccountRefusal()
+        self._clone_health = CloneHealth(clock=self.clock)
         self._delivery = Counter()
         self._max_active = 0
         self._resources = {}
@@ -607,6 +610,7 @@ class OnlineController:
                         run_minutes=opts.run_minutes, config=snapshot_config(opts.to_config()))
             self._satori_refusal.on_refused = lambda reason, status, repo: self._account_refused(
                 events, reason, status, repo)
+            self._clone_health.on_change = lambda change: self._network_changed(events, change)
             if opts.satori_sync and not opts.dry_run:
                 self._install_callbacks(events)
             self._reported = self._reported_repositories(events)
@@ -964,8 +968,22 @@ class OnlineController:
                 "changes": dict(sorted(record["changes"].items())), "last_reason": record["last_reason"]}}
             if disk_floor is not None:
                 self._resources["disk_floor"] = disk_floor.to_dict()
+            if self._clone_health.clones:
+                self._resources["network"] = self._clone_health.to_dict()
             if record.get("build_cache"):
                 self._resources["build_cache"] = record["build_cache"]
+
+    def _network_changed(self, events: EventLog, change: Dict[str, Any]) -> None:
+        """Each change of the clones' verdict on the network (``online.network``): while it is degraded, a clone that
+        times out is retried later without spending the repository's attempt."""
+        events.emit("online.network", **change)
+        if change.get("degraded"):
+            self.progress("network degraded: %d of the %d clones of the last %.0f minutes ran out of time; a clone "
+                          "that times out is retried in %.0f minutes without spending an attempt"
+                          % (change.get("timeouts", 0), change.get("clones", 0), float(change.get("window_s") or 0) / 60,
+                             float(change.get("retry_s") or 0) / 60))
+        else:
+            self.progress("network healthy again: clone timeouts count against the repository's attempts")
 
     def _disk_floor(self, run_dir: RunDir, plan: ResourcePlan, events: EventLog, *,
                     docker_root: bool = False) -> Optional[DiskFloor]:
@@ -1014,6 +1032,7 @@ class OnlineController:
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
                           verification_slots=verification_slots, disk_floor=disk_floor, reported=self._reported,
                           satori_refused=self._satori_refusal,
+                          clone_health=self._clone_health,
                           source_trees=self._source_trees, source_trees_lock=self._source_trees_lock,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})

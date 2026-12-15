@@ -392,7 +392,8 @@ def metrics_from_events(events: Iterable[Mapping[str, Any]], wall_s: Optional[fl
 # --------------------------------------------------------------------------------------------
 
 def resource_lines(resources: Mapping[str, Any]) -> List[str]:
-    """What the verification governor, the free-disk floor and the BuildKit cache measurement did in a pass."""
+    """What the verification governor, the free-disk floor, the clones' network verdict and the BuildKit cache
+    measurement did in a pass."""
     lines: List[str] = []
     slots = resources.get("verification_slots") or {}
     if slots:
@@ -423,6 +424,15 @@ def resource_lines(resources: Mapping[str, Any]) -> List[str]:
                             lowest_text))
         else:
             lines.append("disk floor %g GiB: never reached (%s)" % (_num(floor.get("floor_gib")), lowest_text))
+    network = resources.get("network") or {}
+    if network:
+        clones = "%d of %d clones timed out" % (int(network.get("timeouts") or 0), int(network.get("clones") or 0))
+        if network.get("episodes"):
+            lines.append("network: degraded %d time(s), %s in all; %d clone timeout(s) retried later without spending "
+                         "an attempt (%s)" % (int(network["episodes"]), format_duration(_num(network.get("degraded_s"))),
+                                              int(network.get("deferred") or 0), clones))
+        else:
+            lines.append("network: never degraded (%s)" % clones)
     cache = resources.get("build_cache") or {}
     if cache:
         lines.append("BuildKit cache: %.1f GiB (%.1f GiB reclaimable); measured only, never pruned"
