@@ -26,12 +26,16 @@ Invariants
       plans reuse the verifier unchanged; with a native recipe they enumerate ``ctx.variants()``.
     * At most ``ctx.limit`` plans are returned (bounds canary use); more are never needed because the
       engine's attempt budget truncates anyway.
+    * ``bypass_variants`` (optional) rewrites a *verified* plan's request value in the other spellings the family
+      knows, each aimed at the same oracle: the fix proof requires every one that reproduces on the original tree to
+      be blocked on the patched tree.  The engine re-mints each variant's canaries before replaying it.
 
 Python 3.9 compatible.
 """
 from __future__ import annotations
 
 import base64
+import copy
 import importlib
 import pkgutil
 import re
@@ -41,6 +45,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.models import (
@@ -187,6 +192,20 @@ class EvalOutcome:
     raw_effect: Optional[bool] = None
 
 
+@dataclass
+class BypassVariant:
+    """Another spelling of a verified exploit that a fix must stop as well (see ``FamilyVerifier.bypass_variants``).
+
+    ``plan`` is the verified plan with its request value written this way and aimed at the same oracle; ``label``
+    and ``advice`` are the words a rejected fix is explained with, never the value (a model shown the sandbox's
+    names could refuse those names instead of the class of input)."""
+
+    variant_id: str
+    label: str
+    advice: str
+    plan: ExploitPlan
+
+
 # --------------------------------------------------------------------------------------------
 # the verifier ABC
 # --------------------------------------------------------------------------------------------
@@ -249,6 +268,15 @@ class FamilyVerifier(ABC):
         (``rebind`` maps one old string to its rebound form).  That cannot reach inside an *encoded*
         payload (a base64 pickle carries the token and the marker path only in encoded form), so a family
         whose request values encode them rebuilds those values here.  Default: none."""
+        return []
+
+    def bypass_variants(self, plan: ExploitPlan, run: RunningApp) -> List[BypassVariant]:
+        """The other spellings of the verified ``plan`` (already rebound to ``run``) that a fix must stop too.
+
+        A fix commonly blocks only the spelling that reproduced (rejects ``..`` while an absolute path reads the same
+        file, rejects ``//`` while ``https://`` still leaves the app): the fix proof replays these on the original
+        tree and requires every one that reproduces there to be blocked on the patched tree.  Each variant changes
+        only the request value, stays harmless and is observed by this family's own oracle.  Default: none."""
         return []
 
 
@@ -319,6 +347,57 @@ def canary_plan_params(factory: CanaryFactory, tokens: Iterable[str], **extra: A
     params: Dict[str, Any] = {"tokens": list(dict.fromkeys(str(t) for t in tokens if t))}
     params.update(extra)
     return params
+
+
+def _swap_request_value(spec: RequestSpec, old: str, new: str) -> bool:
+    """Put ``new`` in place of every value of ``spec`` that is exactly ``old``; ``True`` when one was."""
+    changed = [False]
+
+    def swap(value: Any) -> Any:
+        if isinstance(value, str) and value == old:
+            changed[0] = True
+            return new
+        if isinstance(value, list):
+            return [swap(v) for v in value]
+        if isinstance(value, dict):
+            return {k: swap(v) for k, v in value.items()}
+        return value
+
+    spec.query = swap(spec.query)
+    spec.headers = swap(spec.headers)
+    spec.cookies = swap(spec.cookies)
+    if spec.form is not None:
+        spec.form = swap(spec.form)
+    if spec.json is not None:
+        spec.json = swap(spec.json)
+    if spec.body is not None:
+        spec.body = swap(spec.body)
+    for part in (spec.files or {}).values():
+        for key in ("filename", "content"):
+            if isinstance(part, dict) and part.get(key) == old:
+                part[key] = new
+                changed[0] = True
+    # the path is URL-encoded: a parameter keeps ``/`` literal only behind a ``path`` converter
+    for safe in ("/", ""):
+        quoted = quote(old, safe=safe)
+        if quoted and quoted in spec.path:
+            spec.path = spec.path.replace(quoted, quote(new, safe=safe))
+            changed[0] = True
+            break
+    return changed[0]
+
+
+def with_request_value(plan: ExploitPlan, old: str, new: str) -> Optional[ExploitPlan]:
+    """A copy of ``plan`` whose request and setup requests carry ``new`` wherever they carried exactly ``old`` (a query,
+    form, JSON, header, cookie, raw body or upload value, or the URL-encoded path); ``None`` when none carried it (a
+    recipe encoded the value, or the request built it some other way).  The controls are left as they are."""
+    if not old or old == new:
+        return None
+    out = copy.deepcopy(plan)
+    changed = _swap_request_value(out.request, old, new)
+    for step in out.setup:
+        changed = _swap_request_value(step, old, new) or changed
+    return out if changed else None
 
 
 # --------------------------------------------------------------------------------------------

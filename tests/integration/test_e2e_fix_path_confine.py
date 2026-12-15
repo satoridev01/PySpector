@@ -93,6 +93,13 @@ def test_read_traversal_is_fixed_and_proven(read_app, which, tmp_path):
     assert_proven(result, proposal)
     assert [s.passed for s in result.steps] == [True] * 6
     assert "_confine_path(" in proposal.diff and proposal.files == ["app.py"]
+    # the absolute path verified; the same file reached with ``../`` segments was replayed too, before and after the
+    # fix, and the confinement refuses it as well
+    reproduced = [v["variant"] for v in result.steps[0].data["variants"] if v["effect_observed"]]
+    assert "dot-dot-path" in reproduced
+    assert [v["variant"] for v in result.steps[3].data["variants"]] == reproduced
+    assert not any(v["effect_observed"] for v in result.steps[3].data["variants"])
+    assert result.steps[-1].data["reapplied"] is True
     # the fixed application keeps serving the legitimate documents (the proof's benign control) ...
     assert result.benign_status == 200
 

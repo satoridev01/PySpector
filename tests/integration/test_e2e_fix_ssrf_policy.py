@@ -41,6 +41,7 @@ from pyspector.fix.proof import ReplayOutcome as ProofOutcome, prove_fix
 from pyspector.fix.tests_runner import HostExecutor, TestsRunner
 from pyspector.verify.engine import VerificationEngine
 from pyspector.verify.options import VerifyOptions
+from pyspector.verify.pipeline import EngineExploitRunner
 from pyspector.verify.sandbox.limits import ResourceLimits
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "apps" / "flask"
@@ -134,17 +135,29 @@ def verify_and_fix(root: Path, descriptor: FindingDescriptor, work: Path):
 
 
 def prove(root: Path, descriptor: FindingDescriptor, engine, verification, proposal: FixProposal, work: Path):
+    """The proof through the production runner, which also replays the exploit's other spellings."""
     work.mkdir(parents=True, exist_ok=True)
     tests = TestsRunner(HostExecutor(allow_host=True), python=sys.executable, timeout_s=120)
-    return prove_fix(root, descriptor, verification, proposal, ReplayRunner(engine), tests, work_dir=work)
+    return prove_fix(root, descriptor, verification, proposal, EngineExploitRunner(engine), tests, work_dir=work)
 
 
-def assert_proven(result) -> None:
+def blocked_variants(result) -> list:
+    """The other spellings of the exploit the original tree followed; each was replayed after the fix and blocked."""
+    reproduced = [v["variant"] for v in result.steps[0].data["variants"] if v["effect_observed"]]
+    blocked = result.steps[3].data["variants"]
+    assert [v["variant"] for v in blocked] == reproduced and not any(v["effect_observed"] for v in blocked)
+    return reproduced
+
+
+def assert_proven(result) -> list:
+    """Proven, against the reproduced request and each other spelling the original followed; returns those."""
     assert result.outcome == "proven", "%s: %s" % (result.outcome, result.reason)
     assert [s.name for s in result.steps] == list(PROOF_SANDWICH_STEPS)
     assert all(s.passed for s in result.steps) and not result.proof_errors()
     assert result.benign_status is not None and 200 <= result.benign_status < 400
     assert result.operator == OPERATOR and result.diff
+    assert result.steps[-1].data["reapplied"] is True
+    return blocked_variants(result)
 
 
 def apply_to_copy(root: Path, proposal: FixProposal, dest: Path) -> Path:
@@ -186,7 +199,9 @@ def test_preview_fix_is_proven_by_the_sandwich(preview, tmp_path):
     root, descriptor, engine, verification, proposal, work = preview
     before = (root / "app.py").read_bytes()
     result = prove(root, descriptor, engine, verification, proposal, work)
-    assert_proven(result)
+    # requests also follows the loopback oracle written with user information and as one decimal or hexadecimal
+    # number; the public-address policy refuses each spelling
+    assert {"userinfo", "decimal-ip", "hex-ip"} <= set(assert_proven(result))
     assert (root / "app.py").read_bytes() == before          # the user's tree is untouched
     assert list(work.iterdir()) == []                        # every temp tree is removed
 
@@ -267,7 +282,9 @@ def test_allowlist_fix_uses_the_visible_constant(allowlist):
 
 def test_allowlist_fix_is_proven_by_the_sandwich(allowlist):
     root, descriptor, engine, verification, proposal, work = allowlist
-    assert_proven(prove(root, descriptor, engine, verification, proposal, work))
+    # urlopen follows the decimal and hexadecimal spellings of the loopback oracle; the allowlist refuses both
+    assert {"decimal-ip", "hex-ip"} <= set(assert_proven(prove(root, descriptor, engine, verification, proposal,
+                                                                work)))
 
 
 # --------------------------------------------------------------------------------------------

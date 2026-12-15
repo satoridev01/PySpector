@@ -120,6 +120,30 @@ def test_unproven_looking_fix_is_downgraded(flask_scan):
     assert schema_errors(out) == []
 
 
+def test_fixes_judged_against_the_other_spellings_of_the_exploit_validate(flask_scan):
+    """The bypass-variant checks and the fix applied again live in the details and data of the six steps."""
+    _, _, descriptors = flask_scan
+    cmd = [d for d in descriptors if d.rule_id == "PY103"][0]
+    spelling = {"variant": "absolute-path", "spelling": "the path is written absolutely, with no `..` segment"}
+    proven = proven_fix(cmd.finding_id)
+    proven.steps[0].data = {"sink_observed": True, "variants": [dict(spelling, effect_observed=True)]}
+    proven.steps[3].data = {"sink_observed": False, "variants": [dict(spelling, effect_observed=False)]}
+    proven.steps[5].data = {"sink_observed": True, "reapplied": True}
+    refused = proven_fix(cmd.finding_id)
+    refused.steps = refused.steps[:3] + [ProofStep(
+        name="exploit-blocked", passed=False,
+        detail="the fix stops the reproduced request, but the attack still works when %s: confine it" % spelling["spelling"],
+        data={"variant": "absolute-path", "variants": [dict(spelling, effect_observed=True)]})]
+    refused.outcome, refused.reason = "unproven", "exploit-blocked: " + refused.steps[3].detail
+    for fix, outcome in ((proven, "proven"), (refused, "unproven")):
+        out = report(flask_scan, verification={cmd.finding_id: verified_result(cmd.finding_id)},
+                     fixes={cmd.finding_id: fix})
+        assert schema_errors(out) == [], outcome
+        item = [i for i in out["issues"] if i["finding_id"] == cmd.finding_id][0]
+        assert item["fix"]["outcome"] == outcome
+        assert item["fix"]["validation"]["steps"][0]["name"] == "reproduce-original"
+
+
 def test_schema_itself_rejects_a_forged_verified_report(flask_scan):
     """A hand-edited report claiming ``verified`` without controls/evidence/poc is invalid."""
     _, _, descriptors = flask_scan

@@ -12,6 +12,9 @@ How a plan is chosen
        absolute URL, a protocol-relative form (``//host/...`` - the classic bypass for checks that only
        reject an explicit scheme) and a userinfo form (``http://trusted@host/...``) - every one carrying
        the SAME per-plan fresh token.
+    3. Fix proof (:func:`redirect_bypass_variants`): a verified redirect is replayed with the oracle target written
+       each other way it leaves the app - JSSpector's spellings (``//host``, ``/\\host``, ``https://host``,
+       ``http://host``, ``/.//host``) and the userinfo form - and a fix must block each one the original serves.
 
 Invariants
     * No payload ever names a host other than the oracle's; no request is ever made to the rendered
@@ -19,8 +22,9 @@ Invariants
       ``RequestSpec.follow_redirects`` stays ``False`` (the default) for every request this verifier
       builds, exploit and controls alike.
     * Oracle kind ``redirect-location``: the effect is observed iff the response is a 3xx AND its
-      ``Location`` header resolves (absolute, protocol-relative or userinfo form) to the SAME host:port
-      as the oracle - never from the HTTP status alone.
+      ``Location`` header resolves (absolute, protocol-relative - backslashes among its leading slashes
+      included, as a browser reads them - or userinfo form) to the SAME host:port as the oracle - never
+      from the HTTP status alone.
     * The negative control is a same-site relative path in the same slot: a 3xx to that path is normal
       navigation, not an open redirect, and must not be flagged as the effect.
     * ``precheck`` has nothing stale to check (the oracle never receives a request for this family); the
@@ -38,6 +42,7 @@ from urllib.parse import urlsplit
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
+    BypassVariant,
     EvalContext,
     EvalOutcome,
     FamilyVerifier,
@@ -45,8 +50,10 @@ from pyspector.verify.families.base import (
     legitimate_control,
     negative_control,
     new_plan,
+    with_request_value,
 )
 from pyspector.verify.models import ExploitPlan, OracleEvidence, OracleSpec
+from pyspector.verify.sandbox.base import RunningApp
 
 ORACLE_KIND = "redirect-location"
 
@@ -153,16 +160,67 @@ def render_redirect_value(spec: RedirectShapeSpec, position: str, scheme: str, n
 
 def points_at(location: str, netloc: str) -> bool:
     """True iff ``location`` (a ``Location`` header value) resolves to ``netloc`` - absolute,
-    protocol-relative or userinfo forms all count; a bare relative path never does."""
+    protocol-relative or userinfo forms all count; a bare relative path never does.  A browser reads a backslash
+    among the slashes before the host as a slash (``/\\host``, ``\\\\host``), as JSSpector's oracle does."""
     if not location or not netloc:
         return False
-    if location.startswith("//"):
-        authority = urlsplit("http:" + location).netloc
+    if len(location) >= 2 and location[0] in "/\\" and location[1] in "/\\":
+        authority = re.split(r"[/\\?#]", location.lstrip("/\\"), 1)[0]
         return authority.rsplit("@", 1)[-1] == netloc
     parts = urlsplit(location)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return False
     return parts.netloc.rsplit("@", 1)[-1] == netloc
+
+
+#: A target outside the app written each way a redirect leaves it (JSSpector's spellings): scheme-relative, a
+#: backslash a browser reads as a slash, absolute under both schemes, and a path a URL parser normalizes to ``//host``
+#: (it survives an origin check when the handler then redirects to the parsed path); plus this family's own
+#: user-information form.  ``(id, how it reads, template)``; the template takes the scheme, the host and the path.
+_WHOLE_SPELLINGS = (
+    ("protocol-relative", "the target is written scheme-relative (`//host/...`)", "//{netloc}{path}"),
+    ("backslash", "the target is written with a backslash after the first slash (`/\\host/...`), which browsers "
+                  "read as `//`", "/\\{netloc}{path}"),
+    ("absolute-https", "the target is an absolute `https://` URL", "https://{netloc}{path}"),
+    ("absolute-http", "the target is an absolute `http://` URL", "http://{netloc}{path}"),
+    ("dot-segment", "the target is a path that a URL parser normalizes to `//host` (`/.//host/...`)",
+     "/.//{netloc}{path}"),
+    ("userinfo", "the target carries user information before the host (`http://trusted@host/...`)",
+     "{scheme}://trusted.internal@{netloc}{path}"),
+)
+#: The attacker writes only the host behind the app's own scheme: the plain host and the user-information form.
+_AUTHORITY_SPELLINGS = (
+    ("plain-host", "the host is written without user information", "{netloc}{path}"),
+    ("userinfo", "the host carries user information before it (`trusted@host`)", "trusted.internal@{netloc}{path}"),
+)
+_REDIRECT_ADVICE = ("parse the target and redirect only when its origin is the app's own, using a path that starts "
+                    "with a single `/` not followed by `/` or `\\`, or map a short name to a fixed list of "
+                    "destinations")
+
+
+def redirect_bypass_variants(plan: ExploitPlan, scheme: str = "http") -> List[BypassVariant]:
+    """The verified redirect ``plan`` with its target written in every other spelling (the oracle host, the same
+    token): each one is judged by the same ``Location`` oracle and nothing is ever requested from it."""
+    params = plan.oracle.params or {}
+    netloc = str(params.get("target_netloc") or "")
+    tokens = [str(t) for t in params.get("tokens") or [] if t]
+    position = plan.shape.get("position") or "whole"
+    shape = plan.shape.get("payload") or ""
+    if not netloc or not tokens or position not in ("whole", "authority") or not shape:
+        return []
+    path = "/r/%s" % tokens[0]
+    old = render_redirect_value(RedirectShapeSpec(shape, ""), position, scheme, netloc, path)
+    variants: List[BypassVariant] = []
+    for variant_id, label, template in (_WHOLE_SPELLINGS if position == "whole" else _AUTHORITY_SPELLINGS):
+        value = template.format(scheme=scheme, netloc=netloc, path=path)
+        if value == old:
+            continue
+        variant = with_request_value(plan, old, value)
+        if variant is None:
+            return []                   # the request does not carry the value as this family wrote it
+        variant.shape = dict(plan.shape, payload=variant_id)
+        variants.append(BypassVariant(variant_id, label, _REDIRECT_ADVICE, variant))
+    return variants
 
 
 class RedirectVerifier(FamilyVerifier):
@@ -223,6 +281,9 @@ class RedirectVerifier(FamilyVerifier):
 
     def legitimate_expect(self) -> Optional[List[int]]:
         return list(range(200, 400))
+
+    def bypass_variants(self, plan: ExploitPlan, run: RunningApp) -> List[BypassVariant]:
+        return redirect_bypass_variants(plan, urlsplit(run.oracle_url).scheme or "http")
 
     # -- evaluation ---------------------------------------------------------------------------
     def evaluate(self, ctx: EvalContext) -> EvalOutcome:

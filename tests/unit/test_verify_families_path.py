@@ -464,6 +464,82 @@ def test_write_mode_open_is_delegated_to_the_fileops_oracles(tmp_path):
     plans = PathVerifier().build_plans(make_ctx(d, project(tmp_path, src)))
     assert plans and plans[0].oracle.params["mode"] == "write"
     assert plans[0].verifier == "path"
+    assert PathVerifier().bypass_variants(plans[0], FakeRunningApp()) == []     # only reads have variants
+
+
+# --------------------------------------------------------------------------------------------
+# bypass variants (the fix proof)
+# --------------------------------------------------------------------------------------------
+
+def reached(value: str, base: str = "/srv/app/files") -> str:
+    """Where a value lands through the semantics each shape is built for: ``....//`` after one removal of ``../``,
+    ``..%2f`` after one more decoding."""
+    if "....//" in value:
+        value = value.replace("../", "")
+    if "%2f" in value:
+        value = urllib.parse.unquote(value)
+    return posixpath.normpath(posixpath.join(base, value))
+
+
+def test_a_verified_read_is_replayed_with_the_same_file_written_in_every_other_shape(tmp_path):
+    plans, _ = all_read_plans(tmp_path)
+    for plan in [p for p in plans if p.shape["payload"] == "absolute"]:
+        params = plan.oracle.params
+        target = params.get("system_path") or posixpath.join(CANARY, "%s_secret" % params["tokens"][0])
+        assert plan.request.query["name"] == [target]
+        variants = PathVerifier().bypass_variants(plan, FakeRunningApp())
+        assert [v.variant_id for v in variants] == ["dot-dot-path", "nested-dot-dot", "percent-encoded"]
+        assert [v.plan.shape["payload"] for v in variants] == ["traversal", "nested", "percent"]
+        for variant in variants:
+            value = variant.plan.request.query["name"][0]
+            assert value != target and reached(value) == target, variant.variant_id      # the same file each time
+            assert variant.plan.oracle == plan.oracle and variant.plan.controls == plan.controls
+            assert variant.label and variant.advice and target not in variant.label
+        assert plan.request.query["name"] == [target]                                     # unchanged
+
+
+def test_a_climbing_read_is_replayed_with_the_path_written_absolutely(tmp_path):
+    """JSSpector's control: a repair that rejects ``..`` still opens the file the route takes as an absolute path."""
+    plans, _ = all_read_plans(tmp_path, recipe=RequestRecipe(payload_family="traversal"))
+    plan = plans[0]
+    assert plan.shape["payload"] == "traversal" and plan.oracle.params["system_path"] == "/etc/shadow"
+    variants = PathVerifier().bypass_variants(plan, FakeRunningApp())
+    absolute = variants[0]
+    assert absolute.variant_id == "absolute-path" and absolute.plan.request.query["name"] == ["/etc/shadow"]
+    assert absolute.label == "the path is written absolutely, with no `..` segment"
+    assert "instead of rejecting `..`" in absolute.advice
+    assert [v.variant_id for v in variants[1:]] == ["nested-dot-dot", "percent-encoded"]
+
+
+def test_a_read_behind_a_prefix_keeps_its_leading_slash_in_every_shape(tmp_path):
+    src = "BASE = '/srv/data'\n\ndef f(name):\n    with open(BASE + name) as fh:\n        return fh.read()\n"
+    d = make_descriptor(src, "open", flow="concat", marker="open(")
+    plan = [p for p in PathVerifier().build_plans(make_ctx(d, project(tmp_path, src)))
+            if p.oracle.kind == "response-contains"][0]
+    value = plan.request.query["name"][0]
+    assert plan.shape["payload"] == "traversal" and value.startswith("/../")
+    target = posixpath.join(CANARY, "%s_secret" % plan.oracle.params["tokens"][0])
+    by_id = {v.variant_id: v.plan.request.query["name"][0]
+             for v in PathVerifier().bypass_variants(plan, FakeRunningApp())}
+    assert by_id["nested-dot-dot"].startswith("/....//") and by_id["percent-encoded"].startswith("/..%2f")
+    for variant_id in ("nested-dot-dot", "percent-encoded"):
+        assert reached(by_id[variant_id], "/srv/data") == target
+    assert by_id["absolute-path"] == target
+
+
+def test_a_pathlib_read_verified_by_fileops_gets_the_same_variants(tmp_path):
+    from pyspector.verify.families.fileops import FileOpsVerifier
+
+    plans, _ = all_read_plans(tmp_path)
+    assert [v.variant_id for v in FileOpsVerifier().bypass_variants(plans[0], FakeRunningApp())] == [
+        "dot-dot-path", "nested-dot-dot", "percent-encoded"]
+
+
+def test_no_variant_when_the_request_does_not_carry_the_path_as_the_family_wrote_it(tmp_path):
+    plans, _ = all_read_plans(tmp_path)
+    plan = plans[0]
+    plan.request.query["name"] = ["L2V0Yy9zaGFkb3c="]                              # a recipe encoded the value
+    assert PathVerifier().bypass_variants(plan, FakeRunningApp()) == []
 
 
 # --------------------------------------------------------------------------------------------

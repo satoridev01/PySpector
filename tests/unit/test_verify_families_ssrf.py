@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -252,3 +253,107 @@ def test_the_legitimate_control_is_informational_for_the_fix_proof(tmp_path):
     for plan in plans:
         kinds = {c.kind: c for c in plan.controls}
         assert kinds["legitimate"].preserve is False and kinds["negative"].preserve is True
+
+
+# --------------------------------------------------------------------------------------------
+# bypass variants (the fix proof)
+# --------------------------------------------------------------------------------------------
+
+class PlanAdapter:
+    def variants(self, app, route, descr):
+        return ["query"]
+
+    def build_request(self, app, route, descr, value, variant):
+        return RequestSpec(method="GET", path="/fetch", query={"url": [value]}, encoding=variant)
+
+
+class PlanRoute:
+    path = "/fetch"
+    methods = ["GET"]
+    body_kind = "none"
+    params: List[Any] = []
+
+
+class PlanApp:
+    framework = "fake"
+
+
+class DockerLikeRun(FakeRunningApp):
+    """The Docker sandbox: the oracle answers ``oracle`` and a public-looking rebinding name on the run's network."""
+
+    rebinding_host = "rebind.callback.satori.ci"
+
+    @property
+    def oracle_url(self) -> str:
+        return "http://oracle:9000"
+
+    def oracle_address(self):
+        return "172.30.0.2"
+
+
+class LocalLikeRun(FakeRunningApp):
+    """The local sandbox: the oracle listens on loopback; no network of its own, no DNS to rebind."""
+
+    @property
+    def oracle_url(self) -> str:
+        return "http://127.0.0.1:41000"
+
+
+def verified_plans(oracle_url: str, **kw: Any) -> List[ExploitPlan]:
+    from pyspector.verify.families.base import PlanContext
+    from pyspector.verify.oracle.canary import CanaryFactory
+
+    ctx = PlanContext(descriptor=descriptor(**kw), app=PlanApp(), route=PlanRoute(), adapter=PlanAdapter(),
+                      canary_factory=CanaryFactory(seed=11), canary_dir="/canary", oracle_url=oracle_url)
+    return SsrfVerifier().build_plans(ctx)
+
+
+def test_a_verified_ssrf_is_replayed_with_the_oracles_private_address_and_a_rebinding_name():
+    plan = verified_plans("http://oracle:9000")[0]
+    token = plan.oracle.params["tokens"][0]
+    assert plan.shape["payload"] == "plain" and plan.request.query["url"] == ["http://oracle:9000/cb/" + token]
+    variants = SsrfVerifier().bypass_variants(plan, DockerLikeRun())
+    assert {v.variant_id: v.plan.request.query["url"][0] for v in variants} == {
+        "userinfo": "http://trusted.internal@oracle:9000/cb/" + token,
+        "private-ip-literal": "http://172.30.0.2:9000/cb/" + token,
+        "private-ip-decimal": "http://2887647234:9000/cb/" + token,
+        "private-ip-hex": "http://0xac1e0002:9000/cb/" + token,
+        "rebinding-hostname": "http://rebind.callback.satori.ci:9000/cb/" + token,
+    }
+    assert plan.request.query["url"] == ["http://oracle:9000/cb/" + token]          # the verified plan is unchanged
+    for variant in variants:
+        # the same callback oracle judges it: the same token path, and a host that is the oracle's in every case
+        assert variant.plan.oracle == plan.oracle and variant.plan.controls == plan.controls
+        url = urlsplit(variant.plan.request.query["url"][0])
+        assert url.path == "/cb/" + token and url.port == 9000
+        assert url.hostname in ("oracle", "172.30.0.2", "2887647234", "0xac1e0002", "rebind.callback.satori.ci")
+        assert variant.label and variant.advice and "172.30" not in variant.label and token not in variant.label
+
+
+def test_on_the_local_runtime_the_loopback_oracle_is_written_in_the_familys_own_encodings():
+    plan = verified_plans("http://127.0.0.1:41000")[0]
+    token = plan.oracle.params["tokens"][0]
+    assert {v.variant_id: v.plan.request.query["url"][0]
+            for v in SsrfVerifier().bypass_variants(plan, LocalLikeRun())} == {
+        "userinfo": "http://trusted.internal@127.0.0.1:41000/cb/" + token,
+        "decimal-ip": "http://2130706433:41000/cb/" + token,
+        "hex-ip": "http://0x7f000001:41000/cb/" + token,
+    }
+
+
+def test_an_authority_ssrf_keeps_the_apps_own_scheme_in_every_variant():
+    plan = verified_plans("http://oracle:9000", flow_shape="concat", expression="'http://' + host",
+                          source_name="host")[0]
+    token = plan.oracle.params["tokens"][0]
+    assert plan.shape["position"] == "authority" and plan.request.query["url"] == ["oracle:9000/cb/" + token]
+    values = [v.plan.request.query["url"][0] for v in SsrfVerifier().bypass_variants(plan, DockerLikeRun())]
+    assert values == ["trusted.internal@oracle:9000/cb/" + token, "172.30.0.2:9000/cb/" + token,
+                      "2887647234:9000/cb/" + token, "0xac1e0002:9000/cb/" + token,
+                      "rebind.callback.satori.ci:9000/cb/" + token]
+
+
+def test_no_variant_when_the_request_does_not_carry_the_url_as_the_family_wrote_it():
+    plan = verified_plans("http://oracle:9000")[0]
+    plan.request.query["url"] = ["aHR0cDovL29yYWNsZTo5MDAw"]                      # a recipe encoded the value
+    assert SsrfVerifier().bypass_variants(plan, DockerLikeRun()) == []
+    assert SsrfVerifier().bypass_variants(make_plan(), LocalLikeRun()) == []        # its request names no oracle URL

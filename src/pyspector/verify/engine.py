@@ -43,7 +43,9 @@ Invariants
       *legitimate* control is recorded but does not by itself block ``verified`` (the negative control
       and the sink binding are never relaxed).
     * ``replay`` re-executes one stored plan (with freshly re-minted canaries bound to the new sandbox)
-      against another tree - used by the fix proof sandwich; it never mutates the original.
+      against another tree - used by the fix proof sandwich; it never mutates the original.  Asked for
+      ``variants``, it also replays, in the same sandbox, the other spellings of the plan's request value its
+      family derives (``FamilyVerifier.bypass_variants``), each with its own canaries and judged by the same oracle.
 
 Python 3.9 compatible.
 """
@@ -71,6 +73,7 @@ from pyspector.verify.families.base import (
 from pyspector.verify.instrument.events import exec_call, observation_for
 from pyspector.verify.instrument.prepare import InstrumentResult, add_canaries, prepare_probe
 from pyspector.verify.models import (
+    ALL_VARIANTS,
     AttemptRecord,
     RequestSpec,
     ControlResult,
@@ -80,6 +83,7 @@ from pyspector.verify.models import (
     ProbeObservation,
     RecipeAttribution,
     Reproduction,
+    VariantResult,
     VerificationResult,
 )
 from pyspector.verify.oracle.canary import CanaryFactory
@@ -244,13 +248,15 @@ class ReplayOutcome:
     sink_observed: bool = False
     #: Controls evaluated on the replay tree (also when the exploit itself did not reproduce).
     controls: List[ControlResult] = field(default_factory=list)
+    #: The bypass variants replayed with the plan (only when ``replay`` was asked for them).
+    variants: List[VariantResult] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "finding_id": self.finding_id, "plan_id": self.plan_id, "outcome": self.outcome,
             "effect_observed": self.effect_observed, "result": self.result.to_dict(), "error": self.error,
             "oracle_effect": self.oracle_effect, "sink_observed": self.sink_observed,
-            "controls": [c.to_dict() for c in self.controls],
+            "controls": [c.to_dict() for c in self.controls], "variants": [v.to_dict() for v in self.variants],
         }
 
 
@@ -345,6 +351,9 @@ def _app_exception(running: Any) -> str:
 
 class VerificationEngine:
     """Verify findings of one project.  See the module docstring for the algorithm."""
+
+    #: ``replay`` takes ``variants`` (the fix proof's bypass variants, see ``FamilyVerifier.bypass_variants``).
+    replays_variants = True
 
     def __init__(
         self,
@@ -603,8 +612,12 @@ class VerificationEngine:
                 results.update(self._run_group(group))
         return results
 
-    def replay(self, project_root: "str | Path", plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome:
-        """Re-run ``plan`` (a plan previously produced for ``descriptor``) against ``project_root``."""
+    def replay(self, project_root: "str | Path", plan: ExploitPlan, descriptor: FindingDescriptor,
+               variants: Optional[Sequence[str]] = None) -> ReplayOutcome:
+        """Re-run ``plan`` (a plan previously produced for ``descriptor``) against ``project_root``.
+
+        ``variants`` names the bypass variants to replay after it in the same sandbox (``ALL_VARIANTS``: every one the
+        family derives); their results are ``ReplayOutcome.variants``."""
         self._check_cancelled()
         root = Path(project_root).resolve()
         detected = self._resolver(descriptor) if self._resolver is not None else None
@@ -674,13 +687,16 @@ class VerificationEngine:
                         for control in rebound.controls:
                             self._check_cancelled()
                             controls.append(self._run_control(verifier, rebound, control, running, factory, raw=True))
+                    replayed = self._replay_variants(verifier, rebound, descriptor, running, factory, instrumented,
+                                                     app, variants)
                     result = VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced",
                                                reason="the replayed exploit no longer reaches the planned sink",
                                                verifier=verifier.id, framework=app.framework,
                                                runtime=prepared.runtime, attempts=[attempt], controls=controls)
                     return ReplayOutcome(descriptor.finding_id, plan.plan_id, "not-reproduced", False, result,
                                          oracle_effect=raw_effect,
-                                         sink_observed=bool(attempt.sink_observed), controls=controls)
+                                         sink_observed=bool(attempt.sink_observed), controls=controls,
+                                         variants=replayed)
                 result = self._candidate_result(descriptor, verifier.id, app.framework, rebound, [attempt],
                                                observation, outcome, controls, prepared, running)
                 errors = result.proof_errors()
@@ -688,9 +704,11 @@ class VerificationEngine:
                     result.outcome = "inconclusive"
                     result.reason = str(getattr(outcome, "inconclusive_reason", None) or "; ".join(errors))
                 final = result.outcome
+                replayed = self._replay_variants(verifier, rebound, descriptor, running, factory, instrumented, app,
+                                                 variants)
                 return ReplayOutcome(descriptor.finding_id, plan.plan_id, final, outcome.effect_observed, result,
                                      oracle_effect=raw_effect, sink_observed=True,
-                                     controls=controls)
+                                     controls=controls, variants=replayed)
             finally:
                 running.stop()
         except StartError as exc:
@@ -1723,6 +1741,51 @@ class VerificationEngine:
     # ------------------------------------------------------------------------------------
     # replay helpers
     # ------------------------------------------------------------------------------------
+
+    def _replay_variants(self, verifier: FamilyVerifier, plan: ExploitPlan, descriptor: FindingDescriptor,
+                         running: RunningApp, factory: CanaryFactory, instrumented: InstrumentResult, app: Any,
+                         wanted: Optional[Sequence[str]]) -> List[VariantResult]:
+        """Replay, in this sandbox, the bypass variants of the replayed ``plan`` named by ``wanted`` (``ALL_VARIANTS``:
+        every one its family derives): each with freshly minted canaries, without controls (the plan's own ran
+        already), judged by the oracle like the plan - ``effect_observed`` with the sink binding waived, as a patched
+        tree is judged.  A variant that cannot be sent or prepared carries ``error``; one the family no longer derives
+        is absent, and the fix proof refuses to call it blocked."""
+        if not wanted:
+            return []
+        everything = any(name in ALL_VARIANTS for name in wanted)
+        try:
+            derived = [v for v in verifier.bypass_variants(plan, running) if everything or v.variant_id in wanted]
+        except Exception as exc:  # noqa: BLE001 - a family that cannot derive its variants derives none
+            self.events.emit("verify.replay.variants_failed", finding_id=descriptor.finding_id,
+                             error="%s: %s" % (type(exc).__name__, exc))
+            return []
+        prepared: List[Tuple[Any, ExploitPlan]] = []
+        for variant in derived:
+            replay_plan = self._rebind_canaries(variant.plan, factory, running, verifier)
+            replay_plan.controls = []
+            prepared.append((variant, replay_plan))
+        if prepared:
+            add_canaries(instrumented.probe_dir, factory.issued)
+            running.push_canaries(factory.issued)
+        results: List[VariantResult] = []
+        for variant, replay_plan in prepared:
+            self._check_cancelled()
+            try:
+                attempt, observation, outcome, _ = self._run_plan(verifier, replay_plan, running, factory, raw=True,
+                                                                  app=app)
+            except Exception as exc:  # noqa: BLE001 - one variant that cannot run is unchecked, not blocked
+                results.append(VariantResult(variant.variant_id, variant.label, variant.advice,
+                                             error="%s: %s" % (type(exc).__name__, exc)))
+                continue
+            effect = bool(getattr(outcome, "raw_effect", None) or outcome.effect_observed)
+            error = None if effect else (getattr(outcome, "inconclusive_reason", None) or attempt.error or None)
+            results.append(VariantResult(variant.variant_id, variant.label, variant.advice, effect_observed=effect,
+                                         bound_effect=_bound_effect(replay_plan, outcome, observation),
+                                         sink_observed=bool(attempt.sink_observed), error=error))
+        self.events.emit("verify.replay.variants", finding_id=descriptor.finding_id,
+                         variants=[{"id": r.variant_id, "effect": r.effect_observed, "bound": r.bound_effect,
+                                    "error": r.error} for r in results])
+        return results
 
     def _rebind_canaries(self, plan: ExploitPlan, factory: CanaryFactory, running: RunningApp,
                          verifier: Any = None) -> ExploitPlan:

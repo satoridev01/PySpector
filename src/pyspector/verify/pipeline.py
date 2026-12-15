@@ -255,13 +255,20 @@ class EngineExploitRunner:
     by the oracle *effect* (``oracle_effect``: ``evaluate`` re-run with the sink-binding requirement
     waived), not by sink binding, so a fix that merely moves the dangerous call cannot look "blocked".
     The vulnerable-tree steps additionally require the effect bound to the planned sink
-    (``ReplayOutcome.bound_effect``).  Controls come from the replay itself."""
+    (``ReplayOutcome.bound_effect``).  Controls come from the replay itself, and so do the bypass variants the
+    proof asks for (``variants``: replayed in the same sandbox, after the plan)."""
 
     def __init__(self, engine: Any, cancelled: Optional[Callable[[], bool]] = None) -> None:
         self.engine = engine
         self.cancelled = cancelled
 
-    def run(self, tree: Path, plan: Any, descriptor: FindingDescriptor) -> Any:
+    @property
+    def replays_variants(self) -> bool:
+        """Whether ``run`` can replay the plan's bypass variants (the engine's ``replay`` takes ``variants``)."""
+        return getattr(self.engine, "replays_variants", False) is True
+
+    def run(self, tree: Path, plan: Any, descriptor: FindingDescriptor, variants: Optional[Sequence[str]] = None
+            ) -> Any:
         from pyspector.fix.proof import ReplayOutcome
         from pyspector.verify.sandbox.base import VerificationCancelled
 
@@ -272,7 +279,10 @@ class EngineExploitRunner:
         if engine_options is not None and self.cancelled is not None:
             engine_options.cancelled = self.cancelled
         try:
-            outcome = self.engine.replay(tree, plan, descriptor)
+            if variants and self.replays_variants:
+                outcome = self.engine.replay(tree, plan, descriptor, variants=list(variants))
+            else:
+                outcome = self.engine.replay(tree, plan, descriptor)
         finally:
             if engine_options is not None and self.cancelled is not None:
                 engine_options.cancelled = previous_cancelled
@@ -281,7 +291,8 @@ class EngineExploitRunner:
         controls = list(getattr(outcome, "controls", None) or outcome.result.controls)
         effect = bool(getattr(outcome, "oracle_effect", outcome.effect_observed))
         return ReplayOutcome(effect_observed=effect, bound_effect=bool(outcome.effect_observed),
-                             sink_observed=bool(getattr(outcome, "sink_observed", False)), controls=controls)
+                             sink_observed=bool(getattr(outcome, "sink_observed", False)), controls=controls,
+                             variants=list(getattr(outcome, "variants", None) or []))
 
 
 #: The project's own requirement files rarely list the test runner; without it the project's tests would be

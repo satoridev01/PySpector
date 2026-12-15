@@ -235,9 +235,14 @@ Rules:
   rejected or inconclusive, use retry_fix so the controller can try a replacement.
 - publish_fixed requires the original exploit to fail while legitimate behavior still works. `fix.outcome=proven`
   is the trusted attestation of the six-step proof (the exploit reproduced, the change applied, build and tests,
-  the exploit blocked, the controls preserved, the original restored and the exploit reproduced again). Such a fix
-  needs no second dynamic run when source inspection supports the claimed cause and a small CWE-specific bypass
-  matrix finds no bypass; otherwise reject it (retry_fix) or hold_inconclusive.
+  the exploit blocked, the controls preserved, the original restored and the exploit reproduced again, then the
+  change applied again and the exploit blocked again). For path traversal, SSRF and open redirect the proof also
+  replayed the same attack with its value written other ways (`data.variants` of the `reproduce-original` and
+  `exploit-blocked` steps: absolute and encoded paths, private-address and rebinding spellings of the host,
+  scheme-relative, backslash and absolute targets); every one that reproduced before the change was blocked after
+  it. Such a fix needs no second dynamic run when source inspection supports the claimed cause and a small
+  CWE-specific bypass matrix finds no bypass beyond those replayed; otherwise reject it (retry_fix) or
+  hold_inconclusive.
 - `finding.poc.documented_usage` (with `others`) is the application's own documented use of the attacked input (a
   test, a form example, a schema example, a default), replayed as legitimate controls named `documented*` whose full
   response the fix proof compared before and after the fix: `fix.outcome=proven` means that response did not

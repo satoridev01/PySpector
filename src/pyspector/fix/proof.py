@@ -1,14 +1,31 @@
 """The proof sandwich: a fix is ``proven`` only after all six steps pass, in order, on tree copies.
 
     1. ``reproduce-original``      the exploit plan reproduces the effect (and the controls behave) on a
-                                   copy of the vulnerable tree
+                                   copy of the vulnerable tree; the plan's bypass variants (the same attack
+                                   with its value written the other ways its family knows, see
+                                   ``FamilyVerifier.bypass_variants``) are replayed there too
     2. ``apply-codemod``           the proposal is applied to a second copy
     3. ``build-and-tests``         the project's own build/tests pass (a project without tests is
                                    recorded as ``no_tests`` and never blocks; failing tests block)
-    4. ``exploit-blocked``         the same plan no longer produces the effect on the patched copy
+    4. ``exploit-blocked``         the same plan no longer produces the effect on the patched copy, and
+                                   neither does any variant that reproduced on the vulnerable copy
     5. ``controls-preserved``      the negative and legitimate controls still behave (``benign_status``)
     6. ``restore-and-reproduce``   the vulnerable files are restored on the patched copy (bytes verified)
-                                   and the exploit reproduces again - proving the plan, not luck, blocked it
+                                   and the exploit reproduces again; the fix is then applied again and the
+                                   exploit is blocked again - proving the change, not luck or state, blocked it
+
+Bypass variants
+    A fix commonly blocks only the spelling that reproduced (rejects ``..`` while an absolute path reads the
+    same file; rejects ``//`` while ``https://`` still leaves the app; rejects one host name while the private
+    address it stands for still answers).  A variant whose effect the vulnerable copy shows (or that could not
+    be checked there) must be blocked on the patched copy; one that still works there fails step 4 with the way
+    it is written and what a complete fix does (the reason the AI fix lane and the peer review read), and one
+    that cannot be checked there (no answer, not replayed) leaves the fix unproven - never silently passed.
+    Variants are replayed in the sandbox of the same replay, so they add requests, not sandbox starts; the
+    proof's ``cancelled`` budget covers them like every other replay.  The step names stay the six of
+    :data:`~pyspector.fix.models.PROOF_SANDWICH_STEPS` (the v2 report schema, the recipe gates and the
+    attestations key on them): the variant checks and the re-application are recorded in the ``detail`` and
+    ``data`` of steps 1, 4 and 6.
 
 Invariants
     * The user's tree is never touched (and verified untouched in step 6); every temp tree is removed in
@@ -27,6 +44,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import re
 import time
@@ -40,8 +58,8 @@ from pyspector.fix.models import FixResult, ProofStep
 from pyspector.fix.tests_runner import TestOutcome, TestRunnerProtocol
 from pyspector.fix.treecopy import TreeCopy, file_digests
 from pyspector.telemetry import EventLog
-from pyspector.verify.models import ControlResult, ControlSpec, ExploitPlan, VerificationResult
-from pyspector.verify.models import _uninformative_legitimate
+from pyspector.verify.models import ALL_VARIANTS, ControlResult, ControlSpec, ExploitPlan, VariantResult
+from pyspector.verify.models import VerificationResult, _uninformative_legitimate
 
 
 @dataclass
@@ -55,10 +73,16 @@ class ReplayOutcome:
     #: The effect bound to the planned sink (``None`` = the runner does not distinguish; use ``effect_observed``).
     #: ``effect_observed`` is the oracle's raw verdict, which is what a *patched* tree is judged by.
     bound_effect: Optional[bool] = None
+    #: The bypass variants replayed with the plan, when the runner was asked for them.
+    variants: List[VariantResult] = field(default_factory=list)
 
 
 @runtime_checkable
 class ExploitRunner(Protocol):
+    """Replays a plan on a tree.  A runner whose ``replays_variants`` is true also takes ``variants=`` (the variant
+    ids to replay with the plan in the same sandbox, ``ALL_VARIANTS`` for every one) and reports them in
+    ``ReplayOutcome.variants``; any other runner is called without it and no variant is checked."""
+
     def run(self, tree: Path, plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome: ...
 
 
@@ -108,11 +132,28 @@ class _Failed(Exception):
         self.data = data or {}
 
 
-def _safe_run(runner: ExploitRunner, tree: Path, plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome:
+def _safe_run(runner: ExploitRunner, tree: Path, plan: ExploitPlan, descriptor: FindingDescriptor,
+              variants: Sequence[str] = ()) -> ReplayOutcome:
     try:
+        if variants and getattr(runner, "replays_variants", False) is True:
+            return runner.run(tree, plan, descriptor, variants=list(variants))  # type: ignore[call-arg]
         return runner.run(tree, plan, descriptor)
     except Exception as exc:  # a runner crash is an infrastructure failure, not a verdict
         return ReplayOutcome(effect_observed=False, error="%s: %s" % (type(exc).__name__, exc))
+
+
+def _variant_record(variant: VariantResult) -> Dict[str, object]:
+    """How a replayed variant is recorded in a step's ``data``: its id, how its value is written and what the oracle
+    saw - never the value (the sandbox's hosts and tokens stay out of the report)."""
+    record: Dict[str, object] = {"variant": variant.variant_id, "spelling": variant.label,
+                                 "effect_observed": variant.effect_observed}
+    if variant.error:
+        record["error"] = variant.error
+    return record
+
+
+def _spellings(variants: Sequence[VariantResult]) -> str:
+    return ", ".join(v.variant_id for v in variants)
 
 
 def prove_fix(
@@ -176,7 +217,7 @@ def prove_fix(
             files = list(proposal.files)
 
             def step1() -> Tuple[str, Dict[str, object]]:
-                out = _safe_run(runner, vulnerable.path, plan, descriptor)
+                out = _safe_run(runner, vulnerable.path, plan, descriptor, ALL_VARIANTS)
                 if out.error:
                     raise _Failed("unproven", "cannot reproduce the original exploit: %s" % out.error)
                 if not out.effect_observed or out.bound_effect is False:
@@ -189,8 +230,16 @@ def prove_fix(
                 state["statuses"] = {c.name: c.status for c in out.controls
                                      if c.kind == "legitimate" and isinstance(c.status, int)}
                 state["controls"] = {c.name: c for c in out.controls if c.kind == "legitimate"}
-                return "effect reproduced; controls behave", {"sink_observed": out.sink_observed,
-                                                              "controls": len(out.controls)}
+                # a variant the vulnerable tree serves, or one it could not be checked on, must be blocked by the fix
+                required = [v for v in out.variants if v.effect_observed or v.error]
+                state["variants"] = required
+                detail = "effect reproduced; controls behave"
+                reproduced = [v for v in out.variants if v.effect_observed]
+                if reproduced:
+                    detail += "; %d other spelling(s) of the attack reproduce too (%s)" % (len(reproduced),
+                                                                                      _spellings(reproduced))
+                return detail, {"sink_observed": out.sink_observed, "controls": len(out.controls),
+                                "variants": [_variant_record(v) for v in out.variants]}
 
             def step2() -> Tuple[str, Dict[str, object]]:
                 try:
@@ -243,14 +292,33 @@ def prove_fix(
                 return "tests passed: %s" % outcome.summary, data
 
             def step4() -> Tuple[str, Dict[str, object]]:
-                out = _safe_run(runner, patched.path, plan, descriptor)
+                required = list(state.get("variants") or [])
+                out = _safe_run(runner, patched.path, plan, descriptor, [v.variant_id for v in required])
                 state["after"] = out
                 if out.error:
                     raise _Failed("unproven", "cannot replay the exploit on the patched tree: %s" % out.error)
                 if out.effect_observed:
                     raise _Failed("unproven", "the exploit still produces the effect after the fix",
                                   {"sink_observed": out.sink_observed})
-                return "the exploit no longer produces the effect", {"sink_observed": out.sink_observed}
+                replayed = {v.variant_id: v for v in out.variants}
+                records = [_variant_record(v) for v in out.variants]
+                for wanted in required:
+                    got = replayed.get(wanted.variant_id)
+                    data: Dict[str, object] = {"variant": wanted.variant_id, "variants": records}
+                    if got is not None and got.effect_observed:
+                        # the reproduced request is blocked, so the sink is not where the fix fell short: no top-level
+                        # ``sink_observed``, which would send an SSRF fix to the sibling-sink bundle
+                        raise _Failed("unproven", "the fix stops the reproduced request, but the attack still works "
+                                      "when %s: %s" % (wanted.label, wanted.advice), data)
+                    if got is None or got.error:
+                        raise _Failed("unproven", "the fix stops the reproduced request, but whether it also stops "
+                                      "the attack when %s could not be checked on the patched tree (%s), so it is "
+                                      "not proven" % (wanted.label, got.error if got is not None
+                                                      else "the variant was not replayed"), data)
+                detail = "the exploit no longer produces the effect"
+                if required:
+                    detail += "; neither does any other spelling that reproduced (%s)" % _spellings(required)
+                return detail, {"sink_observed": out.sink_observed, "variants": records}
 
             def step5() -> Tuple[str, Dict[str, object]]:
                 out = state["after"]
@@ -305,7 +373,24 @@ def prove_fix(
                     raise _Failed("unproven", "cannot replay the exploit on the restored tree: %s" % out.error)
                 if not out.effect_observed or out.bound_effect is False:
                     raise _Failed("unproven", "the exploit did not reproduce again on the restored vulnerable tree")
-                return "restored; the exploit reproduces again", {"sink_observed": out.sink_observed}
+                # causality, not chronology (JSSpector re-applies too): state the earlier replays left behind could
+                # have stopped the exploit, so the fix applied again must stop it again
+                try:
+                    proposal.apply_to(patched.path)
+                except Exception as exc:
+                    raise _Failed("unproven", "cannot apply the fix again after the restore: %s: %s"
+                                  % (type(exc).__name__, exc))
+                expected = {rel: hashlib.sha256(data).hexdigest() for rel, data in proposal.new_contents.items()}
+                if file_digests(patched.path, proposal.new_contents) != expected:
+                    raise _Failed("unproven", "the tree with the fix applied again does not match the fix")
+                again = _safe_run(runner, patched.path, plan, descriptor)
+                if again.error:
+                    raise _Failed("unproven", "cannot replay the exploit with the fix applied again: %s" % again.error)
+                if again.effect_observed:
+                    raise _Failed("unproven", "the exploit reproduces once the fix is applied again: what blocked it "
+                                  "before was not the change", {"reapplied": True})
+                return ("restored; the exploit reproduces again; with the fix applied again it is blocked again",
+                        {"sink_observed": out.sink_observed, "reapplied": True})
 
             try:
                 record("reproduce-original", step1)

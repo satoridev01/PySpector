@@ -17,12 +17,17 @@ How a plan is chosen
        shapes: the plain callback authority, a userinfo (``user@host``) trick, and decimal/hex IPv4
        forms of the oracle host (only emitted when that host is a dotted IPv4 address) - each carrying
        the SAME per-plan fresh token, so any one of them reaching the oracle is sufficient proof.
+    3. Fix proof (:func:`ssrf_bypass_variants`): a verified SSRF is replayed with the oracle written in every
+       other spelling - the shapes above, and JSSpector's two controls: the oracle's own private address written
+       as an IP literal (with its decimal/hex forms) and a public-looking name the sandbox's DNS resolves to the
+       oracle (DNS rebinding, Docker only) - and a fix must block each one the original tree follows.
 
 Invariants
     * The only side effect of any payload is one harmless HTTP GET the sandboxed application itself
       makes to the oracle listener (already reachable from the sandbox by design, on the same network
       the engine uses for every verification run); nothing else is requested, no destructive verb is
-      used, no payload ever names a host other than the oracle's.
+      used, no payload ever names a host other than the oracle's (its private address and its rebinding
+      name are the oracle's too).
     * Oracle kind ``http-callback``: the effect is observed iff the oracle recorded a hit carrying this
       plan's token at or after the request was sent - never from the HTTP status of the request to the
       application alone.  The negative/legitimate controls request the oracle's own ``/healthz`` base
@@ -39,11 +44,12 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
+    BypassVariant,
     EvalContext,
     EvalOutcome,
     FamilyVerifier,
@@ -51,8 +57,10 @@ from pyspector.verify.families.base import (
     legitimate_control,
     negative_control,
     new_plan,
+    with_request_value,
 )
 from pyspector.verify.models import ExploitPlan, OracleEvidence, OracleSpec
+from pyspector.verify.sandbox.base import RunningApp
 
 ORACLE_KIND = "http-callback"
 
@@ -193,6 +201,94 @@ def _hit_ts(hit: dict) -> float:
 
 
 # --------------------------------------------------------------------------------------------
+# bypass variants (the fix proof)
+# --------------------------------------------------------------------------------------------
+
+_ADDRESS_ADVICE = ("resolve the host and refuse it when any address it resolves to is loopback, private, link-local "
+                   "or reserved (a resolver also decodes decimal and hexadecimal IPv4 spellings), instead of matching "
+                   "how the host is written")
+#: ``(id, how it reads, what a fix that stops every spelling does)`` of each spelling of the oracle's own host.
+_HOST_SPELLINGS = {
+    "plain": ("plain-host", "the destination host is written plainly", _ADDRESS_ADVICE),
+    "userinfo": ("userinfo", "the URL carries user information before the host (`trusted@host`)",
+                 "parse the URL and judge the host after `@`, or refuse URLs that carry user information"),
+    "decimal-ip": ("decimal-ip", "the destination address is written as one decimal number", _ADDRESS_ADVICE),
+    "hex-ip": ("hex-ip", "the destination address is written as one hexadecimal number", _ADDRESS_ADVICE),
+}
+#: JSSpector's control for a repair that blocks one name rather than private destinations, and this family's own
+#: decimal/hexadecimal spellings of that same address.
+_PRIVATE_SPELLINGS = {
+    "plain": ("private-ip-literal", "the destination is a private IP address written as a literal host",
+              "reject private, loopback, link-local and reserved literals and internal host names, not one specific "
+              "name"),
+    "decimal-ip": ("private-ip-decimal", "the destination is a private IP address written as one decimal number",
+                   _ADDRESS_ADVICE),
+    "hex-ip": ("private-ip-hex", "the destination is a private IP address written as one hexadecimal number",
+               _ADDRESS_ADVICE),
+}
+_REBINDING = ("rebinding-hostname", "the destination is a public-looking host name that resolves to a private address",
+              "resolve the name, refuse it when any address it resolves to is loopback, private, link-local or "
+              "reserved, and connect to the address that was checked, instead of judging how the name is written")
+
+
+def oracle_address(run: Any) -> Optional[str]:
+    """The oracle's own IPv4 address on the sandbox network, when the runtime reports one (Docker)."""
+    lookup = getattr(run, "oracle_address", None)
+    try:
+        address = lookup() if callable(lookup) else None
+    except Exception:  # noqa: BLE001 - without the address there is no literal to try
+        return None
+    return str(address) if address and _ipv4_int(str(address)) is not None else None
+
+
+def ssrf_bypass_variants(plan: ExploitPlan, oracle_url: str, address: Optional[str] = None,
+                         rebinding_host: Optional[str] = None) -> List[BypassVariant]:
+    """The verified SSRF ``plan`` with its destination written in every other spelling: this family's own spellings of
+    the oracle host (user information, decimal and hexadecimal IPv4), the oracle's private ``address`` written as an IP
+    literal and in those same encodings, and ``rebinding_host``, a public-looking name the sandbox's DNS resolves to the
+    oracle (both JSSpector's).  Every spelling carries the same token path, so the same callback oracle judges it, and
+    names nothing but the oracle."""
+    params = plan.oracle.params or {}
+    tokens = [str(t) for t in params.get("tokens") or [] if t]
+    oracle = urlsplit(str(params.get("oracle_url") or oracle_url))
+    position = plan.shape.get("position") or "whole"
+    shape = plan.shape.get("payload") or "plain"
+    host = oracle.hostname or ""
+    if not tokens or not host or position not in ("whole", "authority"):
+        return []
+    scheme = oracle.scheme or "http"
+    try:
+        port = oracle.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return []
+    path = "/cb/%s" % tokens[0]
+    old = render_url_value(UrlShapeSpec(shape, ""), position, scheme, host, port, path)
+    spellings: List[Tuple[Tuple[str, str, str], str]] = []
+    for spec in ssrf_payload_specs(host):
+        spellings.append((_HOST_SPELLINGS[spec.shape_id], render_url_value(spec, position, scheme, host, port, path)))
+    if address and address != host:
+        for spec in ssrf_payload_specs(address):
+            if spec.shape_id in _PRIVATE_SPELLINGS:
+                spellings.append((_PRIVATE_SPELLINGS[spec.shape_id],
+                                  render_url_value(spec, position, scheme, address, port, path)))
+    if rebinding_host and rebinding_host != host:
+        spellings.append((_REBINDING, render_url_value(UrlShapeSpec("plain", "plain"), position, scheme,
+                                                       rebinding_host, port, path)))
+    variants: List[BypassVariant] = []
+    seen = {old}
+    for (variant_id, label, advice), value in spellings:
+        if value in seen:
+            continue
+        seen.add(value)
+        variant = with_request_value(plan, old, value)
+        if variant is None:
+            return []                   # the request does not carry the value as this family wrote it
+        variant.shape = dict(plan.shape, payload=variant_id)
+        variants.append(BypassVariant(variant_id, label, advice, variant))
+    return variants
+
+
+# --------------------------------------------------------------------------------------------
 # the verifier
 # --------------------------------------------------------------------------------------------
 
@@ -258,6 +354,11 @@ class SsrfVerifier(FamilyVerifier):
 
     def legitimate_expect(self) -> Optional[List[int]]:
         return None
+
+    def bypass_variants(self, plan: ExploitPlan, run: RunningApp) -> List[BypassVariant]:
+        rebinding = getattr(run, "rebinding_host", None)
+        return ssrf_bypass_variants(plan, run.oracle_url, oracle_address(run),
+                                    rebinding if isinstance(rebinding, str) and rebinding else None)
 
     # -- evaluation ---------------------------------------------------------------------------
     def precheck(self, ctx: EvalContext) -> Optional[str]:

@@ -46,6 +46,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from pyspector.verify.families.base import (
+    BypassVariant,
     EvalContext,
     EvalOutcome,
     FamilyVerifier,
@@ -75,9 +76,11 @@ from pyspector.verify.families.path import (
     path_value,
     plan_read,
     precheck_fs,
+    read_bypass_variants,
     split_suffix,
 )
 from pyspector.verify.models import ExploitPlan, OracleSpec
+from pyspector.verify.sandbox.base import RunningApp
 
 ORACLE_KIND = "canary-file"
 COOKIE_DOMAIN = "127.0.0.1"
@@ -420,6 +423,9 @@ class FileOpsVerifier(FamilyVerifier):
 
     def precheck(self, ctx: EvalContext) -> Optional[str]:
         return precheck_fs(ctx)
+
+    def bypass_variants(self, plan: ExploitPlan, run: RunningApp) -> List[BypassVariant]:
+        return read_bypass_variants(plan)          # the reads are path's read plans; other operations have none
 
     def evaluate(self, ctx: EvalContext) -> EvalOutcome:
         return evaluate_fileop(ctx, merged_view(ctx))

@@ -24,6 +24,9 @@ How a plan is chosen
        distinctive content, two same-route missing-file controls must not, and the planned sink must be
        observed.  Then fall back to a per-run SECRET canary file outside the intended root for handlers
        that constrain the file name.  Handlers that read without returning anything stay unverified.
+    4. Fix proof (:func:`read_bypass_variants`): a verified read is replayed with the same file written in every
+       other shape above - absolute (JSSpector's control for a repair that only rejects ``..``), ``../``,
+       ``....//`` and ``..%2f`` - and a fix must block each one the original tree serves.
 
 Invariants
     * Every plan is HARMLESS: read-only system-file demonstrations run only in the disposable sandbox;
@@ -52,6 +55,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (
+    BypassVariant,
     EvalContext,
     EvalOutcome,
     FamilyVerifier,
@@ -60,6 +64,7 @@ from pyspector.verify.families.base import (
     legitimate_control,
     negative_control,
     new_plan,
+    with_request_value,
 )
 from pyspector.verify.families.command import (
     _Evaluator,
@@ -431,8 +436,9 @@ def path_shapes(slot: PathSlot, flow_shape: str = "unknown", prefer: Optional[st
     return order
 
 
-def path_value(shape: str, target: str, slot: PathSlot) -> str:
-    """The attacker value reaching ``target`` (an absolute POSIX path) in the given shape."""
+def shape_value(shape: str, target: str, lead: str = "") -> str:
+    """``target`` (an absolute POSIX path) written in ``shape``, after ``lead`` (``"/"`` behind a prefix that does not
+    end with a separator) unless the value already starts with ``/``."""
     rel = target.lstrip("/")
     if shape == "absolute":
         value = target
@@ -444,9 +450,64 @@ def path_value(shape: str, target: str, slot: PathSlot) -> str:
         value = "..%2f" * HOPS + rel.replace("/", "%2f")
     else:
         raise ValueError("unknown path shape %r" % (shape,))
-    if slot.has_prefix and not slot.prefix_ends_sep and not slot.joined and not value.startswith("/"):
-        value = "/" + value
+    if lead and not value.startswith("/"):
+        value = lead + value
     return value
+
+
+def path_value(shape: str, target: str, slot: PathSlot) -> str:
+    """The attacker value reaching ``target`` (an absolute POSIX path) in the given shape."""
+    lead = "/" if slot.has_prefix and not slot.prefix_ends_sep and not slot.joined else ""
+    return shape_value(shape, target, lead)
+
+
+#: How each shape reads in a rejected fix's reason, and what a fix that stops every one does (the absolute spelling
+#: is JSSpector's control for a repair that only rejects ``..``).
+_SHAPE_VARIANTS = {
+    "absolute": ("absolute-path", "the path is written absolutely, with no `..` segment",
+                 "confine the resolved path to the directory the route is meant to serve instead of rejecting `..`"),
+    "traversal": ("dot-dot-path", "the path climbs out of the directory with `../` segments",
+                  "resolve the joined path and confine it to the directory the route is meant to serve instead of "
+                  "refusing absolute paths"),
+    "nested": ("nested-dot-dot", "the path climbs out with `....//` segments, which leave `../` behind once `../` "
+               "is removed", "do not strip `../` from the value: resolve the final path and confine it to the "
+               "directory the route is meant to serve"),
+    "percent": ("percent-encoded", "the path climbs out with `..%2f` segments, which become `../` when the value is "
+                "decoded again", "check the path after the last decoding: resolve the final path and confine it to "
+                "the directory the route is meant to serve"),
+}
+
+
+def read_bypass_variants(plan: ExploitPlan) -> List[BypassVariant]:
+    """The verified read ``plan`` with its path written in each other shape this family knows, every one reaching the
+    same file (the system file, or the per-run secret canary) and judged by the same response oracle.  Empty for a
+    plan that is not a read, or whose request does not carry the value as the family wrote it."""
+    params = plan.oracle.params or {}
+    tokens = [str(t) for t in params.get("tokens") or [] if t]
+    if params.get("mode") == "read-system":
+        target = str(params.get("system_path") or "")
+    elif params.get("mode") == OP_READ and params.get("canary_dir") and tokens:
+        target = posixpath.join(str(params["canary_dir"]), "%s_secret" % tokens[0])
+    else:
+        return []
+    shape = plan.shape.get("payload") or ""
+    if shape not in SHAPES or not target.startswith("/"):
+        return []
+    for lead in ("", "/"):
+        old = shape_value(shape, target, lead)
+        variants: List[BypassVariant] = []
+        for other in SHAPES:
+            if other == shape:
+                continue
+            variant = with_request_value(plan, old, shape_value(other, target, lead))
+            if variant is None:
+                break                   # the request does not carry the value written with this lead
+            variant.shape = dict(plan.shape, payload=other)
+            variant_id, label, advice = _SHAPE_VARIANTS[other]
+            variants.append(BypassVariant(variant_id, label, advice, variant))
+        if variants:
+            return variants
+    return []
 
 
 def benign_value(token: str, slot: PathSlot) -> str:
@@ -807,6 +868,9 @@ class PathVerifier(FamilyVerifier):
 
     def precheck(self, ctx: EvalContext) -> Optional[str]:
         return precheck_fs(ctx)
+
+    def bypass_variants(self, plan: ExploitPlan, run: RunningApp) -> List[BypassVariant]:
+        return read_bypass_variants(plan)
 
     def evaluate(self, ctx: EvalContext) -> EvalOutcome:
         view = merged_view(ctx)

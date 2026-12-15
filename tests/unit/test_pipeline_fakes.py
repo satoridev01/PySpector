@@ -18,7 +18,7 @@ from pyspector.fix.tests_runner import TestOutcome
 from pyspector.telemetry import EventLog
 from pyspector.verify import engine as engine_module
 from pyspector.verify.engine import ReplayOutcome
-from pyspector.verify.models import ControlResult, VerificationResult
+from pyspector.verify.models import ALL_VARIANTS, ControlResult, VariantResult, VerificationResult
 from pyspector.verify.options import VerifyOptions
 from pyspector.verify.pipeline import (
     _BaselineTestsCache,
@@ -323,7 +323,7 @@ def test_verified_finding_gets_a_proven_fix_and_the_tree_is_untouched(cmdi_proje
     assert [s.name for s in fix.steps] == list(PROOF_SANDWICH_STEPS) and all(s.passed for s in fix.steps)
     assert fix.operator == "shell-free-argument-execution" and "subprocess" in fix.diff
     assert digests(cmdi_project) == before                          # fixes are diffs only
-    assert len(engine.replays) == 3 and not any(p.exists() for p in engine.replays)
+    assert len(engine.replays) == 4 and not any(p.exists() for p in engine.replays)   # the 4th: fix applied again
     assert result.meta["summary"]["fixes"] == {"proven": 1} and result.meta["summary"]["fixes_proven"] == 1
 
 
@@ -336,7 +336,7 @@ def test_completed_final_replay_is_not_discarded_when_its_deadline_just_expired(
     class DeadlineEngine(FakeEngine):
         def replay(self, tree, plan, finding):
             outcome = super().replay(tree, plan, finding)
-            if len(self.replays) == 3:
+            if len(self.replays) == 4:                  # the last replay: the fix applied again
                 expired["value"] = True
             return outcome
 
@@ -756,6 +756,68 @@ def test_engine_exploit_runner_falls_back_to_result_controls_for_old_outcomes():
 
     got = EngineExploitRunner(_Engine(Old())).run(Path("."), make_plan(descriptor.finding_id), descriptor)
     assert got.effect_observed is True and got.controls == controls
+
+
+def test_engine_exploit_runner_asks_for_variants_only_an_engine_that_replays_them():
+    descriptor = make_descriptor()
+    plan = make_plan(descriptor.finding_id)
+    result = VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced")
+    variant = VariantResult("absolute-path", "the path is written absolutely", "confine it", effect_observed=True)
+
+    class VariantEngine(_Engine):
+        replays_variants = True
+
+        def __init__(self, outcome):
+            super().__init__(outcome)
+            self.asked: List[Any] = []
+
+        def replay(self, tree, plan, descriptor, variants=None):
+            self.asked.append(variants)
+            return self.outcome
+
+    engine = VariantEngine(ReplayOutcome(descriptor.finding_id, "p", "not-reproduced", False, result,
+                                         variants=[variant]))
+    runner = EngineExploitRunner(engine)
+    assert runner.replays_variants is True
+    got = runner.run(Path("."), plan, descriptor, variants=list(ALL_VARIANTS))
+    assert engine.asked == [list(ALL_VARIANTS)] and got.variants == [variant]
+    runner.run(Path("."), plan, descriptor)
+    assert engine.asked[-1] is None                           # nothing asked: the plain replay
+    plain = EngineExploitRunner(_Engine(engine.outcome))      # its replay takes no ``variants``
+    assert plain.replays_variants is False
+    assert plain.run(Path("."), plan, descriptor, variants=["absolute-path"]).variants == [variant]
+
+
+def test_a_variant_check_cut_by_the_per_finding_deadline_leaves_the_fix_unproven(cmdi_project):
+    """The variant replays on the patched tree run past the finding's deadline: the proof is cancelled, the fix is
+    reported unproven with the budget reason - never proven without them."""
+    from pyspector.verify.sandbox.base import VerificationCancelled
+
+    descriptor, verification = cmdi_finding(cmdi_project)
+
+    class SlowVariantEngine(FakeEngine):
+        replays_variants = True
+
+        def __init__(self):
+            super().__init__({descriptor.finding_id: verification})
+            self.options = VerifyOptions(runtime="local", allow_unsafe_local=True)
+
+        def replay(self, tree, plan, finding, variants=None):
+            outcome = super().replay(tree, plan, finding)
+            vulnerable = outcome.oracle_effect
+            if variants and vulnerable:
+                outcome.variants = [VariantResult("absolute-path", "the path is written absolutely", "confine it",
+                                                  effect_observed=True, bound_effect=True)]
+            elif variants:
+                while self.options.cancelled is None or not self.options.cancelled():
+                    time.sleep(0.005)
+                raise VerificationCancelled("per-finding deadline")
+            return outcome
+
+    engine = SlowVariantEngine()
+    result = run_pipeline(cmdi_project, [], options(engine, fix=True, fix_budget_s=0.6), descriptors=[descriptor])
+    fix = result.fixes[descriptor.finding_id]
+    assert fix.outcome == "unproven" and "per-finding fix budget" in fix.reason and not fix.is_proven()
 
 
 def test_high_impact_findings_are_verified_first_when_the_budget_is_short(scan_dir):

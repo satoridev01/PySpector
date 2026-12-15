@@ -14,12 +14,14 @@ from pyspector.fix.proof import ExploitRunner, ReplayOutcome, controls_error, pr
 from pyspector.fix.tests_runner import HostExecutor, TestOutcome, TestsRunner
 from pyspector.telemetry import EventLog
 from pyspector.verify.models import (
+    ALL_VARIANTS,
     ControlResult,
     ControlSpec,
     ExploitPlan,
     OracleSpec,
     RequestSpec,
     SinkTarget,
+    VariantResult,
     VerificationResult,
 )
 from pyspector.verify.sandbox.base import VerificationCancelled
@@ -144,7 +146,8 @@ def test_proven_runs_six_steps_in_order(project, tmp_path):
     assert result.operator == proposal.operator and result.diff == proposal.diff and result.files == ["app.py"]
     assert result.benign_status == 200
     assert result.timing["total"] >= 0 and all(name in result.timing for name in STEPS)
-    assert len(runner.calls) == 3                      # vulnerable copy, patched copy, restored copy
+    assert len(runner.calls) == 4                      # vulnerable copy, patched copy, restored copy, fix applied again
+    assert result.steps[-1].data["reapplied"] is True and "applied again it is blocked again" in result.steps[-1].detail
     assert not any(t.exists() for t in runner.calls)   # every temp tree is gone
     fields = result.to_report_fields()["fix"]
     assert fields["outcome"] == "proven" and fields["validation"]["steps"][0]["name"] == "reproduce-original"
@@ -163,7 +166,8 @@ def test_each_run_sees_the_right_tree(project, tmp_path):
 
     result, _ = prove(project, tmp_path, Spy())
     assert result.outcome == "proven"
-    assert seen == ["vulnerable", "patched", "vulnerable"]   # reproduce, blocked, restored-and-reproduced
+    # reproduce, blocked, restored-and-reproduced, applied again and blocked again
+    assert seen == ["vulnerable", "patched", "vulnerable", "patched"]
 
 
 def test_tests_run_on_the_patched_tree_with_the_modified_files(project, tmp_path):
@@ -373,6 +377,167 @@ def test_restore_step_fails_when_restored_bytes_differ(project, tmp_path, monkey
     monkeypatch.setattr(proposal, "restore", corrupting_restore)
     result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=tmp_path)
     assert result.outcome == "unproven" and "restored tree does not match" in result.reason
+
+
+# -- the fix applied again after the restore -------------------------------------------------------
+
+def test_the_exploit_must_be_blocked_again_once_the_fix_is_applied_again(project, tmp_path):
+    """Something other than the change (state an earlier replay left behind) may have stopped the exploit: applied
+    again after the restore, the fix must stop it again."""
+    result, _ = prove(project, tmp_path, FakeRunner(effect_on={4: True}))
+    assert result.outcome == "unproven" and "reproduces once the fix is applied again" in result.reason
+    assert [s.name for s in result.steps] == STEPS and not result.steps[-1].passed
+    assert result.steps[-1].data == {"reapplied": True}
+    assert result.proof_errors() == ["proof step 'restore-and-reproduce' failed"]
+
+
+def test_a_replay_that_fails_with_the_fix_applied_again_is_unproven(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(error_on=4))
+    assert result.outcome == "unproven"
+    assert "cannot replay the exploit with the fix applied again: docker build failed" in result.reason
+
+
+def test_a_fix_that_cannot_be_applied_again_is_unproven(project, tmp_path, monkeypatch):
+    descriptor, verification, proposal = setup(project)
+    applied: List[Path] = []
+    original = proposal.apply_to
+
+    def apply_once(tree):
+        applied.append(Path(tree))
+        if len(applied) > 1:
+            raise OSError("read-only file system")
+        original(tree)
+
+    monkeypatch.setattr(proposal, "apply_to", apply_once)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=work)
+    assert result.outcome == "unproven"
+    assert "cannot apply the fix again after the restore: OSError: read-only file system" in result.reason
+    assert list(work.iterdir()) == []
+
+
+def test_a_budget_that_ends_before_the_fix_is_applied_again_never_proves_it(project, tmp_path):
+    descriptor, verification, proposal = setup(project)
+
+    class OutOfBudget(FakeRunner):
+        def run(self, tree, plan, descriptor):
+            if len(self.calls) == 3:                    # the restored tree was replayed; the budget is gone
+                raise VerificationCancelled("fix proof budget exhausted")
+            return super().run(tree, plan, descriptor)
+
+    with pytest.raises(VerificationCancelled):
+        prove_fix(project, descriptor, verification, proposal, OutOfBudget(), FakeTests(), work_dir=tmp_path)
+
+
+# -- bypass variants ----------------------------------------------------------------------------------
+
+class VariantRunner(FakeRunner):
+    """Replays scripted bypass variants with the plan.  ``vulnerable``/``patched`` map a variant id to what the oracle
+    saw on that tree: ``True`` the effect, ``False`` none, a string an error; an id missing from the map was not
+    replayed there (the family did not derive it)."""
+
+    replays_variants = True
+
+    def __init__(self, vulnerable: Optional[Dict[str, Any]] = None, patched: Optional[Dict[str, Any]] = None,
+                 **kw: Any) -> None:
+        super().__init__(**kw)
+        self.on = {True: dict(vulnerable or {}), False: dict(patched or {})}
+        self.asked: List[Optional[List[str]]] = []
+
+    def run(self, tree, plan, descriptor, variants=None):
+        self.asked.append(list(variants) if variants is not None else None)
+        out = super().run(tree, plan, descriptor)
+        script = self.on[self.vulnerable(tree)]
+        names = list(script) if variants and "*" in variants else [n for n in (variants or []) if n in script]
+        out.variants = [VariantResult(name, "the value is written as %s" % name, "judge the final value",
+                                      effect_observed=script[name] is True, bound_effect=script[name] is True,
+                                      sink_observed=script[name] is True,
+                                      error=script[name] if isinstance(script[name], str) else None)
+                        for name in names]
+        return out
+
+
+def test_a_variant_that_reproduces_must_be_blocked_too(project, tmp_path):
+    runner = VariantRunner(vulnerable={"absolute-path": True, "nested-dot-dot": False},
+                           patched={"absolute-path": False})
+    result, _ = prove(project, tmp_path, runner)
+    assert result.outcome == "proven", result.reason
+    # every variant on the vulnerable tree, the one that reproduced on the patched tree, none after the restore
+    assert runner.asked == [list(ALL_VARIANTS), ["absolute-path"], None, None]
+    first, blocked = result.steps[0], result.steps[3]
+    assert "1 other spelling(s) of the attack reproduce too (absolute-path)" in first.detail
+    assert first.data["variants"] == [
+        {"variant": "absolute-path", "spelling": "the value is written as absolute-path", "effect_observed": True},
+        {"variant": "nested-dot-dot", "spelling": "the value is written as nested-dot-dot", "effect_observed": False}]
+    assert "neither does any other spelling that reproduced (absolute-path)" in blocked.detail
+    assert blocked.data["variants"] == [
+        {"variant": "absolute-path", "spelling": "the value is written as absolute-path", "effect_observed": False}]
+    assert result.to_report_fields()["fix"]["validation"]["steps"][3]["data"]["variants"][0]["variant"] == "absolute-path"
+
+
+def test_a_variant_that_still_works_after_the_fix_leaves_it_unproven_and_says_which(project, tmp_path):
+    runner = VariantRunner(vulnerable={"absolute-path": True, "percent-encoded": True},
+                           patched={"absolute-path": False, "percent-encoded": True})
+    result, _ = prove(project, tmp_path, runner)
+    assert result.outcome == "unproven" and not result.is_proven()
+    assert [s.name for s in result.steps] == STEPS[:4] and not result.steps[3].passed
+    assert result.reason == ("exploit-blocked: the fix stops the reproduced request, but the attack still works when "
+                             "the value is written as percent-encoded: judge the final value")
+    data = result.steps[3].data
+    assert data["variant"] == "percent-encoded"
+    # the reproduced request was blocked: nothing points the pipeline at a sibling sink
+    assert "sink_observed" not in data
+    assert "still produces the effect" not in result.reason
+
+
+def test_a_variant_the_original_tree_does_not_serve_is_not_required(project, tmp_path):
+    runner = VariantRunner(vulnerable={"backslash": False}, patched={"backslash": True})
+    result, _ = prove(project, tmp_path, runner)
+    assert result.outcome == "proven", result.reason
+    assert runner.asked[1] is None                       # nothing to replay on the patched tree
+    assert result.steps[0].detail == "effect reproduced; controls behave"
+
+
+@pytest.mark.parametrize("patched,why", [({}, "the variant was not replayed"),
+                                         ({"dot-segment": "no response"}, "no response")])
+def test_a_variant_that_cannot_be_checked_on_the_patched_tree_leaves_the_fix_unproven(project, tmp_path, patched, why):
+    runner = VariantRunner(vulnerable={"dot-segment": True}, patched=patched)
+    result, _ = prove(project, tmp_path, runner)
+    assert result.outcome == "unproven" and not result.steps[3].passed
+    assert ("whether it also stops the attack when the value is written as dot-segment could not be checked on the "
+            "patched tree (%s), so it is not proven" % why) in result.reason
+
+
+def test_a_variant_unchecked_on_the_original_tree_must_be_blocked_on_the_patched_one(project, tmp_path):
+    runner = VariantRunner(vulnerable={"userinfo": "timed out"}, patched={"userinfo": False})
+    result, _ = prove(project, tmp_path, runner)
+    assert result.outcome == "proven", result.reason
+    assert runner.asked[1] == ["userinfo"]
+    assert result.steps[0].data["variants"] == [{"variant": "userinfo", "spelling": "the value is written as userinfo",
+                                                 "effect_observed": False, "error": "timed out"}]
+    still = VariantRunner(vulnerable={"userinfo": "timed out"}, patched={"userinfo": True})
+    assert "but the attack still works when" in prove(project, tmp_path, still)[0].reason
+
+
+def test_a_runner_that_cannot_replay_variants_is_never_asked_for_them(project, tmp_path):
+    """``FakeRunner.run`` takes no ``variants``: passing it would crash every replay."""
+    result, _ = prove(project, tmp_path, FakeRunner())
+    assert result.outcome == "proven" and result.steps[0].data["variants"] == []
+
+
+def test_a_budget_that_ends_during_the_variant_checks_never_proves_the_fix(project, tmp_path):
+    descriptor, verification, proposal = setup(project)
+
+    class SlowVariants(VariantRunner):
+        def run(self, tree, plan, descriptor, variants=None):
+            if variants and not self.vulnerable(tree):
+                raise VerificationCancelled("fix proof budget exhausted")
+            return super().run(tree, plan, descriptor, variants)
+
+    runner = SlowVariants(vulnerable={"absolute-path": True}, patched={"absolute-path": False})
+    with pytest.raises(VerificationCancelled):
+        prove_fix(project, descriptor, verification, proposal, runner, FakeTests(), work_dir=tmp_path)
 
 
 def test_codemod_that_cannot_apply_is_unproven(project, tmp_path):

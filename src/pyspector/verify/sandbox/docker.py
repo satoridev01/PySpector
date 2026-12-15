@@ -95,6 +95,10 @@ from pyspector.verify.sandbox.network import (
 )
 
 ORACLE_PORT = 9000
+#: A public-looking name the oracle also answers to inside the isolated network (JSSpector's DNS-rebinding control):
+#: an SSRF fix that judges how a host is written, rather than the addresses it resolves to, lets it through.  The
+#: name is resolved only by the network's own DNS; nothing leaves the ``--internal`` network.
+ORACLE_REBIND_HOST = "rebind.callback.satori.ci"
 CANARY_DIR = "/pyspector-canary"
 OUT_DIR = "/pyspector-out"
 PROBE_OUT_FILE = OUT_DIR + "/probe-events.jsonl"
@@ -117,9 +121,11 @@ def _tmpfs(path: str, size_mb: int, *, owned: bool, mode: str = "1777") -> List[
 # --------------------------------------------------------------------------------------------
 
 def oracle_run_args(run_id: str, network: str, image: str, callback_host: Optional[str] = None) -> List[str]:
-    """``docker run`` of the oracle container: ``oracle`` on the run's network, and the registered Satori callback
-    host too when there is one (``pyspector.verify.callbacks``), so payloads can name that public host."""
+    """``docker run`` of the oracle container: ``oracle`` on the run's network, the registered Satori callback
+    host too when there is one (``pyspector.verify.callbacks``), so payloads can name that public host, and the
+    rebinding name the fix proof's SSRF variant names (:data:`ORACLE_REBIND_HOST`)."""
     aliases = ["--network-alias", "oracle"] + (["--network-alias", callback_host] if callback_host else [])
+    aliases += ["--network-alias", ORACLE_REBIND_HOST]
     return (
         ["run", "-d", "--name", resource_name("oracle", run_id)]
         + label_args("oracle", run_id)
@@ -490,7 +496,10 @@ class DockerRunningApp(RunningApp):
         self._browser: Any = None
         self._stopped = False
         self._created_network = False
+        self._oracle_address: Optional[str] = None
         self.callback_host: Optional[str] = None     # the oracle's public name (a registered Satori callback)
+        #: a public-looking name the network's DNS resolves to the oracle (the SSRF fix proof's rebinding variant)
+        self.rebinding_host: str = ORACLE_REBIND_HOST
 
     def _check_cancelled(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -515,6 +524,17 @@ class DockerRunningApp(RunningApp):
     @property
     def canary_dir(self) -> str:
         return CANARY_DIR
+
+    def oracle_address(self) -> Optional[str]:
+        """The oracle's IPv4 address on the run's network: the private-address literal of the SSRF fix proof's
+        variants (JSSpector's control for a fix that blocks one name rather than private destinations).  ``None``
+        when Docker does not report one."""
+        if self._oracle_address is None:
+            info = self.cli.inspect(self.oracle_name, "container", cancelled=self.cancelled) or {}
+            networks = (info.get("NetworkSettings") or {}).get("Networks") or {}
+            address = str((networks.get(self.network) or {}).get("IPAddress") or "")
+            self._oracle_address = address if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", address) else ""
+        return self._oracle_address or None
 
     # -- lifecycle -----------------------------------------------------------------------------
     def _start(self, image: str, oracle_image: str, probe_image: Optional[str], probe_env: Dict[str, str],

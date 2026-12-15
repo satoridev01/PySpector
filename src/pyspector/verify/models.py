@@ -350,6 +350,42 @@ class ControlResult:
         )
 
 
+#: ``VerificationEngine.replay(..., variants=ALL_VARIANTS)``: replay every bypass variant the family derives.
+ALL_VARIANTS = ("*",)
+
+
+@dataclass
+class VariantResult:
+    """One bypass variant of a verified exploit replayed on one tree (the fix proof): the same attack with its request
+    value written another way its family knows (``FamilyVerifier.bypass_variants``), judged by the same oracle.  It
+    never carries the value itself: ``label`` says how the value is written, without the sandbox's hosts, paths or
+    tokens, so a fix cannot be fitted to one name."""
+
+    variant_id: str                       # stable across replays: "absolute-path", "protocol-relative", ...
+    label: str = ""                       # how the value is written, in words
+    advice: str = ""                      # what a fix that stops every spelling does
+    #: the oracle's raw verdict (sink binding waived): what a patched tree is judged by
+    effect_observed: bool = False
+    bound_effect: bool = False            # the effect bound to the planned sink
+    sink_observed: bool = False
+    error: Optional[str] = None           # the variant could not be checked on this tree (no answer, not prepared)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "VariantResult":
+        return cls(
+            variant_id=str(data.get("variant_id", "")),
+            label=str(data.get("label", "")),
+            advice=str(data.get("advice", "")),
+            effect_observed=bool(data.get("effect_observed", False)),
+            bound_effect=bool(data.get("bound_effect", False)),
+            sink_observed=bool(data.get("sink_observed", False)),
+            error=(str(data["error"]) if data.get("error") else None),
+        )
+
+
 @dataclass
 class AttemptRecord:
     """One exploit attempt (a plan variant) - recorded for time-to-proof and recipe attribution."""

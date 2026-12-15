@@ -210,6 +210,14 @@ def test_recovery_focus_follows_the_repeated_failure():
     assert recovery_focus([FixAttempt("llm", "something else")]) is None
 
 
+def test_recovery_focus_after_a_fix_that_blocked_only_the_reproduced_spelling():
+    reason = ("exploit-blocked: the fix stops the reproduced request, but the attack still works when the path is "
+              "written absolutely, with no `..` segment: confine the resolved path to the directory the route is "
+              "meant to serve instead of rejecting `..`")
+    focus = recovery_focus([FixAttempt("llm", reason)]) or ""
+    assert "blocked only the spelling that reproduced" in focus and "missed the executed data path" not in focus
+
+
 # ---- search ----------------------------------------------------------------------------------------------------
 
 def test_candidates_see_every_earlier_rejection_until_one_is_proven(project, descriptor):

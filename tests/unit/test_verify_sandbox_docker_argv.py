@@ -188,6 +188,7 @@ def test_full_flow_hardening_flags_network_names_and_labels(project: Path, tmp_p
 
     # --- oracle container ---------------------------------------------------------------------
     assert pair(oracle, "--name") == "pyspector-oracle-" + rid and pair(oracle, "--network-alias") == "oracle"
+    assert pairs(oracle, "--network-alias") == ["oracle", docker_mod.ORACLE_REBIND_HOST]
     assert pair(oracle, "--network") == "pyspector-net-" + rid and "--read-only" in oracle
     assert pair(oracle, "--cap-drop") == "ALL" and "no-new-privileges" in pairs(oracle, "--security-opt")
     assert oracle[-8:] == ["python", "/oracle/server.py", "--host", "0.0.0.0", "--port", "9000", "--state-dir", "/state"]
@@ -951,13 +952,37 @@ def test_with_a_registered_satori_callback_the_oracle_answers_under_that_host_to
     finally:
         callbacks.install(None)
     oracle = fake.find("run")[0]
-    assert pairs(oracle, "--network-alias") == ["oracle", host]
+    assert pairs(oracle, "--network-alias") == ["oracle", host, docker_mod.ORACLE_REBIND_HOST]
     assert app.oracle_url == "http://%s:9000" % host and app.base_url == "http://app:8000"
 
     plain = FakeDocker()
     other = make(plain, tmp_path).prepare(project, spec(), run_id="dddd1234dddd").start()
-    assert pairs(plain.find("run")[0], "--network-alias") == ["oracle"]
+    assert pairs(plain.find("run")[0], "--network-alias") == ["oracle", docker_mod.ORACLE_REBIND_HOST]
     assert other.oracle_url == "http://oracle:9000"
+
+
+def test_the_oracle_answers_a_public_looking_name_and_reports_its_private_address(project: Path,
+                                                                                tmp_path: Path) -> None:
+    """The SSRF fix proof's variants (JSSpector's): a public-looking name the isolated network's DNS resolves to the
+    oracle (DNS rebinding) and the oracle's private address written as an IP literal."""
+    rid = "eeee1234eeee"
+    fake = FakeDocker()
+    fake.table["container"] = {
+        "pyspector-app-" + rid: {"State": {"Running": True}},
+        "pyspector-oracle-" + rid: {"NetworkSettings": {"Networks": {
+            "pyspector-net-" + rid: {"IPAddress": "172.30.0.2"}, "bridge": {"IPAddress": "172.17.0.9"}}}}}
+    app = make(fake, tmp_path).prepare(project, spec(), run_id=rid).start()
+    assert docker_mod.ORACLE_REBIND_HOST == "rebind.callback.satori.ci"
+    assert app.rebinding_host == docker_mod.ORACLE_REBIND_HOST
+    assert app.oracle_address() == "172.30.0.2"                     # on the run's own network, not another one
+    inspected = len(fake.find("container", "inspect"))
+    assert app.oracle_address() == "172.30.0.2" and len(fake.find("container", "inspect")) == inspected   # cached
+
+    unknown = FakeDocker()
+    unknown.table["container"] = {"pyspector-app-ffff1234ffff": {"State": {"Running": True}},
+                                  "pyspector-oracle-ffff1234ffff": {"NetworkSettings": {"Networks": {}}}}
+    other = make(unknown, tmp_path).prepare(project, spec(), run_id="ffff1234ffff").start()
+    assert other.oracle_address() is None
 
 
 def test_a_writable_dir_whose_parent_the_project_does_not_ship_is_mounted_at_that_parent(project: Path,

@@ -242,6 +242,10 @@ def recovery_focus(rejected: Sequence[FixAttempt]) -> Optional[str]:
         return ("The earlier edit missed the executed data path. Trace the request value used by the proof to the "
                 "named sink, then validate, parameterize or confine the exact value passed to that sink. Do not "
                 "patch a sibling route or an unused helper.")
+    if has("but the attack still works when"):
+        return ("The earlier edit blocked only the spelling that reproduced. Judge the value after it is parsed, "
+                "decoded and resolved (the final path, the resolved destination address, the parsed redirect origin) "
+                "so that every way of writing the same path or destination gets the same answer.")
     if has("controls broke", "answers differently", "tests fail after the fix"):
         return ("The earlier edit broke legitimate behavior. Keep the route's response for ordinary input exactly "
                 "as before (status, content type and body) and reject or neutralize only the malicious form of the "
@@ -335,7 +339,9 @@ def build_prompt(request: FixAIRequest) -> str:
         label = "complete content of %s" % request.file
     parts += ["",
               "The change is accepted only if the app still starts, the project's tests still pass, that exploit "
-              "no longer reproduces, the original file brings the exploit back, and benign requests to the same "
+              "no longer reproduces, nor does the same attack with its value written another way (for paths, URLs "
+              "and redirect targets: other spellings of the same path or destination), the original file brings "
+              "the exploit back and the change applied again blocks it again, and benign requests to the same "
               "route still get the same response (status, content type and body).",
               "",
               "Current %s:" % label,

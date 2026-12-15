@@ -22,14 +22,17 @@ FIX_OUTCOMES = (
     "regressed",      # fix blocked the exploit but broke a legitimate control / tests
 )
 
-#: The six steps, in order (plan section 3).
+#: The six steps, in order (plan section 3).  The names are stable (the v2 report schema, the fix-recipe proof gates
+#: and the attestations key on them); the bypass-variant checks and the re-application of the fix are recorded in the
+#: ``detail``/``data`` of steps 1, 4 and 6 (``pyspector.fix.proof``).
 PROOF_SANDWICH_STEPS = (
-    "reproduce-original",     # 1. reproduce the exploit on the vulnerable tree
+    "reproduce-original",     # 1. reproduce the exploit (and replay its bypass variants) on the vulnerable tree
     "apply-codemod",          # 2. apply the codemod
     "build-and-tests",        # 3. build and run existing tests
-    "exploit-blocked",        # 4. original exploit no longer works
+    "exploit-blocked",        # 4. original exploit, and every variant that reproduced in 1, no longer works
     "controls-preserved",     # 5. negative and legitimate controls still behave correctly
-    "restore-and-reproduce",  # 6. restore the vulnerable tree and reproduce the exploit again
+    "restore-and-reproduce",  # 6. restore the vulnerable tree and reproduce the exploit again, then apply the fix
+                              #    again and see it blocked again
 )
 
 
