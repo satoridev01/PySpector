@@ -16,7 +16,8 @@ sub-command name, and exits non-zero on failures.
 * ``promote``         verify the attestation and write the staged recipes into the corpus at their
                       calculated maturity.  **Never pushes.**
 * ``publish``         commit + push recipe changes to ``satori`` via :mod:`pyspector.evolve.gitpush`;
-                      dry-run by default, ``--no-dry-run`` plus every guard required.
+                      dry-run by default, ``--no-dry-run`` plus every guard required, among them a passing
+                      ``pyspector evolve gate`` decision for the exact corpus (``--bench-dir``).
 
 Python 3.9 compatible.
 """
@@ -263,11 +264,14 @@ def promote_cmd(ctx: click.Context, staging_dir: str, evidence_file: Optional[st
 @click.option("--no-evolve", is_flag=True, default=False, help="Refuse to publish.")
 @click.option("--allow-local-remote", is_flag=True, default=False, hidden=True,
               help="Testing only: allow a local-path remote (needs PYSPECTOR_ALLOW_LOCAL_REMOTE=1).")
+@click.option("--bench-dir", type=click.Path(file_okay=False), default=None,
+              help="Private benchmark of real findings whose `pyspector evolve gate` decision must promote this exact "
+                   "corpus (default: <repo>/corpus/regressions/satori).")
 @_common
 @click.pass_context
 def publish_cmd(ctx: click.Context, repo_dir: str, attestation_file: str, branch: str, remote: str,
                 expected_remote_sha: Optional[str], dry_run: bool, local_only: bool, no_evolve: bool,
-                allow_local_remote: bool, corpus_opt: Optional[str], json_flag: bool) -> None:
+                allow_local_remote: bool, bench_dir: Optional[str], corpus_opt: Optional[str], json_flag: bool) -> None:
     """Commit + push recipe-only changes to satori (dry-run by default)."""
     _setup(ctx, corpus_opt, json_flag)
     if allow_local_remote and os.environ.get("PYSPECTOR_ALLOW_LOCAL_REMOTE") != "1":
@@ -275,9 +279,11 @@ def publish_cmd(ctx: click.Context, repo_dir: str, attestation_file: str, branch
     try:
         result = gitpush.publish_recipe_changes(
             repo_dir, branch=branch, remote=remote, attestation=attestation_file, expected_remote_sha=expected_remote_sha,
-            local_only=local_only, no_evolve=no_evolve, dry_run=dry_run, allow_local_remote=allow_local_remote)
+            local_only=local_only, no_evolve=no_evolve, dry_run=dry_run, allow_local_remote=allow_local_remote,
+            bench_dir=bench_dir)
     except gitpush.PublishRefused as exc:
-        _fail(ctx, "publish refused (%s)" % exc.code, {"code": exc.code, "detail": exc.detail})
+        shown = ": " + exc.detail if exc.code.startswith("gate-") else ""      # what to run before publishing
+        _fail(ctx, "publish refused (%s)%s" % (exc.code, shown), {"code": exc.code, "detail": exc.detail})
     except gitpush.PublishError as exc:
         _fail(ctx, "publish failed (%s)" % exc.code, {"code": exc.code, "detail": exc.detail,
                                                        "result": exc.result.to_dict() if exc.result else None})

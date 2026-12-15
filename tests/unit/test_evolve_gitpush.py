@@ -1,6 +1,7 @@
 """Guarded recipe publishing.  Every git operation here happens inside temporary directories against a
 LOCAL bare repository: no network, no real remote, no global git configuration is touched."""
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -42,6 +43,7 @@ class Env:
         seed.mkdir()
         self.git(seed, "init", "-b", "main")
         corpus_mod.write_manifest(seed / CORPUS)
+        (seed / ".gitignore").write_text("/corpus/regressions/satori/\n")      # the private benchmark, as upstream
         (seed / "setup.cfg").write_text("[metadata]\nversion = 9.9.9\n")
         (seed / "src" / "pyspector").mkdir(parents=True, exist_ok=True)
         (seed / "src" / "pyspector" / "scanner.py").write_text("print('scanner')\n")
@@ -55,7 +57,22 @@ class Env:
         self.git(tmp_path, "clone", str(self.origin), str(self.work))
         self.git(self.work, "checkout", "satori")
         self.corpus = self.work / CORPUS
+        self.bench = self.work / "corpus" / "regressions" / "satori"
         self.counter = 0
+
+    # -- the A/B gate ---------------------------------------------------------------------------
+    def gate(self, outcome="promote"):
+        """Record a gate decision (``promote``: a passing one) for the corpus as it is now, over a benchmark."""
+        from pyspector.evolve import gate, satori_bench
+
+        manifest = self.bench / satori_bench.MANIFEST_NAME
+        if not manifest.is_file():
+            satori_bench.write_private(manifest, {"schema_version": 1, "kind": satori_bench.MANIFEST_KIND,
+                                                  "cases": []})
+        return gate.record_decision(self.bench, {
+            "schema_version": 1, "kind": gate.RECORD_KIND, "corpus_sha256": gate.corpus_digest(self.corpus),
+            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(), "outcome": outcome,
+            "publish": outcome == "promote", "reason": "recorded by the test"})
 
     # -- git ------------------------------------------------------------------------------
     def git(self, cwd, *args, check=True):
@@ -106,7 +123,10 @@ class Env:
         self.git(other, "push", "origin", "satori")
         return self.tip()
 
-    def publish(self, att_, **kw):
+    def publish(self, att_, gate=True, **kw):
+        """Publish (for real unless ``dry_run``); ``gate``: the A/B gate promoted the corpus as it is now."""
+        if gate:
+            self.gate()
         kw.setdefault("allow_local_remote", True)
         kw.setdefault("dry_run", False)
         return gitpush.publish_recipe_changes(self.work, attestation=att_, **kw)
@@ -136,6 +156,7 @@ def refused(code, env_, att_, **kw):
 
 def test_dry_run_is_the_default_and_changes_nothing(env):
     attestation, recipes = env.promote_new()
+    env.gate()
     head, status, manifest = env.head(), env.status(), (env.corpus / "manifest.json").read_text()
     result = gitpush.publish_recipe_changes(env.work, attestation=attestation, allow_local_remote=True)
     assert result.dry_run and result.ok and result.commit_sha is None and not result.pushed
@@ -654,6 +675,7 @@ def test_repository_hooks_never_run_and_config_is_never_modified(env):
 
 def test_dry_run_never_acquires_the_lock_or_modifies_files(env):
     attestation, _ = env.promote_new()
+    env.gate()
     before = {p: p.read_bytes() for p in env.work.rglob("*") if p.is_file() and ".git" not in p.parts}
     gitpush.publish_recipe_changes(env.work, attestation=attestation, allow_local_remote=True)
     after = {p: p.read_bytes() for p in env.work.rglob("*") if p.is_file() and ".git" not in p.parts}

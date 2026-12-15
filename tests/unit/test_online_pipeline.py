@@ -756,6 +756,7 @@ def test_publish_pushes_only_the_promoted_recipes_to_satori(tmp_path, monkeypatc
     evolver = Evolver(env.corpus, tmp_path / "state")
     out = evolver.learn("o/a", evidence_pair(), "run-1")
     assert {p["maturity"] for p in out["promoted"]} == {"candidate"}
+    env.gate()                                                         # the A/B gate promoted this corpus
     before = env.tip()
     main_before = env.git(env.origin, "rev-parse", "refs/heads/main")
     plans = []
@@ -774,6 +775,7 @@ def test_publish_guidance_only_pass_uses_the_guidance_tier(tmp_path, monkeypatch
     env = Env(tmp_path, monkeypatch)
     evolver = Evolver(env.corpus, tmp_path / "state")
     evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "run-1")
+    env.gate()
     result = evolver.publish(allow_local_remote=True, expected_remote_sha=env.tip())
     assert result["pushed"] and result["tier"] == "guidance"
 
@@ -783,6 +785,7 @@ def test_publish_guards_refuse_and_never_raise(tmp_path, monkeypatch):
     evolver = Evolver(env.corpus, tmp_path / "state")
     assert evolver.publish(allow_local_remote=True) == {"attempted": False, "pushed": False, "code": "nothing-promoted"}
     evolver.learn("o/a", evidence_pair(), "run-1")
+    env.gate()
     tip = env.tip()
     # a real (non-test) remote policy: the local bare remote is not satoridev01/PySpector
     refused = evolver.publish(allow_local_remote=False, expected_remote_sha=tip)

@@ -56,7 +56,9 @@ graceful stop (in-flight work drains for --run-drain-minutes); a second Ctrl-C s
 --local-only   no remote effects at all: no GitHub API, no network clone (only local paths in --repos), no push.
 --no-evolve    recipes are consumed but nothing is learned, staged or promoted.
 --publish      explicit opt-in: after the pass, commit and push the recipe-only changes to satori with
-               the guarded publisher (never the default; refuses with --local-only/--no-evolve).
+               the guarded publisher (never the default; refuses with --local-only/--no-evolve, and without
+               a `pyspector evolve gate` decision promoting the exact corpus: the attestation is then kept in
+               <state-dir>/publish/ for `pyspector recipes publish` after the gate).
 GitHub access uses GITHUB_TOKEN / GH_TOKEN (read-only is enough); the token is never printed or logged.
 """
 
@@ -125,7 +127,8 @@ def _echo_err(message: str) -> None:
               help="Also use 'candidate' recipes (trusted evolution runs only; conflicts with --no-evolve).")
 @click.option("--publish", is_flag=True, default=False,
               help="After the pass, commit and push the recipe-only changes to satori (guarded; plan printed "
-                   "first).  Conflicts with --local-only, --no-evolve and --dry-run.")
+                   "first; refused unless `pyspector evolve gate` promoted the exact corpus).  Conflicts with "
+                   "--local-only, --no-evolve and --dry-run.")
 @click.option("--dry-run", is_flag=True, default=False, help="Discover and enqueue only; process nothing.")
 @click.option("--json", "json_output", is_flag=True, default=False,
               help="Print one machine-readable JSON document (summary, preflight or estimate) to stdout.")

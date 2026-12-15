@@ -910,16 +910,20 @@ class Evolver:
 
     # -- publishing -------------------------------------------------------------------------
     def publish(self, *, remote: str = "origin", expected_remote_sha: Optional[str] = None,
-                allow_local_remote: bool = False,
+                allow_local_remote: bool = False, bench_dir: Optional[Union[str, Path]] = None,
                 on_plan: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
         """Guarded recipe-only push of what this pass promoted (plan first, then the real run).
 
         Builds ONE attestation bound to exactly the promoted recipes as they are now in the work tree and the
         manifest of ``HEAD``, runs :func:`gitpush.publish_recipe_changes` as a dry run (the plan is returned in
-        ``plan``) and, only if every guard passed, again for real.  Never raises."""
+        ``plan``) and, only if every guard passed, again for real.  The corpus this pass changed has no A/B gate
+        decision yet (``pyspector evolve gate``, recorded in ``bench_dir``), so the gate refuses: the attestation is
+        then kept privately (``attestation``: ``<state-dir>/publish/attestation.json``) for ``pyspector recipes
+        publish`` once the gate promoted that exact corpus.  Never raises."""
         from pyspector.evolve import gitpush
 
         out: Dict[str, Any] = {"attempted": False, "pushed": False}
+        attestation: Optional[Dict[str, Any]] = None
         with self.lock:
             if not self.promoted:
                 out["code"] = "nothing-promoted"
@@ -953,7 +957,7 @@ class Evolver:
                     out["blocking"] = sorted({f.code for f in report.blocking})
                     return out
                 kwargs = dict(remote=remote, attestation=attestation, expected_remote_sha=expected_remote_sha,
-                              allow_local_remote=allow_local_remote)
+                              allow_local_remote=allow_local_remote, bench_dir=bench_dir)
                 plan = gitpush.publish_recipe_changes(top, dry_run=True, **kwargs)
                 out["plan"] = plan.to_dict()
                 if on_plan is not None:
@@ -963,6 +967,11 @@ class Evolver:
                             "recipes": sorted(ids), "corpus_version": done.corpus_version})
             except gitpush.PublishRefused as exc:
                 out.update({"code": exc.code, "detail": exc.detail})
+                if exc.code.startswith("gate-") and attestation is not None:
+                    kept = self.state_dir / "publish" / "attestation.json"
+                    _write_private_json(kept, attestation)
+                    os.chmod(str(kept.parent), 0o700)
+                    out["attestation"] = str(kept)
             except gitpush.PublishError as exc:
                 out.update({"code": exc.code, "detail": exc.detail})
             except Exception as exc:  # noqa: BLE001

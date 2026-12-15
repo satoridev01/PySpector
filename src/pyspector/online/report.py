@@ -469,6 +469,9 @@ class OnlineSummary:
                 if isinstance(pub, Mapping):
                     lines.append("  publish: %s" % ("pushed %s" % pub.get("commit_sha", "")[:12] if pub.get("pushed")
                                                     else "not pushed (%s)" % pub.get("code", pub.get("error", "n/a"))))
+                    if pub.get("attestation"):
+                        lines.append("  publish: once `pyspector evolve gate` promotes this corpus: `pyspector recipes "
+                                     "publish --repo <checkout> --attestation %s --no-dry-run`" % pub["attestation"])
             else:
                 lines.append("  evolution: disabled (%s)" % ev.get("reason", "n/a"))
         lines.extend("  note: " + n for n in self.notes)

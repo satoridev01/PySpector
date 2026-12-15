@@ -22,6 +22,11 @@ modified until every guard passed and, for a real run, the lease is held):
    name, canonical location, manifest consistency, *earned* maturity) and the attestation must verify
    against exactly that artifact (SHA of the changed recipe set, signature when a key exists, base
    manifest = ``HEAD``'s manifest);
+   5b. the A/B gate on real findings must have promoted exactly the working-tree corpus
+   (:func:`pyspector.evolve.gate.require_passing`: a ``pyspector evolve gate`` decision bound to the corpus
+   digest, recorded in the private benchmark directory ``bench_dir``, default
+   ``<checkout>/corpus/regressions/satori``); no benchmark, no gate decision, a decision about another
+   benchmark or one that held or failed refuse (``gate-*`` codes) - there is no override;
 6. branch LEASE: the remote branch tip is read (``git fetch`` to ``FETCH_HEAD``, remote-tracking refs
    untouched) and must equal ``expected_remote_sha`` (default: the last known remote-tracking value,
    or "absent"); it must be an ancestor of ``HEAD``; the push uses
@@ -55,6 +60,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 from pyspector.evolve import attestation as att_mod
 from pyspector.evolve import corpus as corpus_mod
+from pyspector.evolve import gate as gate_mod
 from pyspector.evolve import governance, operator_ids as ids, privacy, schema
 from pyspector.evolve.canonical import dump_recipe, has_canonical_id
 
@@ -127,6 +133,7 @@ class PublishResult:
     remote_tip: str = ""
     lease: Dict[str, Any] = field(default_factory=dict)
     identity: Dict[str, str] = field(default_factory=dict)
+    gate: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return dict(self.__dict__)
@@ -443,12 +450,15 @@ def publish_recipe_changes(
     now: Optional[float] = None,
     key: Optional[bytes] = None,
     require_signature: Optional[bool] = None,
+    bench_dir: Union[str, Path, None] = None,
 ) -> PublishResult:
     """Commit and push the recipe changes of ``repo_dir`` (see the module docstring for every guard).
 
     ``identity`` defaults to ``("satoridev01", $PYSPECTOR_BOT_EMAIL or the GitHub noreply address)``;
     any other user name is refused.  ``expected_remote_sha`` is the lease: the sha the remote branch
     must currently have (``""`` = must not exist; ``None`` = the last known remote-tracking value).
+    ``bench_dir`` is the private benchmark directory holding the A/B gate's decisions (default:
+    ``<checkout>/corpus/regressions/satori``).
     Raises :class:`PublishRefused` for a failed guard and :class:`PublishError` when git itself fails
     after the guards (the error's ``result`` shows a local commit that was made but not pushed)."""
     clock = time.time() if now is None else now
@@ -503,6 +513,12 @@ def publish_recipe_changes(
         require_state=True)
     if not verification.ok:
         raise PublishRefused("attestation-invalid", ", ".join(verification.reasons[:12]))
+    # 5b ----------------------------------------------------------------------------------------
+    bench = Path(bench_dir) if bench_dir is not None else top / gate_mod.DEFAULT_BENCH_DIR
+    try:
+        gate = gate_mod.require_passing(corpus_dir, bench)
+    except gate_mod.GateRefused as exc:
+        raise PublishRefused(exc.code, exc.detail)
     # 6 -----------------------------------------------------------------------------------------
     tip = _remote_tip(top, remote, branch)
     expected = _expected_tip(top, remote, branch, expected_remote_sha)
@@ -530,7 +546,8 @@ def publish_recipe_changes(
         diff_stat=_diff_stat(top, status), commit_message=message, attestation_sha256=sha, recipe_ids=ids_listed,
         corpus_version=new_version, expected_remote_sha=expected, remote_tip=tip,
         lease={"branch": branch, "expected": expected, "argument": "--force-with-lease=%s:%s" % (branch, expected)},
-        identity={"name": name, "email": email})
+        identity={"name": name, "email": email},
+        gate={k: gate.get(k) for k in ("outcome", "corpus_sha256", "manifest_sha256", "decided_at")})
     if dry_run:
         return result
 

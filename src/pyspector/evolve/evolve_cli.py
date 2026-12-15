@@ -1,7 +1,8 @@
 """``pyspector evolve``: evolution measured on real findings (the satori fork's additive command group).
 
 ``manifest`` builds the private benchmark of the findings Satori holds advisories for; ``audit`` runs it per recipe
-configuration and compares each with no recipes.  See :mod:`pyspector.evolve.satori_bench`.
+configuration and compares each with no recipes; ``gate`` is the A/B gate a recipe corpus must pass before it is
+published.  See :mod:`pyspector.evolve.satori_bench` and :mod:`pyspector.evolve.gate`.
 
 Python 3.9 compatible.
 """
@@ -24,7 +25,8 @@ def _client(profile: Optional[str]):  # noqa: ANN202 - a seam tests replace
 
 
 @click.group(help="Evolution measured on real findings: the private benchmark of the findings Satori holds "
-                  "advisories for, and its audit per recipe configuration.")
+                  "advisories for, its audit per recipe configuration, and the gate a recipe corpus must pass before "
+                  "it is published.")
 def evolve() -> None:
     pass
 
@@ -89,6 +91,48 @@ def audit_command(out_dir: Path, configs: Tuple[str, ...], partition: str, case:
     click.echo(json.dumps(summary, indent=2))
     if any(v.get("accepted") is False for v in summary["configs"].values()):
         sys.exit(1)
+
+
+@evolve.command("gate", help="The A/B gate a recipe corpus must pass before it is published.  Every positive case of "
+                             "the benchmark and, as negative cases, every finding the peer review rejected as a false "
+                             "positive run without recipes (A) and with the corpus's exploit and fix recipes (D), with "
+                             "the same attempt budget and no model.  The corpus is promoted only if no configuration "
+                             "publishes a false positive, attaches an incorrect fix or breaks a benign control, D "
+                             "loses no case A detects, verifies or fixes, and D verifies more exploits or proves more "
+                             "fixes than A.  The decision is recorded privately for this exact corpus: `pyspector "
+                             "recipes publish` and `pyspector online --publish` refuse to push recipes without a "
+                             "promoting one.  Resumable.  Exits 0 promote, 2 held (safe, no lift), 1 failed.")
+@click.option("--dir", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=SB.DEFAULT_DIR,
+              show_default=True, help="Private directory of the benchmark; the decision is recorded in its gate/.")
+@click.option("--corpus", "corpus_dir", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="The recipe corpus to gate (default: the packaged one, or $PYSPECTOR_CORPUS_DIR).")
+@click.option("--limit", type=click.IntRange(min=0), default=0, show_default=True,
+              help="At most this many positive and this many negative cases (0: all).")
+@click.option("--attempt-budget", type=click.IntRange(min=1), default=None,
+              help="Exploit plans per finding in both configurations (default: the verifier's).")
+@click.option("--fix-attempt-budget", type=click.IntRange(min=1), default=None,
+              help="Fix attempts per finding in both configurations (default: the experiment harness's, 2).")
+@click.option("--no-resume", is_flag=True, help="Evaluate again the cases with a result for this corpus, scanner "
+                                                "and budget.")
+@click.option("--verify-timeout", type=float, default=1200.0, show_default=True)
+@click.option("--fix-timeout", type=float, default=1200.0, show_default=True)
+@click.option("--json", "json_output", is_flag=True, help="Print the recorded decision as JSON.")
+def gate_command(out_dir: Path, corpus_dir: Optional[Path], limit: int, attempt_budget: Optional[int],
+                 fix_attempt_budget: Optional[int], no_resume: bool, verify_timeout: float, fix_timeout: float,
+                 json_output: bool) -> None:
+    from pyspector.evolve import gate as G
+
+    try:
+        record = G.run_gate(out_dir, corpus_dir=corpus_dir, limit=limit, attempt_budget=attempt_budget,
+                            fix_attempt_budget=fix_attempt_budget, resume=not no_resume,
+                            verify_timeout_s=verify_timeout, fix_timeout_s=fix_timeout,
+                            progress=lambda line: click.echo(line, err=True))
+    except G.GateError as exc:
+        raise click.ClickException(str(exc))
+    click.echo(json.dumps(record, indent=2, sort_keys=True) if json_output else G.render(record))
+    code = G.exit_code(record)
+    if code:
+        sys.exit(code)
 
 
 @evolve.command("backfill", help="Replay the benchmark's cases whose Satori finding has no proven fix: scan, "

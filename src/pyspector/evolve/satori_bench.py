@@ -12,8 +12,9 @@ As JSSpector's ``build-regression-manifest`` and recipe backtest, on PySpector's
 * :func:`evaluate` scans the case's checkout, finds the pinned finding among the findings and runs only it through
   verification and fixing under one recipe configuration (A: no recipes ... E: every kind, as
   :mod:`pyspector.evolve.experiment`): detected, verified, fix proven.
-* :func:`audit` evaluates the cases under the configurations (resumable) and compares each with A: any case a
-  configuration loses (detection, exploit or fix) is a regression, and a configuration is accepted only without one.
+* :func:`audit` evaluates the cases under the configurations (resumable, :func:`evaluate_cases`) and compares each
+  with A: any case a configuration loses (detection, exploit or fix) is a regression, and a configuration is accepted
+  only without one.  The recipe gate (:mod:`pyspector.evolve.gate`) runs the same evaluation on the same cases.
 * :func:`backfill` replays the cases whose Satori finding has no proven fix and, for a fix proven again and approved by
   the peer review, attaches it to the existing finding (``satori-v2 issue <id> import-jsspector-fix``), as JSSpector's
   ``--missing-fixes --sync-fixes``.
@@ -309,7 +310,10 @@ def match(case: Mapping[str, Any], findings: Sequence[Mapping[str, Any]]) -> Opt
 def pinned(case: Mapping[str, Any], issues: Sequence[Any], descriptors: Sequence[Any]) -> Optional[int]:
     """The index of the case's finding among a static scan's (see :func:`match`), or ``None``: only that finding is
     verified and fixed, as JSSpector's ``--verify-fingerprint`` (the repository's other findings would spend the
-    verification budget first)."""
+    verification budget first).  A case that carries the finding's stable id (a negative case from a peer-review
+    verdict) is that finding only."""
+    if case.get("finding_id"):
+        return next((i for i, d in enumerate(descriptors) if d.finding_id == case["finding_id"]), None)
     flat = [{"index": i, "finding_id": d.finding_id, "rule_id": d.rule_id, "file": d.file_path, "line": d.line_number,
              "source": d.source.expression if d.source is not None else None, "function": getattr(d.sink, "function", None)}
             for i, d in enumerate(descriptors)]
@@ -318,11 +322,17 @@ def pinned(case: Mapping[str, Any], issues: Sequence[Any], descriptors: Sequence
 
 
 def _findings(result: Any) -> List[Dict[str, Any]]:
-    """Each descriptor of a pipeline result with its verification and fix, flattened for :func:`match`."""
+    """Each descriptor of a pipeline result with its verification and fix, flattened for :func:`match`.  A fix that
+    broke a benign control (``regressed``, or a failed ``controls-preserved`` step) and a fix claimed ``proven``
+    whose proof is incomplete are counted as the experiment harness counts them; ``recipes`` are the recipes the
+    engines consulted (the ones responsible for a regression)."""
     out = []
     for d in result.descriptors:
         v = result.verification.get(d.finding_id)
         f = result.fixes.get(d.finding_id)
+        recipes = {a.id for a in v.recipes} if v is not None else set()
+        if f is not None and f.recipe is not None:
+            recipes.add(f.recipe.id)
         out.append({
             "finding_id": d.finding_id, "rule_id": d.rule_id, "file": d.file_path, "line": d.line_number,
             "source": d.source.expression if d.source is not None else None,
@@ -332,17 +342,25 @@ def _findings(result: Any) -> List[Dict[str, Any]]:
             "verified": bool(v is not None and v.outcome == "verified" and v.is_verified()),
             "fix_outcome": f.outcome if f is not None else None,
             "fix_proven": bool(f is not None and f.is_proven()),
+            "benign_regression": bool(f is not None and (f.outcome == "regressed" or any(
+                s.name == "controls-preserved" and not s.passed for s in f.steps))),
+            "fix_claimed_proven_unsound": bool(f is not None and f.outcome == "proven" and f.proof_errors()),
+            "recipes": sorted(recipes),
         })
     return out
 
 
 def evaluate(case: Mapping[str, Any], checkout: Path, config: str = "A", *, corpus_dir: Optional[str] = None,
              work_root: Optional[Path] = None, verify_timeout_s: float = 1200.0, fix_timeout_s: float = 1200.0,
-             runtime: str = "docker", fix: bool = True, include_candidates: bool = False) -> Dict[str, Any]:
+             runtime: str = "docker", fix: bool = True, include_candidates: bool = False,
+             attempt_budget: Optional[int] = None, fix_attempt_budget: Optional[int] = None) -> Dict[str, Any]:
     """The case under recipe configuration ``config`` (deterministic: no model is asked).  The checkout is copied,
-    never modified."""
+    never modified.  ``attempt_budget`` (exploit plans per finding) and ``fix_attempt_budget`` (fix attempts per
+    finding, the first native operator kept as the fallback) bound every configuration alike, as the experiment
+    harness does, so recipes can only reorder or parameterise attempts; ``None`` leaves the verifier's default and
+    an unbounded fix engine."""
     from pyspector.evolve import corpus as corpus_mod
-    from pyspector.evolve.experiment import CONFIGS, EngineRecipeBook
+    from pyspector.evolve.experiment import CONFIGS, BoundedFixEngine, EngineRecipeBook
     from pyspector.findings.enrich import descriptors_from_issues
     from pyspector.online.pipeline import scan_repository
     from pyspector.telemetry import EventLog
@@ -370,17 +388,20 @@ def evaluate(case: Mapping[str, Any], checkout: Path, config: str = "A", *, corp
             inner = corpus_mod.RecipeBook(corpus_mod.load_corpus(corpus_dir) if corpus_dir else corpus_mod.load_corpus(),
                                           include_candidates=include_candidates)
             book = EngineRecipeBook(inner, exploit=spec.exploit, fix=spec.fix)
+        events = EventLog(component="pyspector.satori-bench")
         vopts = VerifyOptions.from_cli(mode="strict", runtime=runtime, work_root=str(work),
-                                       use_candidate_recipes=include_candidates)
+                                       use_candidate_recipes=include_candidates, max_attempts=attempt_budget)
+        engine = BoundedFixEngine(fix_attempt_budget, events=events) if fix and fix_attempt_budget else None
         popts = PipelineOptions(verify=True, fix=fix, verify_options=vopts, use_recipes=False, recipes=book,
-                                events=EventLog(component="pyspector.satori-bench"), verify_budget_s=verify_timeout_s,
-                                fix_budget_s=fix_timeout_s, tests_timeout_s=float(min(300.0, fix_timeout_s)))
+                                events=events, verify_budget_s=verify_timeout_s, fix_budget_s=fix_timeout_s,
+                                tests_timeout_s=float(min(300.0, fix_timeout_s)), fix_engine=engine)
         result = run_pipeline(repo, issues, popts, descriptors=descriptors)
         found = next(iter(_findings(result)), None)
         if found is not None:
             out.update(detected=True, finding_id=found["finding_id"], outcome=found["outcome"],
                        reason=found["reason"], verified=found["verified"], fix_outcome=found["fix_outcome"],
-                       fix_proven=found["fix_proven"])
+                       fix_proven=found["fix_proven"], benign_regression=found["benign_regression"],
+                       fix_claimed_proven_unsound=found["fix_claimed_proven_unsound"], recipes=found["recipes"])
         out["infrastructure_errors"] = list(result.infrastructure_errors)[:5]
     except Exception as exc:  # noqa: BLE001 - one case's failure is a measurement, never a crash of the audit
         out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:300])
@@ -420,6 +441,47 @@ def compare(results: Mapping[str, Mapping[str, Mapping[str, Any]]], baseline: st
     return out
 
 
+def evaluate_cases(chosen: Sequence[Mapping[str, Any]], out_dir: Path, cache: Path, *,
+                   configs: Sequence[str] = ("A",), resume: bool = True, alternate: bool = False,
+                   evaluator: Optional[Callable[..., Dict[str, Any]]] = None,
+                   hydrator: Optional[Callable[..., Path]] = None, progress: Optional[Callable[[str], None]] = None,
+                   **options: Any) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Each case of ``chosen`` under each of ``configs``: the results by configuration and case id.  A result is kept
+    in ``out_dir/<config>/<case>.json`` and reused with ``resume`` (a case whose results are all there is not checked
+    out again); ``alternate`` reverses the order of the configurations on every other case, so cache effects fall on
+    each of them alike (as the experiment harness); ``options`` go to the evaluator."""
+    evaluate_one = evaluator or evaluate
+    check_out = hydrator or hydrate
+    results: Dict[str, Dict[str, Dict[str, Any]]] = {c: {} for c in configs}
+    for index, c in enumerate(chosen):
+        order = list(configs)
+        if alternate and index % 2:
+            order.reverse()
+        todo = []
+        for config in order:
+            path = Path(out_dir) / config / ("%s.json" % c["case_id"])
+            if resume and path.is_file():
+                results[config][c["case_id"]] = read_json(path)
+            else:
+                todo.append((config, path))
+        if not todo:
+            continue
+        try:
+            checkout = check_out(c, cache)
+        except Exception as exc:  # noqa: BLE001
+            for config, _ in todo:
+                results[config][c["case_id"]] = {"case_id": c["case_id"], "config": config,
+                                                 "error": "checkout: %s" % str(exc)[:300]}
+            continue
+        for config, path in todo:
+            if progress is not None:
+                progress("case %d/%d %s config %s" % (index + 1, len(chosen), c["case_id"], config))
+            result = evaluate_one(c, checkout, config, **options)
+            write_private(path, result)
+            results[config][c["case_id"]] = result
+    return results
+
+
 def audit(manifest: Mapping[str, Any], out_dir: Path, cache: Path, *, configs: Sequence[str] = ("A",),
           partition: str = "all", case: Optional[str] = None, repository: Optional[str] = None, limit: int = 0,
           missing_fixes: bool = False, resume: bool = True, corpus_dir: Optional[str] = None,
@@ -428,30 +490,11 @@ def audit(manifest: Mapping[str, Any], out_dir: Path, cache: Path, *, configs: S
           progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
     """Evaluate the selected cases under ``configs`` (each result kept in ``out_dir/<config>/<case>.json``, reused with
     ``resume``) and write ``out_dir/summary.json``."""
-    evaluate_one = evaluator or evaluate
-    check_out = hydrator or hydrate
     chosen = select(manifest, partition=partition, case=case, repository=repository, limit=limit,
                     missing_fixes=missing_fixes)
-    results: Dict[str, Dict[str, Dict[str, Any]]] = {c: {} for c in configs}
-    for index, c in enumerate(chosen):
-        try:
-            checkout = check_out(c, cache)
-        except Exception as exc:  # noqa: BLE001
-            for config in configs:
-                results[config][c["case_id"]] = {"case_id": c["case_id"], "config": config,
-                                                 "error": "checkout: %s" % str(exc)[:300]}
-            continue
-        for config in configs:
-            path = Path(out_dir) / config / ("%s.json" % c["case_id"])
-            if resume and path.is_file():
-                results[config][c["case_id"]] = read_json(path)
-                continue
-            if progress is not None:
-                progress("case %d/%d %s config %s" % (index + 1, len(chosen), c["case_id"], config))
-            result = evaluate_one(c, checkout, config, corpus_dir=corpus_dir, verify_timeout_s=verify_timeout_s,
-                                  fix_timeout_s=fix_timeout_s)
-            write_private(path, result)
-            results[config][c["case_id"]] = result
+    results = evaluate_cases(chosen, out_dir, cache, configs=configs, resume=resume, evaluator=evaluator,
+                             hydrator=hydrator, progress=progress, corpus_dir=corpus_dir,
+                             verify_timeout_s=verify_timeout_s, fix_timeout_s=fix_timeout_s)
     summary = {"schema_version": SCHEMA_VERSION, "cases": len(chosen), "partition": partition,
                "configs": compare(results)}
     write_private(Path(out_dir) / "summary.json", summary)
@@ -643,4 +686,5 @@ def backfill(manifest: Mapping[str, Any], out_dir: Path, cache: Path, *, client:
 
 
 __all__ = ["build_manifest", "load_manifest", "select", "hydrate", "evaluate", "match", "pinned", "audit",
-           "compare", "Replay", "replay", "backfill_case", "backfill", "write_private", "DEFAULT_DIR", "MANIFEST_NAME"]
+           "evaluate_cases", "compare", "Replay", "replay", "backfill_case", "backfill", "write_private",
+           "DEFAULT_DIR", "MANIFEST_NAME"]

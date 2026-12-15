@@ -1661,6 +1661,21 @@ def publishable_world(world: Dict[str, Any]) -> Dict[str, Any]:
     return {"work": checkout["work"], "origin": checkout["origin"], "attestation": attestations[0]}
 
 
+def record_passing_gate(bench: Path, corpus: Path) -> Path:
+    """What a promoting ``pyspector evolve gate`` leaves for the publisher: a benchmark and its decision for
+    ``corpus`` as it is now."""
+    import hashlib
+
+    from pyspector.evolve import gate, satori_bench
+
+    manifest = satori_bench.write_private(bench / satori_bench.MANIFEST_NAME, {
+        "schema_version": 1, "kind": satori_bench.MANIFEST_KIND, "cases": []})
+    return gate.record_decision(bench, {
+        "schema_version": 1, "kind": gate.RECORD_KIND, "corpus_sha256": gate.corpus_digest(corpus),
+        "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(), "outcome": "promote", "publish": True,
+        "reason": "recorded by the acceptance test"})
+
+
 def origin_refs(origin: Path) -> Dict[str, str]:
     return {line.split()[1]: line.split()[0] for line in git(origin, "for-each-ref",
                                                              "--format=%(objectname) %(refname)").splitlines()}
@@ -1718,6 +1733,7 @@ class TestCriterion10BranchDiscipline:
         tampered = load_attestation(w["attestation"])
         tampered["artifact_sha256"] = ("0" if tampered["artifact_sha256"][0] != "0" else "1") + tampered["artifact_sha256"][1:]
         assert attempt(attestation=tampered) == "attestation-invalid"
+        assert attempt() == "gate-missing"                     # no A/B gate on real findings promoted this corpus
         # wrong remote: a different GitHub repository
         url = git(work, "remote", "get-url", "origin")
         git(work, "remote", "set-url", "origin", "https://github.com/someone-else/PySpector.git")
@@ -1754,12 +1770,15 @@ class TestCriterion10BranchDiscipline:
         work, origin = w["work"], w["origin"]
         main_before = git(origin, "rev-parse", "refs/heads/main")
         tip = git(origin, "rev-parse", "refs/heads/satori")
+        bench = learning_world["base"] / "bench"
+        record_passing_gate(bench, work / "src" / "pyspector" / "corpus")
         dry = gitpush.publish_recipe_changes(work, attestation=w["attestation"], allow_local_remote=True,
-                                             expected_remote_sha=tip)
+                                             expected_remote_sha=tip, bench_dir=bench)
         assert dry.ok and dry.dry_run and not dry.pushed and dry.commit_sha is None          # the plan only
+        assert dry.gate["outcome"] == "promote"
         assert git(origin, "rev-parse", "refs/heads/satori") == tip
         real = gitpush.publish_recipe_changes(work, attestation=w["attestation"], allow_local_remote=True,
-                                              dry_run=False, expected_remote_sha=tip)
+                                              dry_run=False, expected_remote_sha=tip, bench_dir=bench)
         assert real.ok and real.pushed and real.commit_sha
         assert git(origin, "rev-parse", "refs/heads/satori") == real.commit_sha
         assert git(origin, "rev-parse", "refs/heads/main") == main_before, "main must never move"

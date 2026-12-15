@@ -241,6 +241,9 @@ def test_publish_is_a_separate_guarded_dry_run_by_default(tmp_path, monkeypatch)
     afile.write_text(att.dump_attestation(attestation))
     head = env.head()
     base = ["--json", "publish", "--repo", env.work, "--attestation", afile]
+    ungated = run(*base, "--allow-local-remote")                          # no benchmark, no gate: no publish
+    assert ungated.exit_code == 1 and parse(ungated)["code"] == "gate-missing"
+    env.gate()
     res = run(*base, "--allow-local-remote")
     assert res.exit_code == 0 and parse(res)["dry_run"] and parse(res)["commit_sha"] is None and env.head() == head
     refused_url = run(*base)                                              # local remote without the testing switch

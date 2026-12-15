@@ -718,6 +718,14 @@ class PrecedentStore:
             entries = self._load().get(self.key(repository, finding_id))
         return [dict(e) for e in entries[-self.LIMIT:]] if isinstance(entries, list) else []
 
+    def entries(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Every finding's verdicts, oldest first, by :meth:`key` (``{}`` when there is no store yet)."""
+        if not self.path.is_file():
+            return {}
+        with _locked(self.path):
+            data = self._load()
+        return {str(k): [dict(e) for e in v if isinstance(e, dict)] for k, v in data.items() if isinstance(v, list)}
+
     def put(self, repository: str, finding_id: str, run: PeerReviewRun) -> None:
         if run.verdict is None or not finding_id:
             return
