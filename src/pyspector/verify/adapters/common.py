@@ -1369,6 +1369,34 @@ def command_kind(argv: Sequence[str]) -> str:
     return "other"
 
 
+def strip_init(argv: Sequence[str]) -> List[str]:
+    """``argv`` without the init process a Dockerfile's ENTRYPOINT runs the program under (``/sbin/tini --``)."""
+    out = list(argv)
+    if out and posixpath.basename(out[0]) == "tini":
+        out = out[1:]
+        if out and out[0] == "--":
+            out = out[1:]
+    return out
+
+
+_SCRIPT_TARGET = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
+
+
+def console_scripts(*directories: Path) -> Dict[str, str]:
+    """The console scripts the project declares (``[project.scripts]`` of the ``pyproject.toml`` files of
+    ``directories``, the first one first): script name -> ``module:function``."""
+    out: Dict[str, str] = {}
+    for directory in directories:
+        project = _toml_load(Path(directory) / "pyproject.toml").get("project")
+        scripts = project.get("scripts") if isinstance(project, dict) else None
+        if not isinstance(scripts, dict):
+            continue
+        for name, target in scripts.items():
+            if isinstance(name, str) and isinstance(target, str) and _SCRIPT_TARGET.match(target.strip()):
+                out.setdefault(name, target.strip())
+    return out
+
+
 _BIND_HOSTS_LOCAL = ("127.0.0.1", "localhost", "::1", "[::1]")
 
 
@@ -1823,7 +1851,12 @@ def collect_launch_hints(project_root: Path, app_dir: str = ".") -> List[LaunchH
         df = parse_dockerfile(d / "Dockerfile")
         if df is not None:
             cmd = df.command()
-            if cmd is not None and command_kind(cmd.argv) != "other":
+            program = strip_init(cmd.argv) if cmd is not None else []
+            # a command that runs the project's own program (``python -m pkg``, one of its console scripts, under
+            # ``tini`` too) is kept: an adapter may start the app that way when its entry point needs the program's
+            # own wiring; the adapters' native launches only take the server commands they recognise
+            if cmd is not None and (command_kind(program) != "other" or (
+                    program and posixpath.basename(program[0]) in console_scripts(d, root))):
                 port = cmd.port or (df.expose[0] if df.expose else None)
                 env = {k: v for k, v in df.env.items() if not is_secret_name(k)}
                 env.update(cmd.env)

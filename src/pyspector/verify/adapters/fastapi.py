@@ -47,11 +47,13 @@ from pyspector.findings.model import FindingDescriptor, InputSpec
 from pyspector.verify.adapters import common as C
 from pyspector.verify.adapters._fastapi_launch import (
     LAUNCHER_NAME,
+    PROGRAM_LAUNCHER_NAME,
     NativeLaunch,
     fastapi_cli_target,
     parse_gunicorn_asgi,
     parse_uvicorn,
     render_launcher,
+    render_program_launcher,
 )
 from pyspector.verify.adapters._fastapi_model import FRAMEWORK_TOPS, OTHER_FRAMEWORKS, EntryCandidate
 from pyspector.verify.adapters._fastapi_project import FastAPIProject
@@ -80,6 +82,17 @@ def _location_variants(route: RouteSpec, loc: str) -> List[str]:
         return ["multipart", "form"] if route.body_kind == "multipart" else ["form", "multipart"]
     variant = _LOC_TO_VARIANT.get(loc)
     return [variant] if variant else []
+
+
+def _required_parameters(entry: EntryCandidate) -> bool:
+    """Whether the factory ``entry`` names takes a parameter without a default (positional or keyword-only)."""
+    info = entry.factory_func or entry.module.funcs.get(entry.attr)
+    node = getattr(info, "node", None)
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    args = node.args
+    positional = list(getattr(args, "posonlyargs", [])) + list(args.args)
+    return len(positional) > len(args.defaults) or any(d is None for d in args.kw_defaults)
 
 
 class FastAPIAdapter(FrameworkAdapter):
@@ -334,6 +347,39 @@ class FastAPIAdapter(FrameworkAdapter):
                                     target=(module, attr))
         return None
 
+    @staticmethod
+    def _declared_program(root: Path, app_dir: str, base: Path, index: C.ModuleIndex,
+                          hints: Sequence[C.LaunchHint]) -> Optional[Tuple[str, str, List[str], str]]:
+        """The program the project declares to start itself with - the command of its Dockerfile, Procfile,
+        compose file or Makefile, when it runs one of the project's modules (``python -m pkg``), files
+        (``python serve.py``) or console scripts (``pkg serve``) - as ``(kind, target, argv, source)`` for
+        :func:`render_program_launcher`."""
+        scripts = C.console_scripts(base, root)
+        for h in sorted(hints, key=lambda h: 0 if h.directory == app_dir else 1):
+            if not h.argv or h.kind not in ("web", "docker", "compose", "make"):
+                continue
+            if h.directory != app_dir and app_dir != ".":
+                continue
+            argv = C.strip_init(h.argv)
+            kind = C.command_kind(argv)
+            if kind in ("python-module", "python-script"):
+                rest = list(argv[1:])
+                while rest and rest[0].startswith("-") and rest[0] != "-m":
+                    rest.pop(0)
+                if kind == "python-module":
+                    module = rest[1]
+                    if index.file_for_module(module) or index.file_for_module(module + ".__main__"):
+                        return "module", module, [module] + rest[2:], h.source
+                else:
+                    script = C.safe_join(base, rest[0])
+                    if script is not None and script.is_file():
+                        return "path", posixpath.normpath(rest[0]), list(rest), h.source
+                continue
+            name = posixpath.basename(argv[0])
+            if name in scripts:
+                return "function", scripts[name], [name] + list(argv[1:]), h.source
+        return None
+
     def _needed_packages(self, proj: FastAPIProject, deps: C.DependencyInfo, routes: Sequence[RouteSpec]) -> List[str]:
         """Packages the launch needs that the project does not list (framework server, form parsing)."""
         uses_fastapi = any(o.framework == "fastapi" for o in proj.objects.values() if o.kind == "app") or any(
@@ -389,6 +435,7 @@ class FastAPIAdapter(FrameworkAdapter):
                       python_version=python_version, requirements_files=requirements, writable_dirs=writable,
                       seeded_dirs=seeded)
         generated: Optional[LaunchSpec] = None
+        program: List[LaunchSpec] = []
         if entry is not None:
             attr, factory = entry.attr, (False if entry.origin == "factory-call" else entry.factory)
             modname, rel_paths = C.launcher_import(proj.index, entry.module.path, base)
@@ -398,6 +445,19 @@ class FastAPIAdapter(FrameworkAdapter):
             extra[prefix + LAUNCHER_NAME] = text
             generated = LaunchSpec(command=["python", LAUNCHER_NAME, C.PORT_TOKEN], install_commands=list(install),
                                    extra_files=extra, **common)
+            # a factory that takes what only the project's own program builds (``create_app(ctx: AppContext)``,
+            # ``AppContext(settings, engine, ...)``) cannot be called by the generated launcher: the program the
+            # project declares then starts the app (142 repositories of run43-30d in four days)
+            declared = (self._declared_program(root, app_dir, base, proj.index, hints)
+                        if native_ok and factory and _required_parameters(entry) else None)
+            if declared is not None:
+                kind, target, argv, source = declared
+                extra = dict(extra_files)
+                extra[prefix + PROGRAM_LAUNCHER_NAME] = render_program_launcher(kind, target, argv, rel_paths)
+                program.append(LaunchSpec(command=["python", PROGRAM_LAUNCHER_NAME, C.PORT_TOKEN],
+                                          install_commands=list(install), extra_files=extra, **common))
+                notes.append("launch: %s() needs arguments its program builds; then the program %s declares (%s)"
+                             % (attr, source, " ".join(argv)))
         # the project's own command serves its main application object, not the one a finding's route needs
         native = self._native_launch(root, app_dir, proj.index, hints, deps) if native_ok else None
         if native is not None:
@@ -407,10 +467,10 @@ class FastAPIAdapter(FrameworkAdapter):
                                  install_commands=list(install) + [list(c) for c in native.extra_install],
                                  extra_files=dict(extra_files), **{**common, "env": nenv})
             notes.append("launch: project-native %s command from %s" % (native.kind, native.source))
-            return primary, ([generated] if generated is not None else []), notes
+            return primary, ([generated] if generated is not None else []) + program, notes
         if generated is not None:
             notes.append("launch: generated uvicorn launcher (%s)" % (LAUNCHER_NAME,))
-            return generated, [], notes
+            return generated, program, notes
         notes.append("launch: no application object found statically; no launchable entry point")
         spec = LaunchSpec(command=["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", C.PORT_TOKEN],
                           install_commands=list(install) + ([["pip", "install", "uvicorn"]] if not deps.has("uvicorn") else []),
