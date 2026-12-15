@@ -540,3 +540,23 @@ def test_only_plain_directory_names_are_ever_mounted(tmp_path: Path):
     assert any(t.startswith("/app/ok:") for t in tmpfs) and not any("bad" in t for t in tmpfs)
     mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
     assert mounts == ["type=volume,dst=/app/data"]
+
+
+#: what the MCP SDK 2.x answers a server written for its v1 (as a fresh install of ``mcp[cli]>=1.10`` printed it)
+MCP_V2 = ('  File "/app/server.py", line 3, in <module>\n    from mcp.server.fastmcp import FastMCP\n'
+          '  File "/usr/local/lib/python3.12/site-packages/mcp/server/fastmcp.py", line 16, in <module>\n'
+          "    raise ModuleNotFoundError(_MESSAGE, name=__name__)\nModuleNotFoundError: No module named "
+          "'mcp.server.fastmcp'. This is mcp 2.x, where FastMCP was renamed to MCPServer (from mcp.server.mcpserver "
+          "import MCPServer) and other APIs changed; see the migration guide at "
+          "https://py.sdk.modelcontextprotocol.io/v2/migration/#fastmcp-renamed-to-mcpserver or pin 'mcp<2' to keep "
+          "running v1 code.")
+
+
+def test_an_mcp_server_written_for_the_sdks_v1_gets_the_pin_the_sdk_names():
+    launch = LaunchSpec(command=["python", "server.py"], requirements_files=["requirements.txt"])
+    new, kind, note = remedy(launch, MCP_V2)
+    assert kind == "mcp-v1" and new.install_commands == [["pip", "install", "mcp<2"]] and "mcp<2" in note
+    again = remedy(new, MCP_V2)
+    assert again is None or again[1] != "mcp-v1"                       # the pin is installed once
+    other = remedy(launch, "ModuleNotFoundError: No module named 'mcp'")
+    assert other is None or other[1] != "mcp-v1"

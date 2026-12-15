@@ -25,6 +25,9 @@ repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` f
   the sandbox copy has no git history);
 * **a secret the app refuses** - the app stops because a secret setting is missing or a known weak default
   (``SECRET_KEY ... known-weak default``, ``KeyError: 'JWT_SECRET'``): those settings get strong random values;
+* **the MCP SDK's v1 API** - an MCP server written for the SDK's v1 (``from mcp.server.fastmcp import FastMCP``) gets
+  mcp 2.x from a range like ``mcp>=1.6``, which refuses it and names the pin that keeps v1 code running
+  (``pin 'mcp<2'``): that pin is installed;
 * **a sync database driver for an async engine** - ``create_async_engine`` refuses the URL of the database the
   sandbox started (``The asyncio extension requires an async driver ... 'psycopg2' is not async``): the URLs take
   the async driver (``postgresql+asyncpg``, ``mysql+aiomysql``, ``sqlite+aiosqlite``), which is installed;
@@ -944,6 +947,23 @@ def key_script_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> 
     return None
 
 
+#: The MCP SDK 2.x refuses the v1 API an MCP server imports and names the pin that keeps it running: "No module
+#: named 'mcp.server.fastmcp'. This is mcp 2.x, where FastMCP was renamed to MCPServer ... or pin 'mcp<2' to keep
+#: running v1 code" (a server that declares ``mcp>=1.x`` gets 2.x on a fresh install).
+_MCP_V1_PIN = re.compile(r"This is mcp 2\.x\b.*?pin '(mcp<2)' to keep running v1 code", re.S)
+
+
+def mcp_v1_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[LaunchSpec, str, str]]:
+    """The MCP server's code is the SDK's v1 code, which the 2.x the declared range admits refused: the pin the SDK
+    names (``mcp<2``, inside that range) is installed after the declared dependencies."""
+    found = _MCP_V1_PIN.search(detail or "")
+    if not found or any(found.group(1) in command for command in launch.install_commands):
+        return None
+    new = replace(launch, install_commands=[list(c) for c in launch.install_commands] + [["pip", "install",
+                                                                                          found.group(1)]])
+    return new, "mcp-v1", "deps: the MCP server imports the SDK's v1 API, which mcp 2.x removed; installed mcp<2"
+
+
 #: The app needs a Fernet key (cryptography's ``Fernet key must be 32 url-safe base64-encoded bytes``, "must be a
 #: Fernet key (urlsafe base64, 32 bytes)", "chave Fernet em base64"): 20 repositories of run43-30d got a hex value.
 _NEEDS_FERNET = re.compile(r"Fernet|url-?safe[- ]base64")
@@ -1234,7 +1254,7 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     text = detail or ""
     if not image_retried and _WORK_IMAGE_GONE.search(text):
         return replace(launch), "image-retry", "sandbox: a work image it had just built was gone; built it again"
-    for found_remedy in (fernet_key_remedy(launch, text), missing_dir_remedy(launch, text),
+    for found_remedy in (mcp_v1_remedy(launch, text), fernet_key_remedy(launch, text), missing_dir_remedy(launch, text),
                          settings_json_remedy(launch, text, root),
                          missing_dotenv_remedy(launch, text, root), init_db_remedy(launch, text, root),
                          example_config_remedy(launch, text, root), key_script_remedy(launch, text, root),
