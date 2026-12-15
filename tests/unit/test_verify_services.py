@@ -149,7 +149,8 @@ def test_the_build_time_setup_gets_the_apps_settings_but_never_the_sandboxs_own_
                                          "DATABASE_URL": "postgresql://app:pw@db:5432/app", "POSTGRES_DB": "postgres"}
     run = [line for line in image_mod.render_dockerfile(launch, "python:3.12-slim").splitlines() if "migrate" in line]
     assert len(run) == 1 and '"DATABASE_URL=postgresql://app:pw@db:5432/app"' in run[0] and "PATH=" not in run[0]
-    assert "env" not in image_mod.render_dockerfile(LaunchSpec(command=["x"], env=env), "python:3.12-slim")
+    plain = image_mod.render_dockerfile(LaunchSpec(command=["x"], env=env), "python:3.12-slim")
+    assert '["env"' not in plain and "SECRET_KEY" not in plain        # no setup command: no settings in the image
 
 
 def test_startup_logs_name_the_services_the_app_still_needs():

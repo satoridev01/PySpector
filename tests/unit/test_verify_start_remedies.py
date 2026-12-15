@@ -87,6 +87,60 @@ def test_declared_packages_install_as_far_as_the_distribution_has_them_and_remed
                          "--no-install-recommends libpq-dev libsm6 && rm -rf /var/lib/apt/lists/*")
 
 
+def test_an_image_that_installs_python3_only_gets_the_python_its_definition_makes():
+    # as a definition declares it on a node bookworm image: python3 and python3-venv, then its own /opt/venv
+    launch = LaunchSpec(command=["python", "app.py"], requirements_files=["requirements.txt"],
+                        base_packages=["ca-certificates", "openssl", "python3", "python3-venv"],
+                        base_package_tool="apt-get")
+    lines = image_mod.render_dockerfile(launch, "node:22-bookworm-slim").splitlines()
+    apt = next(i for i, l in enumerate(lines) if "openssl python3 python3-venv ||" in l)
+    provide = next(i for i, l in enumerate(lines) if "python3 -m venv /opt/pyspector-python" in l)
+    path = lines.index("ENV PATH=/opt/pyspector-python/bin:$PATH PIP_BREAK_SYSTEM_PACKAGES=1")
+    check = lines.index('RUN ["python", "-c", "import sys"]')
+    pip = next(i for i, l in enumerate(lines) if '"pip", "install", "-r"' in l)
+    assert apt < provide < path < check < pip
+    # the step prepares the image: when it fails, the image cannot host the app
+    assert " ".join(image_mod.python_provide_step()) in image_mod.environment_markers(launch)
+
+
+def _provide(tmp_path: Path, tools: dict) -> tuple:
+    """Run the provide step with only ``tools`` (name -> shell body), ``rm``, ``ln`` and ``mkdir`` on PATH."""
+    import os
+    import shutil
+    import subprocess
+
+    bins, venv, links = tmp_path / "bin", tmp_path / "venv", tmp_path / "links"
+    for directory in (bins, venv, links):
+        shutil.rmtree(directory, ignore_errors=True)
+    bins.mkdir()
+    links.mkdir()
+    for name in ("rm", "ln", "mkdir"):
+        os.symlink(shutil.which(name), bins / name)
+    for name, body in tools.items():
+        (bins / name).write_text("#!/bin/sh\n%s\n" % body)
+        (bins / name).chmod(0o755)
+    argv = image_mod.python_provide_step(str(venv), str(links))
+    done = subprocess.run(["/bin/sh"] + argv[1:], env={"PATH": str(bins)}, capture_output=True, text=True)
+    return done.returncode, venv, links / "python", bins
+
+
+@pytest.mark.skipif(not Path("/bin/sh").exists(), reason="needs /bin/sh")
+def test_the_provide_step_makes_a_venv_of_python3_or_links_it_and_leaves_other_images_alone(tmp_path: Path):
+    makes_venv = 'if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin" && : > "$3/bin/python"; fi'
+    no_ensurepip = 'echo "The virtual environment was not created successfully because ensurepip is not available"' \
+                   ' >&2; exit 1'
+    # python3 with python3-venv: its virtual environment
+    code, venv, link, _ = _provide(tmp_path, {"python3": makes_venv})
+    assert code == 0 and (venv / "bin" / "python").is_file() and not link.is_symlink()
+    # python3 with pip but without venv: python is python3 itself
+    code, venv, link, bins = _provide(tmp_path, {"python3": no_ensurepip})
+    assert code == 0 and not venv.exists() and link.is_symlink() and link.resolve() == (bins / "python3").resolve()
+    # an image with python, or without python3: nothing is made
+    for tools in ({"python": "exit 0", "python3": makes_venv}, {}):
+        code, venv, link, _ = _provide(tmp_path, tools)
+        assert code == 0 and not venv.exists() and not link.is_symlink()
+
+
 def test_a_base_image_that_cannot_host_the_app_fails_as_a_dependency_install():
     launch = LaunchSpec(command=["python", "app.py"], base_packages=["bind-tools"], base_package_tool="apk")
     # as BuildKit reported it for an image without python (alpine:3.20, on the PGX)

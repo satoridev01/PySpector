@@ -334,6 +334,21 @@ _USER_STEP = ["sh", "-c", "echo 'pyspector:x:%d:' >> /etc/group && echo 'pyspect
 #: The interpreter the dependency installs, the app and the sandbox's own steps run: a base image without it cannot
 #: host the app.
 _PYTHON_CHECK = ["python", "-c", "import sys"]
+#: Where the sandbox puts the ``python`` of a declared image that installs Python as ``python3`` only (Debian's and
+#: Ubuntu's ``python3`` package has no ``python``): such a definition makes a virtual environment of that ``python3``
+#: and puts it first on ``PATH`` (``python3 -m venv /opt/venv``), and the sandbox does the same.  In five days, 30
+#: builds of the online run stopped at the missing ``python``; 12 of them on node, debian, ubuntu or postgres images
+#: whose definitions install ``python3`` that way.
+PYTHON_VENV = "/opt/pyspector-python"
+
+
+def python_provide_step(venv: str = PYTHON_VENV, bin_dir: str = "/usr/local/bin") -> List[str]:
+    """The build command that gives an image without ``python`` the one its ``python3`` makes: a virtual environment
+    (with its ``pip``, as ``python3-venv`` provides), else a ``python`` link to ``python3`` itself, whose ``pip``
+    then installs into the distribution's Python (``PIP_BREAK_SYSTEM_PACKAGES``).  An image with ``python``, or
+    without ``python3``, is left as it is: the interpreter check that follows says whether it can host the app."""
+    return ["sh", "-c", "command -v python >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || "
+            "python3 -m venv %s || { rm -rf %s; ln -s \"$(command -v python3)\" %s/python; }" % (venv, venv, bin_dir)]
 
 
 _APK_ADD = "apk add --no-cache"
@@ -367,7 +382,7 @@ def system_install_commands(launch: LaunchSpec) -> List[List[str]]:
 def environment_markers(launch: LaunchSpec) -> List[str]:
     """The build steps that prepare the base image itself (its system packages, the interpreter check), as a failing
     build names them: a failure there means the dependencies cannot be installed on that image."""
-    return [" ".join(argv) for argv in system_install_commands(launch) + [_PYTHON_CHECK]]
+    return [" ".join(argv) for argv in system_install_commands(launch) + [python_provide_step(), _PYTHON_CHECK]]
 
 
 def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False,
@@ -387,6 +402,8 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     ]
     for argv in system_install_commands(launch):
         lines.append(_exec_form(argv))
+    lines.append(_exec_form(python_provide_step()))
+    lines.append("ENV PATH=%s/bin:$PATH PIP_BREAK_SYSTEM_PACKAGES=1" % PYTHON_VENV)
     lines.append(_exec_form(_PYTHON_CHECK))
     cache = _pip_cache_mount(base_image)
     if layer_requirements:
