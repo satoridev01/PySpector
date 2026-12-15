@@ -166,6 +166,32 @@ def test_a_slow_clone_does_not_count_against_the_repository_time(plain):
     assert [e["outcome"] for e in ends] == ["done"]
 
 
+def test_a_pass_that_ends_while_a_clone_still_runs_kills_it(plain):
+    import os
+
+    from pyspector.online import github as gh
+
+    repos = make_repos(plain, 1)
+    pidfile = plain / "clone.pid"
+
+    def fn(r, ctx):
+        # a clone that outlives its job: the job times out, the pass ends, and nothing else would stop it
+        gh.run_command(["sh", "-c", "echo $$ > %s; exec sleep 30" % pidfile], str(plain), dict(os.environ), 60)
+        return done(r)
+    controller(options(plain, repos, concurrency=1, repo_timeout_s=0.3, repo_attempts=1), Job(fn)).run()
+    pid = int(pidfile.read_text().strip())
+    deadline = time.monotonic() + 5
+    alive = True
+    while alive and time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+    assert not alive
+    assert [e["count"] for e in events_of(plain) if e["event"] == "online.commands_killed"] == [1]
+
+
 # ---- the queue --------------------------------------------------------------------------------------------------------
 
 def test_the_queue_reopens_only_the_repositories_whose_last_error_starts_with_the_prefix(plain):

@@ -76,7 +76,7 @@ from pyspector.online.delivery import AccountRefusal
 from pyspector.online.discover import (Coverage, DiscoveryOptions, RepoCandidate, discover_github, discovery_query,
                                        import_repos_file)
 from pyspector.online.estimate import Estimate, estimate, load_history
-from pyspector.online.github import GitHubClient, get_token
+from pyspector.online.github import GitHubClient, get_token, terminate_live_commands
 from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_WAIT_PHASES, EvolutionPlan,
                                        Evolver, OnlineOptions, OnlineOptionsError, RepoContext, plan_evolution,
                                        process_repo, scan_path_hazards)
@@ -986,6 +986,10 @@ class OnlineController:
             st.join(timeout=2.0)
             if governor is not None:
                 governor.join(timeout=2.0)
+            # a clone of a job the pass gave up on would go on downloading once this process is gone
+            killed = terminate_live_commands()
+            if killed:
+                events.emit("online.commands_killed", count=killed)
             note_verification(verification_slots.limit)
             self._resources = {"verification_slots": {
                 "ceiling": verification_slots.size, "final": verification_slots.limit, "min": record["min"],

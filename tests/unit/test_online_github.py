@@ -187,6 +187,45 @@ def test_clone_size_cap_before_and_after(tmp_path, bare):
     assert ok.size_kb <= 1000
 
 
+def _gone(pid, seconds=5.0):
+    import time as _time
+    deadline = _time.monotonic() + seconds
+    while _time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        _time.sleep(0.05)
+    return False
+
+
+def _wait_for(predicate, seconds=5.0):
+    import time as _time
+    deadline = _time.monotonic() + seconds
+    while _time.monotonic() < deadline:
+        if predicate():
+            return True
+        _time.sleep(0.02)
+    return False
+
+
+def test_a_running_command_is_registered_and_terminating_kills_its_whole_group(tmp_path):
+    import threading
+
+    child = tmp_path / "child.pid"
+    results = []
+    script = "sleep 30 & echo $! > %s; wait" % child
+    thread = threading.Thread(target=lambda: results.append(
+        gh.run_command(["sh", "-c", script], str(tmp_path), dict(os.environ), timeout=60)))
+    thread.start()
+    assert _wait_for(lambda: child.exists() and child.read_text().strip() and gh._LIVE_COMMANDS)
+    assert gh.terminate_live_commands() == 1
+    thread.join(10)
+    assert not thread.is_alive() and results[0].returncode != 0
+    assert _gone(int(child.read_text().strip()))                 # the command's own child died with its group
+    assert gh._LIVE_COMMANDS == {} and gh.terminate_live_commands() == 0
+
+
 def test_a_size_of_zero_is_unknown_and_the_lookup_decides(tmp_path):
     """GitHub's search reports 0 for a repository whose size it has not computed yet: it is not a small one."""
     ran = []

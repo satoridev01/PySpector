@@ -15,6 +15,7 @@ Invariants:
 """
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import os
@@ -418,8 +419,39 @@ class CommandResult:
 CommandRunner = Callable[[Sequence[str], Optional[str], Mapping[str, str], float], CommandResult]
 
 
+#: The commands :func:`run_command` is running now (clones, fetches), by process group.  The timeout that kills a
+#: command lives in the Python process that started it: when that process ends first (a hot swap stops the pass, a
+#: job is abandoned) the command goes on alone, and orphaned clones of a finished pass kept downloading 70 to 80 MB
+#: each for over twenty minutes.  :func:`terminate_live_commands` kills them, at the end of a pass and at exit.
+_LIVE_COMMANDS: Dict[int, "subprocess.Popen[bytes]"] = {}
+_LIVE_LOCK = threading.Lock()
+
+
+def _kill_group(proc: "subprocess.Popen[bytes]") -> None:
+    try:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        pass
+
+
+def terminate_live_commands() -> int:
+    """Kill the process group of every command :func:`run_command` is running now; returns how many there were."""
+    with _LIVE_LOCK:
+        live = list(_LIVE_COMMANDS.values())
+    for proc in live:
+        _kill_group(proc)
+    return len(live)
+
+
+atexit.register(terminate_live_commands)
+
+
 def run_command(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str], timeout: float) -> CommandResult:
-    """Default runner: no shell, new process group, whole group killed on timeout."""
+    """Default runner: no shell, new process group, whole group killed on timeout (and by
+    :func:`terminate_live_commands`)."""
     kwargs: Dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -430,22 +462,21 @@ def run_command(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
     except FileNotFoundError as err:
         return CommandResult(127, "", str(err))
+    with _LIVE_LOCK:
+        _LIVE_COMMANDS[proc.pid] = proc
     try:
         out, err = proc.communicate(timeout=timeout)
         return CommandResult(proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
     except subprocess.TimeoutExpired:
-        try:
-            if os.name == "nt":
-                proc.kill()
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except (OSError, ProcessLookupError):
-            pass
+        _kill_group(proc)
         try:
             out, err = proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             out, err = b"", b""
         return CommandResult(-9, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), timed_out=True)
+    finally:
+        with _LIVE_LOCK:
+            _LIVE_COMMANDS.pop(proc.pid, None)
 
 
 # ---------------------------------------------------------------------------- clone
