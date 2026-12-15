@@ -21,7 +21,9 @@ Flow
        :class:`EngineExploitRunner` (``engine.replay`` on tree copies, judged by the oracle *effect*)
        and a sandbox-backed command executor for the project's own tests.  No applicable operator ->
        ``FixEngine.no_safe_fix_result``.  Fixes are reported as unified diffs; **the scanned tree is
-       never modified**.
+       never modified**.  With a private example store (``options.fix_examples``) the model-written fix
+       proven before for the same finding on the same file bytes is tried first (strategy ``replay``,
+       the same proof); the AI fix lane is shown bounded proven examples of similar findings.
 
 Invariants
     * ``verified`` is only ever produced by the engine (``proof_errors()`` enforced there); the pipeline
@@ -90,6 +92,7 @@ class PipelineOptions:
     tests_timeout_s: float = 300.0              # project test run timeout (per run)
     fix_ai: Optional[Any] = None                # a fix.ai_fix.FixAdvisor: LLM candidates when no codemod is proven
     fix_ai_options: Optional[Any] = None        # fix.ai_fix.FixAIOptions (attempts, budgets)
+    fix_examples: Optional[Any] = None          # fix.examples.FixExampleStore: PRIVATE replay of proven model fixes
     # --- seams (tests / controller); production leaves them None ---
     engine_factory: Optional[Callable[..., Any]] = None
     fix_engine: Optional[Any] = None
@@ -932,6 +935,20 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
         runner = EngineExploitRunner(engine, cancelled=cancelled)
         tests = _BaselineTestsCache(_AppScopedTests(_tests_runner(options, local_vopts, verification.runtime, events),
                                                     finding_app_dir(engine, descriptor)))
+        replayed: Optional[Any] = None
+        if options.fix_examples is not None:
+            try:
+                replayed = _replay_example(options, root, descriptor, verification, runner, tests, events, cancelled)
+            except VerificationCancelled:
+                if base_cancelled is not None and base_cancelled():
+                    raise
+                if finding_deadline is None or time.monotonic() < finding_deadline:
+                    raise
+            except Exception as exc:  # noqa: BLE001 - a replay is an accelerator: the ordinary search still runs
+                events.emit("fix.replay.error", finding_id=fid, error="%s: %s" % (type(exc).__name__, exc))
+            if replayed is not None and replayed.is_proven():
+                result.fixes[fid] = replayed
+                continue
         with events.phase("pipeline.fix", finding_id=fid, **allocation) as extra:
             try:
                 proposal = deterministic_proposal(descriptor, verification)
@@ -1005,7 +1022,7 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
                                             cancelled=cancelled)
                 if options.fix_ai is not None and not fix.is_proven():
                     fix = _ai_fix(options, local_vopts, root, descriptor, verification, fix, refusal, runner, tests,
-                                  events, finding_deadline)
+                                  events, finding_deadline, book=book, replayed=replayed)
             except VerificationCancelled:
                 if base_cancelled is not None and base_cancelled():
                     raise
@@ -1082,7 +1099,7 @@ def retry_peer_rejected_fixes(scan_path: "str | Path", result: PipelineResult, o
             feedback = json.dumps(review, sort_keys=True, separators=(",", ":"))
             with events.phase("pipeline.fix.peer_retry", finding_id=finding_id) as extra:
                 candidate = _ai_fix(options, local_vopts, root, descriptor, verification, rejected, None,
-                                    runner, tests, events, finding_deadline, review_feedback=feedback)
+                                    runner, tests, events, finding_deadline, review_feedback=feedback, book=book)
                 if candidate is not rejected and candidate.is_proven():
                     candidate.ai["peer_review_retry"] = True
                     result.fixes[finding_id] = candidate
@@ -1101,14 +1118,61 @@ def retry_peer_rejected_fixes(scan_path: "str | Path", result: PipelineResult, o
     return replaced
 
 
+def _replay_example(options: PipelineOptions, root: Path, descriptor: FindingDescriptor,
+                    verification: VerificationResult, runner: Any, tests: Any, events: EventLog,
+                    cancelled: Callable[[], bool]) -> Optional[Any]:
+    """The model-written fix the private store (``options.fix_examples``) holds for this finding on these exact file
+    bytes, validated like a model candidate and proved by the complete sandwich again (strategy ``replay``); ``None``
+    when there is none.  A replay that no longer applies or fails its proof is an unproven result (the AI fix lane is
+    told about it as a rejected candidate)."""
+    from pyspector.fix.ai_fix import FixAIRequest, make_proposal, read_target
+    from pyspector.fix.examples import STRATEGY_REPLAY, sha256_hex
+    from pyspector.fix.models import FixResult
+    from pyspector.fix.operators.base import NoSafeFix
+    from pyspector.fix.proof import prove_fix
+
+    try:
+        rel, raw, text = read_target(root, descriptor)
+        found = options.fix_examples.lookup(descriptor.finding_id, descriptor.family, rel, raw)
+    except (NoSafeFix, OSError):
+        return None
+    if found is None:
+        return None
+    example, new_text = found
+    info = {"replay": {"lane": example.lane, "reviewed": example.reviewed, "diff_sha256": sha256_hex(example.diff)}}
+    with events.phase("pipeline.fix.replay", finding_id=descriptor.finding_id) as extra:
+        request = FixAIRequest(descriptor=descriptor, verification=verification, file=rel, original=text,
+                               supplied=text, excerpt=None, rejected=[], lane=STRATEGY_REPLAY)
+        try:
+            # the stored diff carries a byte order mark the decoded text does not: make_proposal puts it back
+            proposal = make_proposal(root, request, new_text[1:] if new_text.startswith("\ufeff") else new_text,
+                                     STRATEGY_REPLAY, raw)
+        except NoSafeFix as exc:
+            fix = FixResult(finding_id=descriptor.finding_id, outcome="unproven", operator=STRATEGY_REPLAY,
+                            reason="the recorded fix is no longer a valid candidate: %s" % exc.reason,
+                            file=rel, files=[rel], diff=example.diff)
+        else:
+            fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events,
+                            cancelled=cancelled)
+        fix.ai = info
+        extra["outcome"] = fix.outcome
+    return fix
+
+
 def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descriptor: FindingDescriptor,
             verification: VerificationResult, previous: Any, refusal: Optional[str], runner: Any,
-            tests: Any, events: EventLog, deadline: Optional[float], review_feedback: Optional[str] = None) -> Any:
+            tests: Any, events: EventLog, deadline: Optional[float], review_feedback: Optional[str] = None,
+            book: Optional[Any] = None, replayed: Optional[Any] = None) -> Any:
     """The AI fix lane (see :mod:`pyspector.fix.ai_fix`): the proven LLM fix, or ``previous`` with the
-    lanes recorded in ``previous.ai``."""
+    lanes recorded in ``previous.ai``.  The prompt carries bounded proven examples of similar findings (``book``'s
+    guidance fix recipes and ``options.fix_examples``); a ``replayed`` example that failed is a rejected candidate.
+    A proven fix an allowlisted operator would have produced is recorded as ``ai["recognized"]``."""
     import dataclasses
 
-    from pyspector.fix.ai_fix import FixAIOptions, search, seed_rejections, unprovable
+    from pyspector.fix.ai_fix import (FixAIOptions, FixAttempt, read_target, recognize_operator, search,
+                                      seed_rejections, unprovable)
+    from pyspector.fix.examples import STRATEGY_REPLAY, prompt_examples
+    from pyspector.fix.operators.base import NoSafeFix
     from pyspector.fix.proof import prove_fix
 
     why = unprovable(previous)
@@ -1133,17 +1197,33 @@ def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descript
                          cancelled=vopts.cancelled)
 
     seed = seed_rejections(None if refusal is not None else previous, refusal)
+    if replayed is not None and not replayed.is_proven():
+        seed.insert(0, FixAttempt(STRATEGY_REPLAY, "the fix proven before for this file: %s"
+                                  % (replayed.reason or replayed.outcome), replayed.diff or None))
+    try:
+        original: Optional[bytes] = read_target(root, descriptor)[1]
+    except (NoSafeFix, OSError):
+        original = None
+    examples = prompt_examples(descriptor, book=book, store=options.fix_examples, original=original)
     lane_budgets = {"primary_budget_s": round(ai_options.budget_s, 6),
                     "orchestrated_budget_s": round(ai_options.orchestrated_budget_s, 6)}
-    with events.phase("pipeline.fix.ai", finding_id=descriptor.finding_id, **lane_budgets) as extra:
+    with events.phase("pipeline.fix.ai", finding_id=descriptor.finding_id, examples=len(examples),
+                      **lane_budgets) as extra:
         out = search(root, descriptor, verification, options.fix_ai, prove, seed, ai_options,
-                     review_feedback=review_feedback, absolute_deadline=deadline)
+                     review_feedback=review_feedback, absolute_deadline=deadline, examples=examples)
         extra["attempts"] = out.info.get("attempts", 0)
         extra["winning_lane"] = out.info.get("winning_lane")
         extra["stopped"] = out.info.get("stopped")
     info = dict(out.info)
     info["rejected"] = [a.to_dict() for a in out.rejected]
+    if examples:
+        info["examples"] = {"corpus": sum(1 for e in examples if e.source == "corpus"),
+                            "run": sum(1 for e in examples if e.source == "run")}
     if out.result is not None and out.result.is_proven():
+        recognized = recognize_operator(root, descriptor, verification, out.proposal) if out.proposal else None
+        if recognized is not None:
+            info["recognized"] = recognized
+            events.emit("fix.ai.recognized", finding_id=descriptor.finding_id, operator=recognized["operator"])
         out.result.ai = info
         return out.result
     previous.ai = info

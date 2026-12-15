@@ -10,10 +10,11 @@ from pyspector.evolve import schema
 from pyspector.evolve.canonical import with_id
 from test_evolve_samples import (
     DROP, KINDS, detection_recipe, exploit_recipe, fix_recipe, mutate, sanitizer_detection_recipe,
-    source_detection_recipe,
+    source_detection_recipe, transformation_recipe,
 )
 
-ALL_VALID = [exploit_recipe, fix_recipe, detection_recipe, source_detection_recipe, sanitizer_detection_recipe]
+ALL_VALID = [exploit_recipe, fix_recipe, detection_recipe, source_detection_recipe, sanitizer_detection_recipe,
+             transformation_recipe]
 
 
 @pytest.mark.parametrize("factory", ALL_VALID)
@@ -460,3 +461,44 @@ def test_validation_errors_never_echo_private_values():
             from pyspector.evolve import privacy
             assert errs or privacy.lint_recipe(recipe)      # a valid identifier is caught by the privacy lint instead
             assert secret not in " | ".join(errs), (secret, errs)
+
+
+# ---- inert transformation fix recipes ----------------------------------------------------------
+
+def test_a_transformation_recipe_is_inert_guidance_without_an_operator():
+    r = transformation_recipe()
+    assert schema.is_transformation_fix(r) and not schema.is_transformation_fix(fix_recipe())
+    assert "operator" not in r and "params" not in r
+    assert schema.validate(mutate(r, maturity="quarantined", quarantine={"reasons": ["false-match"]})) == []
+    for token in ids.FIX_TRANSFORMATIONS:
+        app = dict(r["applicability"], **{"class": ids.FIX_TRANSFORMATION_CLASSES[token][0]})
+        assert schema.validate(mutate(r, transformation=token, applicability=app)) == [], token
+
+
+@pytest.mark.parametrize("change,needle", [
+    (dict(operator="shell-free-argument-execution"), "not both"),
+    (dict(params={"keep_shell": False}), "params require an operator"),
+    (dict(maturity="candidate"), "inert"),
+    (dict(maturity="stable"), "inert"),
+    (dict(transformation="bound-query-parameters"), "does not fix class"),
+    (dict(transformation="rewrite-anything"), "not an allowed transformation"),
+])
+def test_a_transformation_recipe_cannot_carry_an_operator_params_or_an_executable_maturity(change, needle):
+    bad = mutate(transformation_recipe(), **change)
+    assert has(errors_of(bad), needle), errors_of(bad)
+    validator = jsonschema.Draft202012Validator(schema.load_schema("fix"))
+    assert list(validator.iter_errors(bad)), "JSON schema should reject"
+
+
+def test_the_fix_schema_lists_the_transformations_and_their_classes():
+    fx = schema.load_schema("fix")
+    assert _enum(fx["properties"]["transformation"]) == list(ids.FIX_TRANSFORMATIONS)
+    pinned = {}
+    for rule in fx["allOf"]:
+        token = rule["if"].get("properties", {}).get("transformation", {}).get("const")
+        if token:
+            pinned[token] = rule["then"]["properties"]["applicability"]["properties"]["class"]["enum"]
+    assert pinned == {t: list(c) for t, c in ids.FIX_TRANSFORMATION_CLASSES.items()}
+    assert set(ids.FIX_TRANSFORMATION_CLASSES) == set(ids.FIX_TRANSFORMATIONS)
+    assert all(set(c) <= ids.RECIPE_CLASS_SET for c in ids.FIX_TRANSFORMATION_CLASSES.values())
+    assert not ids.FIX_TRANSFORMATION_SET & ids.FIX_OPERATOR_SET

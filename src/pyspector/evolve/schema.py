@@ -5,7 +5,8 @@ Two cooperating layers, both deterministic and offline:
 1. a hand-written validator (:func:`semantic_errors`) that knows every cross-field rule: allowlisted
    operators, operator/class compatibility, closed precondition and negative-constraint vocabularies,
    required proof gates, detection predicate consistency, outcome-counter consistency and the canonical
-   id;
+   id; a fix recipe names an operator, or instead a closed-vocabulary ``transformation`` that keeps it
+   inert guidance forever (:func:`is_transformation_fix`);
 2. the JSON Schemas shipped in ``pyspector/schemas/recipe-{detection,exploit,fix}-v2.schema.json``
    (:func:`structural_errors`, via ``jsonschema``) which pin the shape of the document.
 
@@ -87,9 +88,11 @@ COMMON_KEYS = (
 )
 KIND_KEYS = {
     "exploit": ("operators", "payload_family", "oracle_family", "controls"),
-    "fix": ("operator", "params", "proof"),
+    "fix": ("operator", "params", "proof", "transformation"),
     "detection": ("capability", "predicates"),
 }
+#: Maturities an inert transformation fix recipe may claim: nothing can execute it.
+INERT_MATURITIES = ("guidance", "quarantined")
 
 CAPABILITY_FIELDS = {
     "source": ("type", "callee", "call_shape"),
@@ -102,7 +105,7 @@ CAPABILITY_FIELDS = {
 __all__ = [
     "SCHEMA_DIR", "SCHEMA_FILES", "STATUS_V2", "STATUS_GUIDANCE_ONLY",
     "schema_status", "is_v2", "validate", "is_valid", "semantic_errors", "structural_errors",
-    "load_schema", "allowed_keys",
+    "load_schema", "allowed_keys", "is_transformation_fix", "INERT_MATURITIES",
 ]
 
 
@@ -411,14 +414,33 @@ def _check_params(params: Any, errors: List[str]) -> None:
                 errors.append("params.%s: unsupported value type" % key)
 
 
+def is_transformation_fix(recipe: Mapping[str, Any]) -> bool:
+    """A fix recipe that names a kind of transformation instead of an operator: inert guidance, never executable."""
+    return recipe.get("kind") == "fix" and "transformation" in recipe and recipe.get("operator") is None
+
+
 def _check_fix(recipe: Mapping[str, Any], errors: List[str]) -> None:
-    operator = recipe.get("operator")
-    if not isinstance(operator, str) or operator not in ids.FIX_OPERATOR_SET:
-        errors.append("operator: %s is not an allowlisted fix operator" % _short(operator))
+    app = recipe.get("applicability")
+    cls = app.get("class") if isinstance(app, Mapping) else None
+    if is_transformation_fix(recipe):
+        # the abstraction of a proven model-written change: no operator exists to run it, so it carries no
+        # parameters and can only ever be guidance (or quarantined)
+        transformation = recipe.get("transformation")
+        if not ids.is_fix_transformation(transformation):
+            errors.append("transformation: %s is not an allowed transformation" % _short(transformation))
+        elif cls in ids.RECIPE_CLASS_SET and cls not in ids.FIX_TRANSFORMATION_CLASSES[str(transformation)]:
+            errors.append("transformation %s does not fix class %s" % (transformation, cls))
+        if "params" in recipe:
+            errors.append("params require an operator (a transformation recipe has none)")
+        if recipe.get("maturity") not in INERT_MATURITIES:
+            errors.append("a transformation recipe is inert: maturity must be guidance (or quarantined)")
     else:
-        app = recipe.get("applicability")
-        cls = app.get("class") if isinstance(app, Mapping) else None
-        if cls in ids.RECIPE_CLASS_SET and cls not in ids.FIX_OPERATOR_CLASSES[operator]:
+        operator = recipe.get("operator")
+        if "transformation" in recipe:
+            errors.append("a fix recipe names either an operator or a transformation, not both")
+        if not isinstance(operator, str) or operator not in ids.FIX_OPERATOR_SET:
+            errors.append("operator: %s is not an allowlisted fix operator" % _short(operator))
+        elif cls in ids.RECIPE_CLASS_SET and cls not in ids.FIX_OPERATOR_CLASSES[operator]:
             errors.append("operator %s cannot fix class %s" % (operator, cls))
     _check_params(recipe.get("params"), errors)
     proof = _vocab_list(recipe.get("proof"), "proof", ids.FIX_PROOF_GATES, errors, required=True)

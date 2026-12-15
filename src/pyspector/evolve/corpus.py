@@ -422,7 +422,8 @@ class ExploitHint:
 class FixCandidate:
     """A fix recipe selected for a finding: an allowlisted ``operator`` and typed ``params``.  The
     operator must still prove ``deferred_preconditions`` against the code, and the result must pass the
-    full proof sandwich - a recipe never weakens that."""
+    full proof sandwich - a recipe never weakens that.  A guidance recipe may instead name a
+    ``transformation`` (``operator`` is then empty): inert data for the AI fix lane's prompt only."""
 
     recipe_id: str
     maturity: str
@@ -432,12 +433,16 @@ class FixCandidate:
     deferred_negative_constraints: List[str] = field(default_factory=list)
     kind: str = "fix"
     score: float = 0.0
+    transformation: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"recipe_id": self.recipe_id, "kind": self.kind, "maturity": self.maturity,
-                "operator": self.operator, "params": dict(self.params),
-                "deferred_preconditions": list(self.deferred_preconditions),
-                "deferred_negative_constraints": list(self.deferred_negative_constraints), "score": self.score}
+        out = {"recipe_id": self.recipe_id, "kind": self.kind, "maturity": self.maturity,
+               "operator": self.operator, "params": dict(self.params),
+               "deferred_preconditions": list(self.deferred_preconditions),
+               "deferred_negative_constraints": list(self.deferred_negative_constraints), "score": self.score}
+        if self.transformation:
+            out["transformation"] = self.transformation
+        return out
 
 
 def _persisted_stats(recipe: Mapping[str, Any]) -> stats_mod.RecipeStats:
@@ -513,6 +518,8 @@ class RecipeBook:
         out: List[FixCandidate] = []
         for item, result, score in self._ranked("fix", facts, guidance=False, materializable=True):
             r = item.recipe
+            if not ids.is_fix_operator(r.get("operator")):
+                continue                  # a transformation recipe is inert (governance keeps it guidance anyway)
             out.append(FixCandidate(
                 item.id, item.effective_maturity, str(r.get("operator")), dict(r.get("params") or {}),
                 list(result.deferred_preconditions), list(result.deferred_negative_constraints), score=round(score, 9)))
@@ -530,8 +537,9 @@ class RecipeBook:
                                               {"controls": list(r.get("controls") or [])}, score=round(score, 9)))
         for item, result, score in self._ranked("fix", facts, guidance=True, materializable=False):
             r = item.recipe
-            out["fix"].append(FixCandidate(item.id, "guidance", str(r.get("operator")), dict(r.get("params") or {}),
-                                           score=round(score, 9)))
+            out["fix"].append(FixCandidate(item.id, "guidance", str(r.get("operator") or ""),
+                                           dict(r.get("params") or {}), score=round(score, 9),
+                                           transformation=r.get("transformation") if not r.get("operator") else None))
         return out
 
     # -- outcomes ---------------------------------------------------------------------------

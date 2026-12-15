@@ -12,6 +12,9 @@ Lifecycle ``guidance -> candidate -> stable -> quarantined``:
 * quarantined- disabled; **sticky** - only an explicit release (``EvidenceBundle.release_quarantine``)
   returns it to guidance, and every later promotion needs fresh evidence.
 
+A fix recipe that names a kind of ``transformation`` instead of an operator (the abstraction of a proven
+model-written change) never earns more than guidance: no operator exists to execute it.
+
 Gates (all machine-readable in :attr:`MaturityResult.gates`):
 
 ========================== ====================================================== =========
@@ -82,6 +85,7 @@ R_NOT_EARNED = "claimed-maturity-not-earned"
 R_STICKY = "quarantine-sticky"
 R_RELEASED = "quarantine-released"
 R_PENDING = "promotion-pending"
+R_INERT = "inert-transformation"     # a fix recipe naming a transformation, not an operator: never executable
 
 
 def artifact_sha256(recipe: Mapping[str, Any]) -> str:
@@ -398,6 +402,11 @@ def compute_maturity(recipe: Mapping[str, Any], evidence: Any = None) -> Maturit
             reasons.append(R_SHAPES)
         if not gates["holdout_passed"]:
             reasons.append(R_HOLDOUT)
+    if schema.is_transformation_fix(recipe):
+        # the abstraction of a proven model-written change names no operator: whatever evidence it gathers, nothing
+        # can execute it, so it never earns more than guidance
+        earned = "guidance"
+        reasons.append(R_INERT)
 
     claimed_rank = ids.MATURITY_RANK.get(claimed, 0)
     earned_rank = ids.MATURITY_RANK[earned]

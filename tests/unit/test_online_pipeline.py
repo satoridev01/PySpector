@@ -824,6 +824,114 @@ def test_learning_failures_are_contained(tmp_path, corpus, monkeypatch):
 
 
 # --------------------------------------------------------------------------------------------
+# fixes the AI fix lane wrote: inert guidance in the corpus, the exact change in the private replay store
+# --------------------------------------------------------------------------------------------
+
+QUOTE_HOST = ('os.system("ping -c 1 " + host)', 'os.system("ping -c 1 " + shlex.quote(host))')
+
+
+def model_fixed_pipeline():
+    """The verified finding was fixed by the AI fix lane, which quoted the request value for the shell."""
+    from pyspector.fix import diffing
+    from pyspector.fix.models import PROOF_SANDWICH_STEPS, ProofStep
+
+    def pipeline(root, issues, popts, descriptors=None):
+        verdicts, fixes = {}, {}
+        for d in descriptors:
+            if d.classification != "causal":
+                verdicts[d.finding_id] = VerificationResult(finding_id=d.finding_id, outcome=d.classification)
+                continue
+            verdicts[d.finding_id] = verification(d, tag="u")
+            original = (Path(root) / d.file_path).read_text()
+            fixed = original.replace(*QUOTE_HOST).replace("import os\n", "import os\nimport shlex\n")
+            fixes[d.finding_id] = FixResult(
+                finding_id=d.finding_id, outcome="proven", operator="llm", file=d.file_path, files=[d.file_path],
+                diff=diffing.unified_diff(original, fixed, d.file_path),
+                steps=[ProofStep(name=n, passed=True) for n in PROOF_SANDWICH_STEPS])
+        meta = {"mode": "strict", "runtime": "docker", "runtimes_used": ["docker"], "infrastructure_errors": [],
+                "timing": {"verify_s": 1.0, "fix_s": 1.0}, "summary": summarize(descriptors, verdicts, fixes),
+                "verified": True, "fix": True}
+        return PipelineResult(descriptors=list(descriptors), verification=verdicts, fixes=fixes, meta=meta)
+    return pipeline
+
+
+def test_a_proven_model_fix_is_learned_as_inert_guidance_and_kept_for_exact_replay(plain, corpus):
+    state = plain / "state"
+    evolver = Evolver(corpus, state)
+    ctx = make_ctx(plain, pipeline=model_fixed_pipeline(), no_evolve=False, evolver=evolver)
+    ctx.evolution = EvolutionPlan(True, "", corpus, corpus)
+    result = process_repo(row(), ctx)
+    assert result.outcome == "done" and result.fixes_proven == 1
+    assert [p["maturity"] for p in result.evolution["promoted"] if p["kind"] == "fix"] == ["guidance"]
+    loaded = corpus_mod.load_corpus(corpus)
+    assert loaded.validate() == {}
+    (recipe,) = [item.recipe for item in loaded.all("fix")]
+    assert recipe["transformation"] == "shell-quoted-argument" and "operator" not in recipe
+    assert loaded.select("fix", include_candidates=True, include_guidance=False) == []     # never executable
+    blob = json.dumps(recipe)
+    for secret in ("app-1", "ping", "host", "shlex", "cmd_basic", "/some/where"):
+        assert secret not in blob, secret
+    # the exact change stays private: one example in the state's evolve directory, nothing in the corpus
+    (example,) = sorted((state / "evolve" / P.FIX_EXAMPLES_DIR).rglob("*.json"))
+    data = json.loads(example.read_text())
+    assert example.parent.name == "command-injection" and data["reviewed"] is False and data["lane"] == "llm"
+    assert QUOTE_HOST[1] in data["diff"] and data["file"] == "app.py"
+    assert not any(P.FIX_EXAMPLES_DIR in p.as_posix() for p in recipe_files(corpus))
+
+
+def test_without_evolution_a_proven_model_fix_is_not_kept(plain):
+    ctx = make_ctx(plain, pipeline=model_fixed_pipeline())                      # --no-evolve
+    assert process_repo(row(), ctx).fixes_proven == 1
+    assert not (plain / "state" / "evolve" / P.FIX_EXAMPLES_DIR).exists()
+
+
+def test_the_replay_store_keeps_only_the_exact_diff_a_review_approved(tmp_path):
+    from pyspector.fix import diffing
+    from pyspector.fix.examples import FixExampleStore
+    from pyspector.fix.models import PROOF_SANDWICH_STEPS, ProofStep
+    from pyspector.online.peer_review import text_sha256
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    before = 'import os\n\n\ndef ping(host):\n    return %s\n' % QUOTE_HOST[0]
+    after = before.replace(*QUOTE_HOST).replace("import os\n", "import os\nimport shlex\n")
+    (checkout / "app.py").write_text(before)
+    d = descriptor()
+    fix = FixResult(finding_id=d.finding_id, outcome="proven", operator="llm", file="app.py", files=["app.py"],
+                    diff=diffing.unified_diff(before, after, "app.py"),
+                    steps=[ProofStep(name=n, passed=True) for n in PROOF_SANDWICH_STEPS])
+    store = FixExampleStore(tmp_path / "state" / "evolve" / P.FIX_EXAMPLES_DIR)
+    options = SimpleNamespace(fix_examples=store)
+    log = EventLog()
+    approved = {"decision": "publish_fixed", "fix": {"status": "verified", "diff_sha256": text_sha256(fix.diff)}}
+
+    def lookup():
+        return store.lookup(d.finding_id, d.family, "app.py", before.encode())
+
+    for review in ({"decision": "retry_fix", "fix": {"status": "rejected", "diff_sha256": None}},
+                   dict(approved, fix={"status": "verified", "diff_sha256": "0" * 64}), None):
+        P._record_fix_examples(checkout, [d], SimpleNamespace(fixes={d.finding_id: fix}), options,
+                               {d.finding_id: review} if review else {}, log)
+        assert lookup() is None and not store.directory.exists()
+    P._record_fix_examples(checkout, [d], SimpleNamespace(fixes={d.finding_id: fix}), options,
+                           {d.finding_id: approved}, log)
+    example, text = lookup()
+    assert text == after and example.reviewed is True
+    # a replayed fix the review does not approve is forgotten; one it approves is kept
+    replayed = FixResult(**dict(fix.__dict__, operator="replay"))
+    P._record_fix_examples(checkout, [d], SimpleNamespace(fixes={d.finding_id: replayed}), options,
+                           {d.finding_id: approved}, log)
+    assert lookup() is not None
+    P._record_fix_examples(checkout, [d], SimpleNamespace(fixes={d.finding_id: replayed}), options,
+                           {d.finding_id: {"decision": "retry_fix"}}, log)
+    assert lookup() is None
+    # without a peer review a proven model fix is kept as unreviewed
+    P._record_fix_examples(checkout, [d], SimpleNamespace(fixes={d.finding_id: fix}), options, None, log)
+    assert lookup()[0].reviewed is False
+    assert [e["event"] for e in log.events if e["event"].startswith("fix.examples")] == ["fix.examples"] * 3
+
+
+# --------------------------------------------------------------------------------------------
 # publishing (LOCAL bare remote only)
 # --------------------------------------------------------------------------------------------
 

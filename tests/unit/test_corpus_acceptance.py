@@ -115,6 +115,11 @@ def test_recipes_only_use_allowlisted_operators_and_typed_parameters(packaged):
         recipe = item.recipe
         if item.kind == "exploit":
             assert set(recipe["operators"]) <= ids.EXPLOIT_OPERATOR_SET, item.id
+        elif item.kind == "fix" and schema.is_transformation_fix(recipe):
+            # the abstraction of a proven model-written change: a closed-vocabulary kind, inert guidance forever
+            assert recipe["transformation"] in ids.FIX_TRANSFORMATION_SET, item.id
+            assert recipe["applicability"]["class"] in ids.FIX_TRANSFORMATION_CLASSES[recipe["transformation"]]
+            assert "params" not in recipe and item.effective_maturity == "guidance", item.id
         elif item.kind == "fix":
             assert recipe["operator"] in ids.FIX_OPERATOR_SET
             registry.validate_params(recipe["operator"], dict(recipe.get("params") or {}))

@@ -15,7 +15,7 @@ from pyspector.evolve.corpus import (
 )
 from test_evolve_samples import (
     DROP, descriptor, detection_recipe, exploit_recipe, fix_recipe, full_bundle, mutate, sanitizer_detection_recipe,
-    source_detection_recipe,
+    source_detection_recipe, transformation_recipe,
 )
 
 
@@ -286,6 +286,17 @@ def test_fix_candidates(tmp_path):
     assert len(RecipeBook(book.corpus, include_candidates=True).fix_candidates(descriptor())) == 2
     assert book.fix_candidates(descriptor(family="sql-injection")) == []
     assert book.fix_candidates(descriptor(), target_count=2) == []
+
+
+def test_a_transformation_recipe_is_offered_as_guidance_and_never_as_a_fix_candidate(tmp_path):
+    r = transformation_recipe()
+    book = make_book(tmp_path, [r], include_candidates=True)
+    assert book.corpus.validate() == {} and book.corpus.select("fix", include_candidates=True) == []
+    assert book.fix_candidates(descriptor()) == []
+    (hint,) = book.guidance_hints(descriptor())["fix"]
+    assert hint.recipe_id == r["id"] and hint.maturity == "guidance"
+    assert hint.operator == "" and hint.transformation == "shell-quoted-argument" and hint.params == {}
+    assert hint.to_dict()["transformation"] == "shell-quoted-argument"
 
 
 def test_negative_constraints_keep_recipes_away_from_unsafe_contexts(tmp_path):

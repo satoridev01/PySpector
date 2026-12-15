@@ -26,8 +26,11 @@ Invariants
       whose *infrastructure* failed (Docker unreachable, not a disposable host) and that verified nothing is
       ``failed`` + retryable, never a security verdict.
     * Evolution never writes outside the ``--corpus`` directory (promotion) and ``<state>/{staging,evolve}``
-      (private staging, outcome store, regression manifest).  The corpus is only written when it is an explicit
-      writable directory or a writable source checkout (:func:`plan_evolution`); promoted maturity is always
+      (private staging, outcome store, regression manifest, and ``evolve/fix-examples``: the PRIVATE exact replay of
+      proven - and, when reviewed, peer-approved - model-written fixes, tried first when the same finding is met
+      again on the same file bytes and shown, bounded, to the AI fix lane of similar findings).  The corpus is only
+      written when it is an explicit writable directory or a writable source checkout (:func:`plan_evolution`);
+      promoted maturity is always
       the governance result - a single observation yields at most ``guidance`` (see :class:`Evolver`).
     * A repository that derived a recipe is recorded (``regressions.record_derivation``) and its later
       consumption events of that recipe are never stored, so a recipe is never measured on its own source.
@@ -74,6 +77,7 @@ __all__ = [
 ]
 
 DEFAULT_STATE_DIR = "runs/pyspector-online"
+FIX_EXAMPLES_DIR = "fix-examples"         # below <state>/evolve: the private replay store of proven model fixes
 MAX_PEER_FIX_RETRIES = 3
 #: Families an online run records but does not exploit: in every online run so far they were most causal findings
 #: (file operations alone 40%) and none was ever exploitable over HTTP, while their builds held the job slots.
@@ -1014,7 +1018,8 @@ def _review_terms(runs: Sequence[anonymize.RunEvidence], recipes: Sequence[Mappi
     vocabulary words (including the catalogued sink-family words, as the anonymiser's own leak check allows) and
     anything shorter than 6 characters.  The review matches terms as plain substrings, so a harmless identifier
     such as ``host`` or ``system`` would flag vocabulary; the anonymiser already applied its token-aware leak
-    check to every candidate."""
+    check to every candidate.  A term the recipes contain only inside closed-vocabulary tokens (a comment word
+    ``confine`` inside ``resolved-path-confined-to-base``) is left out for the same reason."""
     ignore = set(anonymize._VOCAB_WORDS)
     allowed = set(anonymize._catalog_sink_families())
     for recipe in recipes:
@@ -1026,11 +1031,15 @@ def _review_terms(runs: Sequence[anonymize.RunEvidence], recipes: Sequence[Mappi
     for word in allowed:
         ignore.add(word.casefold())
         ignore.update(anonymize._words(word))
+    texts = [s.casefold() for recipe in recipes for s in anonymize._strings(recipe)]
+    free = [s.casefold() for recipe in recipes for s in anonymize.free_strings(recipe, allowed=allowed)]
     out = set()
     for ev in runs:
         for term in anonymize.private_terms_of(ev):
             folded = term.casefold()
             if len(folded) < 6 or folded in ignore or set(anonymize._words(folded)) <= ignore:
+                continue
+            if any(folded in text for text in texts) and not any(folded in text for text in free):
                 continue
             out.add(term)
     return sorted(out)
@@ -1560,6 +1569,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                     _satori_sync(ctx, repo_dir, checkout, name, result, *reviewed)
                     extra["success"] = bool(result.satori.get("success"))
                 result.timings["sync_s"] = round(time.monotonic() - t0, 4)
+        if not opts.no_evolve:
+            _record_fix_examples(checkout, descriptors, pr, pipeline_options, review_feedback, rlog)
         partition = ctx.evolver.partition_of(name) if ctx.evolver is not None else None
         derived = ctx.evolver.derived_recipes_of(name) if ctx.evolver is not None else set()
         events = outcome_events(descriptors, pr.verification, pr.fixes, repository=name, shape=result.shape,
@@ -1619,6 +1630,11 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
         def sink_signal(_finding_id: str) -> None:
             ctx.verify_extended.set()      # the controller's deadline of this job grows with the extended budget
 
+        fix_examples = None
+        if opts.fix:
+            from pyspector.fix.examples import FixExampleStore
+
+            fix_examples = FixExampleStore(ctx.run_dir.root / "evolve" / FIX_EXAMPLES_DIR)
         popts = PipelineOptions(
             verify=True, fix=opts.fix,
             verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane).with_(
@@ -1626,7 +1642,7 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
             use_recipes=opts.recipes, corpus_dir=str(ctx.evolution.write_dir or ctx.evolution.read_dir or "") or None,
             recipes=book, events=vlog, verify_budget_s=verify_budget,
             verify_extended_budget_s=ctx.budget.phase_timeout(extended), fix_budget_s=fix_budget,
-            tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai(),
+            tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai(), fix_examples=fix_examples,
             skip_families=frozenset() if opts.verify_all_families else LOW_VALUE_FAMILIES)
         runner = ctx.pipeline or run_pipeline
         ctx.phase = "verify + fix"
@@ -2019,6 +2035,53 @@ def _write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
+
+
+def _checkout_bytes(checkout: Path, rel: str) -> bytes:
+    root = checkout.resolve()
+    path = (root / rel).resolve()
+    path.relative_to(root)                    # ValueError outside the checkout
+    return path.read_bytes()
+
+
+def _record_fix_examples(checkout: Path, descriptors: Sequence[Any], pr: Any, options: Any,
+                         peer_reviews: Optional[Mapping[str, Mapping[str, Any]]], rlog: EventLog) -> None:
+    """Keep the proven model-written fixes in the private replay store (``options.fix_examples``).
+
+    With a peer review (``peer_reviews`` is not ``None``) only a fix it approved (``publish_fixed``) for its exact
+    diff is kept, and a replayed fix it did not approve is forgotten, so the next run asks the model again.  The
+    original bytes come from the checkout, which the proofs never modify.  Never raises."""
+    store = getattr(options, "fix_examples", None)
+    if store is None:
+        return
+    from pyspector.fix.examples import MODEL_LANES, STRATEGY_REPLAY, sha256_hex
+    from pyspector.online.peer_review import text_sha256
+
+    recorded = forgotten = 0
+    for d in descriptors:
+        fix = pr.fixes.get(d.finding_id)
+        if fix is None or not fix.is_proven() or not fix.file or fix.operator not in MODEL_LANES + (STRATEGY_REPLAY,):
+            continue
+        review = peer_reviews.get(d.finding_id) if peer_reviews is not None else None
+        decision = str(review.get("decision") or "") if isinstance(review, Mapping) else ""
+        try:
+            original = _checkout_bytes(checkout, fix.file)
+            if fix.operator == STRATEGY_REPLAY:
+                if decision and decision != "publish_fixed" and store.forget(d.family, d.finding_id,
+                                                                             sha256_hex(original)):
+                    forgotten += 1
+                continue
+            if peer_reviews is not None:
+                approved = review.get("fix") if isinstance(review, Mapping) else None
+                if decision != "publish_fixed" or not isinstance(approved, Mapping) \
+                        or approved.get("diff_sha256") != text_sha256(fix.diff):
+                    continue
+            if store.record_proven(d, fix, original, reviewed=peer_reviews is not None) is not None:
+                recorded += 1
+        except Exception as exc:  # noqa: BLE001 - the replay store is an accelerator, never a requirement
+            rlog.emit("fix.examples.error", finding_id=d.finding_id, error=type(exc).__name__)
+    if recorded or forgotten:
+        rlog.emit("fix.examples", recorded=recorded, forgotten=forgotten)
 
 
 def _run_evidence(name: str, descriptors: Sequence[Any], pr: Any, result: RepoResult, ctx: RepoContext,

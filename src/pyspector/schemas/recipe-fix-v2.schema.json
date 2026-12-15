@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pyspector:schema:recipe-fix-v2",
   "title": "PySpector fix recipe (schema v2)",
-  "description": "Selects an allowlisted compiled fix operator and typed parameters. Contains no code, diffs or repository data. maturity is advisory: the engine computes it from evidence.",
+  "description": "Selects an allowlisted compiled fix operator and typed parameters, or names the kind of transformation of a proven model-written change (inert guidance that nothing executes). Contains no code, diffs or repository data. maturity is advisory: the engine computes it from evidence.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,7 +11,6 @@
     "id",
     "applicability",
     "maturity",
-    "operator",
     "proof",
     "preconditions",
     "negative_constraints"
@@ -69,6 +68,17 @@
         "safe-format-values",
         "xml-entity-hardening",
         "mass-assignment-allowlist"
+      ]
+    },
+    "transformation": {
+      "enum": [
+        "argument-list-without-shell",
+        "shell-quoted-argument",
+        "shell-positional-argument",
+        "resolved-path-confined-to-base",
+        "bound-query-parameters",
+        "destination-allowlist",
+        "resolved-address-check"
       ]
     },
     "params": {
@@ -143,6 +153,18 @@
       ]
     }
   },
+  "oneOf": [
+    {
+      "required": [
+        "operator"
+      ]
+    },
+    {
+      "required": [
+        "transformation"
+      ]
+    }
+  ],
   "allOf": [
     {
       "if": {
@@ -540,6 +562,203 @@
               "class": {
                 "enum": [
                   "unsafe-format"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "maturity": {
+            "enum": [
+              "guidance",
+              "quarantined"
+            ]
+          }
+        },
+        "not": {
+          "required": [
+            "params"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "argument-list-without-shell"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "command-injection"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "shell-quoted-argument"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "command-injection"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "shell-positional-argument"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "command-injection"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "resolved-path-confined-to-base"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "path-traversal"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "bound-query-parameters"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "sql-injection"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "destination-allowlist"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "ssrf"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transformation": {
+            "const": "resolved-address-check"
+          }
+        },
+        "required": [
+          "transformation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "properties": {
+              "class": {
+                "enum": [
+                  "ssrf"
                 ]
               }
             }

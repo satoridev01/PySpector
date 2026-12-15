@@ -160,7 +160,8 @@ KNOWN_KEYS = frozenset(
     holdout_passed matched attempted timed_out independent_shapes regressions false_matches sink_reached
     oracle_verified accelerated fix_materialized fix_proven detected duration_s docker_minutes rejected events
     positive_passes negative_passes holdout_positive_passes independent_repositories reasons type callee call_shape
-    argument_index argument_keyword receiver triggers_on rule_id transforms_to from_argument to guard_kind module""".split()
+    argument_index argument_keyword receiver triggers_on rule_id transforms_to from_argument to guard_kind module
+    transformation""".split()
 )
 
 #: Longest string any recipe field may hold (characters); longer values are a violation without scanning.

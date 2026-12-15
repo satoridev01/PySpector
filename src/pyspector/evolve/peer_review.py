@@ -17,7 +17,8 @@ applicability         class/sink family present, not a catch-all, shapes mutuall
 abstraction           no over-specific atoms: literals, identifiers, routes, repository shapes
                       (detection callees must belong to a public module, no hash/number-laden names)
 operators             allowlisted exploit/fix operators only, operator can fix the class, params
-                      validate against the fix registry's ``param_schema`` when importable
+                      validate against the fix registry's ``param_schema`` when importable; an inert
+                      fix recipe's transformation is in the closed vocabulary of its class, without params
 preconditions         preconditions AND negative constraints present (detection: structural predicates)
 proof_gates           required controls / proof gates present and not weakened vs. comparable recipes
 fixtures              >= 1 passing positive and >= 1 passing negative fixture, none failing
@@ -363,6 +364,8 @@ class EngineFixtureRunner:
     def _fix(self, recipe: Mapping[str, Any], app_dir: Path, descriptor: Any) -> bool:
         from pyspector.fix.engine import FixCandidate, FixProposal, propose_fix
 
+        if schema.is_transformation_fix(recipe):
+            return False                  # inert guidance: there is no operator to materialize it
         candidate = FixCandidate(operator=str(recipe.get("operator")), params=dict(recipe.get("params") or {}),
                                  recipe_id=str(recipe.get("id")), maturity="candidate")
 
@@ -433,7 +436,12 @@ def _gate_set(recipe: Mapping[str, Any]) -> Set[str]:
 
 def _identity(recipe: Mapping[str, Any]) -> Tuple[str, str, str, str]:
     kind = str(recipe.get("kind"))
-    core = ",".join(sorted(recipe.get("operators") or [])) if kind == "exploit" else str(recipe.get("operator"))
+    if kind == "exploit":
+        core = ",".join(sorted(recipe.get("operators") or []))
+    elif schema.is_transformation_fix(recipe):
+        core = "transformation:%s" % recipe.get("transformation")
+    else:
+        core = str(recipe.get("operator"))
     app = recipe.get("applicability") if isinstance(recipe.get("applicability"), Mapping) else {}
     return kind, stats_mod.applicability_signature(app), core, str(recipe.get("oracle_family") or "")
 
@@ -571,6 +579,20 @@ def _check_operators(ctx: _Ctx) -> None:
         for op in recipe.get("operators") or []:
             if not ids.is_exploit_operator(op):
                 ctx.block("operators", "operator-not-allowlisted", "operator is not on the exploit allowlist", "operators")
+    elif kind == "fix" and schema.is_transformation_fix(recipe):
+        # inert guidance: a closed-vocabulary kind of transformation that nothing executes
+        transformation = recipe.get("transformation")
+        if not ids.is_fix_transformation(transformation):
+            ctx.block("operators", "operator-not-allowlisted", "transformation is not in the closed vocabulary",
+                      "transformation")
+            return
+        app = recipe.get("applicability") if isinstance(recipe.get("applicability"), Mapping) else {}
+        cls = app.get("class")
+        if cls in ids.RECIPE_CLASS_SET and cls not in ids.FIX_TRANSFORMATION_CLASSES[str(transformation)]:
+            ctx.block("operators", "operator-class-mismatch", "the transformation does not fix this class",
+                      "transformation")
+        if "params" in recipe:
+            ctx.block("operators", "params-invalid", "a transformation recipe takes no parameters", "params")
     elif kind == "fix":
         op = recipe.get("operator")
         if not ids.is_fix_operator(op):

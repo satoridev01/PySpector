@@ -10,7 +10,8 @@ from pyspector.evolve import peer_review as pr
 from pyspector.evolve.canonical import canonical_sha256, with_id
 from pyspector.evolve.peer_review import FixtureSpec, ReviewEvidence
 from pyspector.evolve.stats import OutcomeEvent
-from test_evolve_samples import DROP, detection_recipe, exploit_recipe, fix_recipe, mutate, sanitizer_detection_recipe
+from test_evolve_samples import (DROP, detection_recipe, exploit_recipe, fix_recipe, mutate, sanitizer_detection_recipe,
+                                 transformation_recipe)
 from test_fix_support import FIXTURES, line_of, make_descriptor
 
 SUCCESS = {"exploit": "verified", "fix": "proven", "detection": "detected"}
@@ -187,6 +188,20 @@ def test_operator_allowlist_class_and_registry_params():
     bad_params = good_fix(params={"not_a_real_param": True})
     report = pr.review([bad_params], evidence_for(bad_params))
     assert report.decision == "reject" and "params-invalid" in codes(report)
+
+
+def test_a_transformation_recipe_is_reviewed_against_its_closed_vocabulary():
+    r = transformation_recipe()
+    report = pr.review([r], evidence_for(r))
+    assert report.decision == "approve", [f.to_dict() for f in report.blocking]
+    wrong_class = mutate(r, applicability=dict(r["applicability"], **{"class": "path-traversal"}))
+    assert "operator-class-mismatch" in codes(pr.review([wrong_class], evidence_for(wrong_class)))
+    with_params = mutate(r, params={"keep_shell": False})
+    assert "params-invalid" in codes(pr.review([with_params], evidence_for(with_params)))
+    unknown = mutate(r, transformation="rewrite-anything")
+    assert pr.review([unknown], evidence_for(unknown)).decision == "reject"
+    # an app fixture can never materialize it: there is no operator to run
+    assert pr.EngineFixtureRunner()._fix(r, FIXTURES, make_descriptor()) is False
 
 
 def test_unregistered_fix_operator_needs_work(monkeypatch):

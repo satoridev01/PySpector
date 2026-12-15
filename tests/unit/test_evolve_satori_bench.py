@@ -330,3 +330,52 @@ def test_without_model_fixes_a_rejected_fix_is_not_searched_again(tmp_path):
     w["decisions"].update(value="retry_fix", over={"fix__status": "rejected", "fix__legitimate_behavior_preserved": False})
     out = SB.backfill_case(w["case"], w["checkout"], tmp_path / "b", reviewer=w["reviewer"], replayer=w["replayer"])
     assert out["status"] == "not-approved" and out["retries"] == 0 and w["sessions"][0].feedback == []
+
+
+def test_an_approved_model_fix_is_kept_for_exact_replay_and_a_rejected_replay_is_forgotten(tmp_path):
+    from pyspector.fix import diffing
+    from pyspector.fix.examples import FixExampleStore
+
+    w = _backfill_world(tmp_path)
+    original = (w["checkout"] / "app" / "db.py").read_text()
+    fixed = original.replace("cursor.execute('select ' + q)", "cursor.execute('select ?', (q,))")
+    w["issue"].update(family="sql-injection", sink_family="db-execute", flow_shape="concat",
+                      fix={"outcome": "proven", "strategy": "llm", "file": "app/db.py",
+                           "diff": diffing.unified_diff(original, fixed, "app/db.py")})
+    store = FixExampleStore(tmp_path / "examples")
+    given = []
+
+    def replayer(c, co, **kw):
+        given.append(kw.get("fix_examples"))
+        return w["Session"](w["issue"]), ""
+
+    out = SB.backfill_case(w["case"], w["checkout"], tmp_path / "b", reviewer=w["reviewer"], replayer=replayer,
+                           fix_examples=store)
+    assert out["status"] == "approved" and out["fix_example"] == "recorded" and given == [store]
+    example, text = store.lookup("pys1-0000000000000001", "sql-injection", "app/db.py", original.encode())
+    assert text == fixed and example.reviewed is True and example.lane == "llm"
+    # the next backfill replays it first; a reviewer who rejects the replayed fix makes the store forget it
+    w["issue"]["fix"] = dict(w["issue"]["fix"], strategy="replay")
+    w["decisions"].update(value="retry_fix", over={"fix__status": "rejected", "fix__legitimate_behavior_preserved": False})
+    out = SB.backfill_case(w["case"], w["checkout"], tmp_path / "c", reviewer=w["reviewer"], replayer=replayer,
+                           fix_examples=store)
+    assert out["status"] == "not-approved" and out["fix_example"] == "forgotten"
+    assert store.lookup("pys1-0000000000000001", "sql-injection", "app/db.py", original.encode()) is None
+
+
+def test_the_backfill_keeps_its_replay_store_in_its_private_output(tmp_path):
+    from pyspector.fix.examples import FixExampleStore
+
+    w = _backfill_world(tmp_path)
+    manifest = SB.build_manifest(satori(), cache=tmp_path / "cache")
+    manifest["cases"][0]["expected_fix"] = False
+    given = []
+
+    def replayer(c, co, **kw):
+        given.append(kw.get("fix_examples"))
+        return w["Session"](w["issue"]), ""
+
+    SB.backfill(manifest, tmp_path / "backfill", tmp_path / "cache", reviewer=w["reviewer"], replayer=replayer,
+                hydrator=lambda c, cache: w["checkout"])
+    (store,) = given
+    assert isinstance(store, FixExampleStore) and store.directory == tmp_path / "backfill" / "fix-examples"

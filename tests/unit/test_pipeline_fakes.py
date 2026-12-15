@@ -593,7 +593,7 @@ def test_fix_ai_budget_is_shared_between_verified_findings(
             return NoSafeFix("needs a different repair", "test")
 
     def search(root, descriptor, verification, advisor, prove, rejected, options, review_feedback=None,
-               absolute_deadline=None):                    # the signature the pipeline calls
+               absolute_deadline=None, examples=()):       # the signature the pipeline calls
         budgets.append((options.budget_s, options.orchestrated_budget_s))
         return FixAIOutcome(result=None, rejected=list(rejected), info={"attempts": 0})
 

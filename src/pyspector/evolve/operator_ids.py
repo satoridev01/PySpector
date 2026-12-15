@@ -5,6 +5,7 @@ is ever executed.  This module is the single source of truth for every name a re
 
 * exploit operators (``verify.recipes_runtime``), fix operators (``fix.operators``) and detection
   capabilities (``evolve.corpus.compile_detection_fragment``);
+* the kinds of transformation an inert guidance fix recipe may name (``fix.transformations``);
 * payload families, oracle families, proof controls / gates;
 * entry shapes, flow shapes, source kinds (reused from :mod:`pyspector.findings.model`);
 * the semantic precondition and negative-constraint vocabularies understood by ``evolve.matching``;
@@ -130,6 +131,30 @@ FIX_OPERATOR_CLASSES: Dict[str, Tuple[str, ...]] = {
     "import-allowlist": ("dynamic-import",),
     "safe-format-values": ("unsafe-format",),
     "mass-assignment-allowlist": ("mass-assignment",),
+}
+
+#: Kinds of transformation of a proven model-written fix that no allowlisted operator reproduces
+#: (``pyspector.fix.transformations``).  A fix recipe naming one instead of an operator is an inert guidance
+#: abstraction: nothing can execute it, whatever its evidence.
+FIX_TRANSFORMATIONS: Tuple[str, ...] = (
+    "argument-list-without-shell",
+    "shell-quoted-argument",
+    "shell-positional-argument",
+    "resolved-path-confined-to-base",
+    "bound-query-parameters",
+    "destination-allowlist",
+    "resolved-address-check",
+)
+
+#: transformation -> the vulnerability classes it was observed to fix.
+FIX_TRANSFORMATION_CLASSES: Dict[str, Tuple[str, ...]] = {
+    "argument-list-without-shell": ("command-injection",),
+    "shell-quoted-argument": ("command-injection",),
+    "shell-positional-argument": ("command-injection",),
+    "resolved-path-confined-to-base": ("path-traversal",),
+    "bound-query-parameters": ("sql-injection",),
+    "destination-allowlist": ("ssrf",),
+    "resolved-address-check": ("ssrf",),
 }
 
 # --------------------------------------------------------------------------------------------
@@ -324,6 +349,7 @@ REJECTION_REASONS: Tuple[str, ...] = (
 
 EXPLOIT_OPERATOR_SET: FrozenSet[str] = frozenset(EXPLOIT_OPERATORS)
 FIX_OPERATOR_SET: FrozenSet[str] = frozenset(FIX_OPERATORS)
+FIX_TRANSFORMATION_SET: FrozenSet[str] = frozenset(FIX_TRANSFORMATIONS)
 DETECTION_CAPABILITY_SET: FrozenSet[str] = frozenset(DETECTION_CAPABILITIES)
 RECIPE_CLASS_SET: FrozenSet[str] = frozenset(RECIPE_CLASSES)
 PAYLOAD_FAMILY_SET: FrozenSet[str] = frozenset(EXPLOIT_PAYLOAD_FAMILIES)
@@ -345,3 +371,7 @@ def is_exploit_operator(name: object) -> bool:
 
 def is_fix_operator(name: object) -> bool:
     return isinstance(name, str) and name in FIX_OPERATOR_SET
+
+
+def is_fix_transformation(name: object) -> bool:
+    return isinstance(name, str) and name in FIX_TRANSFORMATION_SET

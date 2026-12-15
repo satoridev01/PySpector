@@ -9,6 +9,7 @@ from pyspector.evolve.canonical import canonical_id
 from pyspector.evolve.stats import OutcomeEvent
 from test_evolve_samples import (
     DROP, attestation, detection_recipe, exploit_recipe, fix_recipe, full_bundle, mutate, passing_event,
+    transformation_recipe,
 )
 
 FACTORIES = {"exploit": exploit_recipe, "fix": fix_recipe, "detection": detection_recipe}
@@ -400,3 +401,20 @@ def test_repository_partition_is_deterministic_and_case_insensitive():
         gov.repository_partition("x", seed="s", holdout_percent=0)
     with pytest.raises(ValueError):
         gov.repository_partition("x", seed="s", holdout_percent=100)
+
+
+def test_a_transformation_recipe_stays_guidance_whatever_its_evidence():
+    """The abstraction of a proven model-written change names no operator: every gate can pass and nothing becomes
+    executable."""
+    r = transformation_recipe()
+    res = gov.compute_maturity(r, bundle_for(r))
+    assert all(res.gates[g] for g in gov.GATE_NAMES), res.gates
+    assert res.earned == "guidance" and res.effective == "guidance" and not res.executable
+    assert gov.R_INERT in res.reasons
+    decision = gov.evaluate_promotion(r, bundle_for(r))
+    assert decision.action == "hold" and decision.to_maturity == "guidance"
+    out = gov.updated_recipe(r, bundle_for(r), decision)
+    assert out["maturity"] == "guidance" and schema.validate(out) == [] and privacy.lint_recipe(out) == []
+    assert gov.compute_maturity(out).effective == "guidance"
+    forged = mutate(r, maturity="stable")
+    assert gov.compute_maturity(forged, bundle_for(forged)).effective == "quarantined"     # an invalid claim

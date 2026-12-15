@@ -12,6 +12,7 @@ from pyspector.findings.model import (
     ArgumentInfo, AuthContext, EntryContext, FindingDescriptor, InputSpec, Location, RouteContext, SinkInfo,
     SourceInfo, TraceStep,
 )
+from pyspector.fix import diffing
 from pyspector.fix.models import PROOF_SANDWICH_STEPS, FixResult, ProofStep
 from pyspector.verify.models import (
     ControlResult, ControlSpec, ExploitPlan, OracleEvidence, OracleSpec, ProbeObservation, RecipeAttribution,
@@ -438,3 +439,128 @@ def test_review_terms_allow_operator_parameter_names_but_keep_repository_terms()
     terms = _review_terms([ev], [recipe])
     assert "status" not in terms and "system" not in terms
     assert "handle_secretadminpanel" in terms
+
+
+def test_review_terms_leave_out_words_the_recipes_hold_only_inside_vocabulary_tokens():
+    from pyspector.online.pipeline import _review_terms
+
+    ev = run_evidence()
+    ev.fix.diff = ("--- a/app.py\n+++ b/app.py\n@@\n+    # Confine the target below its base directory\n"
+                   "-handle_secretadminpanel(x)\n")
+    recipe = {"applicability": {"sink_family": "open"}, "transformation": "resolved-path-confined-to-base"}
+    terms = _review_terms([ev], [recipe])
+    assert "Confine" not in terms and "handle_secretadminpanel" in terms
+    assert privacy.lint_recipe(recipe, private_terms=terms) == []
+    assert "Confine" in _review_terms([ev], [dict(recipe, confineextra=1)])     # also outside a token: kept
+
+
+# --------------------------------------------------------------------------------------------
+# fixes the AI fix lane wrote
+# --------------------------------------------------------------------------------------------
+
+PING_BEFORE = 'import os\n\n\ndef ping(host):\n    return os.system("ping -c 1 " + host)\n'
+PING_QUOTED = PING_BEFORE.replace('"ping -c 1 " + host', '"ping -c 1 " + shlex.quote(host)').replace(
+    "import os\n", "import os\nimport shlex\n")
+RUN_BEFORE = ("import subprocess\n\n\ndef run(cmd):\n"
+              "    return subprocess.run(cmd, shell=True, capture_output=True).stdout\n")
+RUN_ARGV = RUN_BEFORE.replace("subprocess.run(cmd, shell=True,", "subprocess.run(shlex.split(cmd), shell=False,") \
+    .replace("import subprocess\n", "import shlex\nimport subprocess\n")
+READ_BEFORE = ("import os\n\nBASE = 'files'\n\n\ndef read(name):\n"
+               "    with open(os.path.join(BASE, name)) as fh:\n        return fh.read()\n")
+READ_CONFINED = READ_BEFORE.replace(
+    "    with open(os.path.join(BASE, name)) as fh:",
+    "    # Resolve the target and confine it below its base directory\n"
+    "    base = os.path.realpath(BASE)\n    target = os.path.realpath(os.path.join(base, name))\n"
+    "    if os.path.commonpath([base, target]) != base:\n        raise PermissionError(name)\n"
+    "    with open(target) as fh:")
+
+
+def model_fix(desc, *, before=PING_BEFORE, after=PING_QUOTED, lane="llm", **ai):
+    fix = proven_fix(desc, operator=lane, params={})
+    fix.diff = diffing.unified_diff(before, after, "app.py")
+    fix.ai = dict(ai)
+    return fix
+
+
+def test_a_model_fix_an_operator_would_have_written_is_that_operators_evidence():
+    ev = run_evidence()
+    ev.fix = model_fix(ev.descriptor, recognized={"operator": "shell-free-argument-execution",
+                                                  "params": {"reject_leading_dash": True}})
+    (cand,) = by_kind(anonymize.anonymize_run(ev), "fix")
+    (operator_cand,) = by_kind(anonymize.anonymize_run(run_evidence()), "fix")
+    assert cand.recipe == operator_cand.recipe and cand.recipe["operator"] == "shell-free-argument-execution"
+    assert cand.events[0].fix_proven and cand.events[0].recipe_id == cand.id
+
+
+def test_an_unrecognized_model_fix_becomes_inert_guidance_naming_its_transformation(tmp_path):
+    from click.testing import CliRunner
+
+    from pyspector.evolve import corpus as corpus_mod
+    from pyspector.evolve.cli import recipes
+
+    ev = run_evidence()
+    ev.fix = model_fix(ev.descriptor)
+    (cand,) = by_kind(anonymize.anonymize_run(ev), "fix")
+    r = cand.recipe
+    assert r["transformation"] == "shell-quoted-argument" and "operator" not in r and "params" not in r
+    assert r["maturity"] == "guidance" and r["applicability"] == {
+        "class": "command-injection", "sink_family": "os-system", "source_kind": "http-query", "flow_shape": "direct",
+        "framework": "flask"}
+    assert {"original-exploit-blocked", "benign-control-preserved", "restore-reproduces-exploit"} <= set(r["proof"])
+    assert "source-is-request-driven" in r["preconditions"] and r["negative_constraints"]
+    assert schema.validate(r) == [] and privacy.lint_recipe(r) == []
+    blob = json.dumps(r)
+    for private in ("shlex", "ping", "host", "app.py", "os.system", "count"):
+        assert private not in blob, private
+    assert cand.events[0].fix_proven and cand.events[0].recipe_id == r["id"]
+    assert matching.match_recipe(r, matching.facts_from_descriptor(ev.descriptor, framework="flask")).matched
+    corpus_dir = tmp_path / "corpus"
+    corpus_mod.save_recipe(corpus_dir, r)
+    for command in ("validate", "lint"):                   # `pyspector recipes validate|lint DIR`
+        assert CliRunner().invoke(recipes, [command, str(corpus_dir)]).exit_code == 0, command
+
+
+def test_a_comment_word_inside_a_vocabulary_token_is_not_a_leak():
+    """The change comments "... confine it ...": a word inside ``resolved-path-confined-to-base``, never copied."""
+    d = descriptor(family="path-traversal", sink_family="open",
+                   sink=SinkInfo(call="open", location=Location("app.py", 7, 9, 7, 40),
+                                 argument=ArgumentInfo(index=0, expression="name"), function="read"))
+    ev = run_evidence(desc=d)
+    ev.fix = model_fix(d, before=READ_BEFORE, after=READ_CONFINED)
+    result = anonymize.anonymize_run(ev)
+    assert ("fix", "private-term-leak") not in result.skipped
+    (cand,) = by_kind(result, "fix")
+    assert cand.recipe["transformation"] == "resolved-path-confined-to-base"
+    terms = anonymize.private_terms_of(ev)
+    assert "confine" in terms                                           # private, yet only inside a vocabulary token
+    assert anonymize.leaked_terms(cand.recipe, terms) == []
+    planted = dict(cand.recipe, applicability=dict(cand.recipe["applicability"], sink_family="confine-x"))
+    assert anonymize.leaked_terms(planted, terms)                       # the same word in a free value is a leak
+
+
+def test_a_model_fix_of_no_known_kind_and_a_replayed_fix_teach_no_fix_recipe():
+    ev = run_evidence()
+    guard = PING_BEFORE.replace("    return os.system", "    if not host.isalnum():\n        return 1\n"
+                                                       "    return os.system")
+    ev.fix = model_fix(ev.descriptor, after=guard)
+    result = anonymize.anonymize_run(ev)
+    assert by_kind(result, "fix") == [] and ("fix", "transformation-unrecognized") in result.skipped
+    ev.fix = model_fix(ev.descriptor, lane="replay")
+    result = anonymize.anonymize_run(ev)
+    assert by_kind(result, "fix") == [] and ("fix", "replayed-fix") in result.skipped
+    assert by_kind(result, "exploit")                                   # the exploit is still learned
+
+
+def test_observations_of_one_transformation_cluster_and_other_kinds_stay_apart():
+    runs = []
+    for tag, repo, shape, before, after in (("1", "o/a", "shape-1", PING_BEFORE, PING_QUOTED),
+                                            ("2", "o/b", "shape-2", PING_BEFORE, PING_QUOTED),
+                                            ("3", "o/c", "shape-3", RUN_BEFORE, RUN_ARGV)):
+        ev = run_evidence(tag=tag, repo=repo, shape=shape)
+        ev.fix = model_fix(ev.descriptor, before=before, after=after)
+        runs.append(ev)
+    fixes = by_kind(anonymize.anonymize_runs(runs), "fix")
+    assert sorted(c.recipe["transformation"] for c in fixes) == ["argument-list-without-shell", "shell-quoted-argument"]
+    quoted = next(c for c in fixes if c.recipe["transformation"] == "shell-quoted-argument")
+    assert quoted.observations == 2 and quoted.shape_counts == {"shape-1": 1, "shape-2": 1}
+    assert sorted(quoted.derived_from) == ["o/a", "o/b"] and schema.validate(quoted.recipe) == []

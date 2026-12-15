@@ -46,6 +46,27 @@ def fix_recipe(**over):
     return _finish(recipe, over)
 
 
+def transformation_recipe(**over):
+    """An inert guidance fix recipe: the kind of transformation of a proven model-written change, no operator."""
+    recipe = {
+        "schema_version": 2,
+        "kind": "fix",
+        "applicability": {
+            "class": "command-injection",
+            "sink_family": "os-system",
+            "source_kind": "http-query",
+            "flow_shape": "direct",
+            "framework": "flask",
+        },
+        "transformation": "shell-quoted-argument",
+        "preconditions": ["argument-is-directly-tainted", "source-is-request-driven"],
+        "negative_constraints": ["authentication-required"],
+        "proof": ["source-parses", "original-exploit-blocked", "benign-control-preserved"],
+        "maturity": "guidance",
+    }
+    return _finish(recipe, over)
+
+
 def detection_recipe(**over):
     recipe = {
         "schema_version": 2,

@@ -17,7 +17,9 @@ As JSSpector's ``build-regression-manifest`` and recipe backtest, on PySpector's
   only without one.  The recipe gate (:mod:`pyspector.evolve.gate`) runs the same evaluation on the same cases.
 * :func:`backfill` replays the cases whose Satori finding has no proven fix and, for a fix proven again and approved by
   the peer review, attaches it to the existing finding (``satori-v2 issue <id> import-jsspector-fix``), as JSSpector's
-  ``--missing-fixes --sync-fixes``.
+  ``--missing-fixes --sync-fixes``.  An approved model-written fix is kept in the backfill's private replay store
+  (``<out>/fix-examples``, :mod:`pyspector.fix.examples`): a later backfill of the same finding on the same file bytes
+  tries it first, under the same proof and review.
 
 The manifest and every result name third-party repositories and findings: they are private (directories 0700, files
 0600) and live under a git-ignored directory (``corpus/regressions/satori``), never published.
@@ -537,9 +539,10 @@ class Replay:
 
 def replay(case: Mapping[str, Any], checkout: Path, *, fix_ai: Any = None, corpus_dir: Optional[str] = None,
            work_root: Optional[Path] = None, verify_timeout_s: float = 1200.0, fix_timeout_s: float = 1200.0,
-           runtime: str = "docker") -> Tuple[Optional[Replay], str]:
+           runtime: str = "docker", fix_examples: Any = None) -> Tuple[Optional[Replay], str]:
     """Scan the case's checkout and verify and fix its finding (stable recipes; ``fix_ai`` adds model fix candidates,
-    each still proved): the :class:`Replay`, or ``(None, why there is none)``."""
+    each still proved; ``fix_examples`` replays a fix approved before for the same bytes first): the :class:`Replay`,
+    or ``(None, why there is none)``."""
     from pyspector.findings.enrich import descriptors_from_issues
     from pyspector.online.pipeline import scan_repository
     from pyspector.telemetry import EventLog
@@ -561,7 +564,8 @@ def replay(case: Mapping[str, Any], checkout: Path, *, fix_ai: Any = None, corpu
         popts = PipelineOptions(verify=True, fix=True, verify_options=vopts, use_recipes=True, corpus_dir=corpus_dir,
                                 events=EventLog(component="pyspector.satori-backfill"),
                                 verify_budget_s=verify_timeout_s, fix_budget_s=fix_timeout_s,
-                                tests_timeout_s=float(min(300.0, fix_timeout_s)), fix_ai=fix_ai)
+                                tests_timeout_s=float(min(300.0, fix_timeout_s)), fix_ai=fix_ai,
+                                fix_examples=fix_examples)
         result = run_pipeline(repo, issues, popts, descriptors=descriptors)
     except BaseException:
         shutil.rmtree(str(work), ignore_errors=True)
@@ -569,16 +573,54 @@ def replay(case: Mapping[str, Any], checkout: Path, *, fix_ai: Any = None, corpu
     return Replay(work, repo, issues, descriptors, result, popts), ""
 
 
+def _checkout_file(checkout: Path, rel: str) -> bytes:
+    root = Path(checkout).resolve()
+    path = (root / rel).resolve()
+    path.relative_to(root)                    # ValueError outside the checkout
+    return path.read_bytes()
+
+
+def _fix_example(store: Any, issue: Mapping[str, Any], fix: Mapping[str, Any], verdict: Mapping[str, Any],
+                 checkout: Path) -> bool:
+    """Keep the replay store current with a reviewed fix: an approved model-written fix (its exact approved diff) is
+    recorded, a replayed one the reviewer did not approve is forgotten.  Whether the store changed; never raises."""
+    from pyspector.findings.model import FRAMEWORK_ALIASES
+    from pyspector.fix.examples import MODEL_LANES, STRATEGY_REPLAY, sha256_hex
+    from pyspector.online.peer_review import text_sha256
+
+    lane, rel, diff = fix.get("strategy") or fix.get("operator"), str(fix.get("file") or ""), str(fix.get("diff") or "")
+    approved = verdict.get("fix") if isinstance(verdict.get("fix"), Mapping) else {}
+    finding_id, family = str(issue.get("finding_id") or ""), str(issue.get("family") or "")
+    if store is None or not rel or lane not in MODEL_LANES + (STRATEGY_REPLAY,):
+        return False
+    try:
+        original = _checkout_file(checkout, rel)
+        if lane == STRATEGY_REPLAY:
+            return verdict.get("decision") != "publish_fixed" and store.forget(family, finding_id, sha256_hex(original))
+        if verdict.get("decision") != "publish_fixed" or approved.get("diff_sha256") != text_sha256(diff):
+            return False
+        framework = str((issue.get("entry") or {}).get("framework") or "").lower() or None
+        return store.record(finding_id=finding_id, family=family, sink_family=str(issue.get("sink_family") or ""),
+                            flow_shape=str(issue.get("flow_shape") or "unknown"),
+                            framework=FRAMEWORK_ALIASES.get(framework, framework) if framework else None, file=rel,
+                            original=original, diff=diff, lane=str(lane), reviewed=True) is not None
+    except Exception:  # noqa: BLE001 - the replay store is an accelerator, never a reason to lose a case
+        return False
+
+
 def backfill_case(case: Mapping[str, Any], checkout: Path, out_dir: Path, *, client: Any = None,
                   sync: bool = False, fix_ai: Any = None, reviewer: Any = None, review_config: Any = None,
                   replayer: Optional[Callable[..., Tuple[Any, str]]] = None, corpus_dir: Optional[str] = None,
-                  verify_timeout_s: float = 1200.0, fix_timeout_s: float = 1200.0) -> Dict[str, Any]:
+                  verify_timeout_s: float = 1200.0, fix_timeout_s: float = 1200.0,
+                  fix_examples: Any = None) -> Dict[str, Any]:
     """Replay one case whose Satori finding has no proven fix.  A fix proven again is peer-reviewed; a ``retry_fix``
     verdict makes the model search another fix with every objection so far (as the online run, at most
     ``MAX_PEER_FIX_RETRIES`` times), each proved and reviewed again.  An approved fix (``publish_fixed`` for its
     exact diff) is imported into the existing finding with ``satori-v2 issue <id> import-jsspector-fix REPORT
     --fingerprint F --attestation VERDICT`` when ``sync`` (else it is only staged).  The report, the verdicts and the
-    result stay in ``out_dir/<case>``."""
+    result stay in ``out_dir/<case>``.  With a private replay store (``fix_examples``) the fix approved before for
+    the same bytes is tried first, an approved model-written fix is kept and a replayed fix the reviewer rejects is
+    forgotten."""
     from pyspector.online.peer_review import PeerReviewConfig, review_report
     from pyspector.online.pipeline import MAX_PEER_FIX_RETRIES, _accumulate_retry_feedback
     from pyspector.satori_format import jsspector_findings
@@ -591,7 +633,8 @@ def backfill_case(case: Mapping[str, Any], checkout: Path, out_dir: Path, *, cli
     session = None
     try:
         session, why = (replayer or replay)(case, checkout, fix_ai=fix_ai, corpus_dir=corpus_dir,
-                                            verify_timeout_s=verify_timeout_s, fix_timeout_s=fix_timeout_s)
+                                            verify_timeout_s=verify_timeout_s, fix_timeout_s=fix_timeout_s,
+                                            fix_examples=fix_examples)
         history: Dict[str, Mapping[str, Any]] = {}
         for round_number in range(MAX_PEER_FIX_RETRIES + 1):
             document = session.document() if session is not None else {"issues": []}
@@ -616,6 +659,8 @@ def backfill_case(case: Mapping[str, Any], checkout: Path, out_dir: Path, *, cli
                               reviewer=reviewer, bundles_dir=case_dir / "review" / ("round-%d" % round_number))
                 verdict = issue.get("peer_review") if isinstance(issue.get("peer_review"), dict) else {}
                 out["decision"] = verdict.get("decision") or "review-failed"
+                if verdict.get("decision") and _fix_example(fix_examples, issue, fix, verdict, Path(checkout)):
+                    out["fix_example"] = "recorded" if verdict.get("decision") == "publish_fixed" else "forgotten"
                 if verdict.get("decision") == "retry_fix" and fix_ai is not None and round_number < MAX_PEER_FIX_RETRIES:
                     history = dict(_accumulate_retry_feedback(history, {str(issue.get("finding_id")): verdict}))
                     if session.retry(history):
@@ -656,10 +701,14 @@ def backfill(manifest: Mapping[str, Any], out_dir: Path, cache: Path, *, client:
              replayer: Optional[Callable[..., Tuple[Any, str]]] = None,
              hydrator: Optional[Callable[..., Path]] = None, corpus_dir: Optional[str] = None,
              verify_timeout_s: float = 1200.0, fix_timeout_s: float = 1200.0,
-             progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+             progress: Optional[Callable[[str], None]] = None, fix_examples: Any = None) -> Dict[str, Any]:
     """Backfill every selected case whose finding has no proven fix in Satori (:func:`backfill_case`); a case
-    already imported is not run again."""
+    already imported is not run again.  The private replay store is ``fix_examples`` (default: ``<out_dir>/
+    fix-examples``)."""
+    from pyspector.fix.examples import FixExampleStore
+
     check_out = hydrator or hydrate
+    store = fix_examples if fix_examples is not None else FixExampleStore(Path(out_dir) / "fix-examples")
     chosen = select(manifest, partition=partition, case=case, repository=repository, limit=limit, missing_fixes=True)
     results: List[Dict[str, Any]] = []
     for index, c in enumerate(chosen):
@@ -676,7 +725,8 @@ def backfill(manifest: Mapping[str, Any], out_dir: Path, cache: Path, *, client:
             continue
         results.append(backfill_case(c, checkout, out_dir, client=client, sync=sync, fix_ai=fix_ai, reviewer=reviewer,
                                      review_config=review_config, replayer=replayer, corpus_dir=corpus_dir,
-                                     verify_timeout_s=verify_timeout_s, fix_timeout_s=fix_timeout_s))
+                                     verify_timeout_s=verify_timeout_s, fix_timeout_s=fix_timeout_s,
+                                     fix_examples=store))
     counts: Dict[str, int] = {}
     for r in results:
         counts[r.get("status", "?")] = counts.get(r.get("status", "?"), 0) + 1

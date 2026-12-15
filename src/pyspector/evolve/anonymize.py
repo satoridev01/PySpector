@@ -9,7 +9,11 @@ limited to closed vocabularies (:mod:`pyspector.evolve.operator_ids`) and catalo
   outcome* - ``enabled``/``accelerated`` - versus ``native``), the oracle family and controls;
 * fix recipe - operator id + typed parameters abstracted to booleans/small integers/enum tokens,
   preconditions and negative constraints (operator knowledge + facts of the finding), proof gates
-  achieved by the proof sandwich;
+  achieved by the proof sandwich.  A fix the AI fix lane wrote credits the allowlisted operator it is
+  equivalent to (``FixResult.ai["recognized"]``, :func:`pyspector.fix.ai_fix.recognize_operator`);
+  otherwise it becomes an inert guidance recipe naming the kind of ``transformation`` it made
+  (:func:`pyspector.fix.transformations.classify`) instead of an operator - never the change itself.
+  A replayed fix (``replay``) was learned when it was first proven and teaches nothing new;
 * detection recipe - only for an evidenced missing source/sink/propagator/sanitizer/guard capability
   that carries a **structural** predicate, and only for callees of public modules; never an API name
   alone.
@@ -299,13 +303,25 @@ def private_terms_of(ev: RunEvidence) -> List[str]:
     return sorted(t for t in terms if len(t) >= 3)
 
 
+_VOCAB_TOKENS = frozenset(s.casefold() for s in _vocab_strings())
+
+
+def free_strings(recipe: Mapping[str, Any], *, allowed: Iterable[str] = ()) -> List[str]:
+    """The keys and string values of ``recipe`` that are not closed-vocabulary tokens (or ``allowed`` public names):
+    the only places a private term could have entered.  A term found only inside a vocabulary token (a word such as
+    ``confine`` inside ``resolved-path-confined-to-base``) came from the code, not from the evidence."""
+    skip = set(_VOCAB_TOKENS) | {a.casefold() for a in allowed}
+    return [s for s in _strings(recipe) if s.casefold() not in skip]
+
+
 def leaked_terms(recipe: Mapping[str, Any], terms: Iterable[str], *, allowed: Iterable[str] = ()) -> List[int]:
     """Indices (into the sorted ``terms`` list order given) of private terms found in ``recipe``.
 
     Vocabulary words (and ``allowed`` words, e.g. catalogued sink-family words) are never leaks.  Terms
-    of >= 6 characters match as substrings of the recipe's JSON text (keys and values); shorter terms
-    only as whole tokens."""
-    text = json.dumps(recipe, sort_keys=True, ensure_ascii=True).casefold()
+    of >= 6 characters match as substrings of the recipe's keys and values outside closed-vocabulary
+    tokens (:func:`free_strings`); shorter terms only as whole tokens."""
+    allowed = list(allowed)
+    text = "\n".join(free_strings(recipe, allowed=allowed)).casefold()
     tokens = set(_words(text))
     ignore = set(_VOCAB_WORDS) | {a.casefold() for a in allowed}
     for a in list(ignore):
@@ -568,14 +584,54 @@ def abstract_params(operator: str, params: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _transformation_candidate(ev: RunEvidence, transformation: str, app: Dict[str, Any], gates: Set[str],
+                              terms: Sequence[str], families: Set[str],
+                              skipped: List[Tuple[str, str]]) -> Optional[Candidate]:
+    """The inert guidance recipe of a proven model-written change no operator reproduces: where it applies and the
+    kind of transformation it made, from closed vocabularies only."""
+    if ev.descriptor.family not in ids.FIX_TRANSFORMATION_CLASSES.get(transformation, ()):
+        skipped.append(("fix", "transformation-class-mismatch"))
+        return None
+    pre, neg = _descriptor_constraints(ev, exploit=False)
+    recipe: Dict[str, Any] = {
+        "schema_version": ids.SCHEMA_VERSION, "kind": "fix", "applicability": app, "transformation": transformation,
+        "preconditions": sorted(set(pre)), "negative_constraints": sorted(set(neg)), "proof": sorted(gates),
+        "maturity": "guidance",
+    }
+    finished = _finish(ev, recipe, terms, skipped, families)
+    if finished is None:
+        return None
+    event = _event_base(ev, finished, matched=True, attempted=True, fix_materialized=True, fix_proven=True)
+    return _candidate(ev, finished, {}, [event])
+
+
 def _fix_candidate(ev: RunEvidence, terms: Sequence[str], families: Set[str],
                    skipped: List[Tuple[str, str]]) -> Optional[Candidate]:
+    from pyspector.fix.examples import MODEL_LANES, STRATEGY_REPLAY
+    from pyspector.fix.transformations import classify
+
     f = ev.fix
     if f is None or f.outcome != "proven" or f.proof_errors():
         skipped.append(("fix", "not-proven"))
         return None
     operator = f.operator
-    if not ids.is_fix_operator(operator):
+    raw_params: Mapping[str, Any] = f.params or {}
+    transformation: Optional[str] = None
+    if operator == STRATEGY_REPLAY:
+        skipped.append(("fix", "replayed-fix"))     # learned when it was first proven
+        return None
+    if operator in MODEL_LANES:
+        recognized = f.ai.get("recognized") if isinstance(f.ai, Mapping) else None
+        if isinstance(recognized, Mapping) and ids.is_fix_operator(recognized.get("operator")):
+            # the model wrote what an allowlisted operator writes: evidence for that operator's recipe
+            operator = recognized["operator"]
+            raw_params = recognized.get("params") if isinstance(recognized.get("params"), Mapping) else {}
+        else:
+            transformation = classify(ev.descriptor.family, f.diff)
+            if transformation is None:
+                skipped.append(("fix", "transformation-unrecognized"))
+                return None
+    elif not ids.is_fix_operator(operator):
         skipped.append(("fix", "operator-not-allowlisted"))
         return None
     app, why = _base_applicability(ev, families)
@@ -585,10 +641,16 @@ def _fix_candidate(ev: RunEvidence, terms: Sequence[str], families: Set[str],
     if "flow_shape" not in app:
         skipped.append(("fix", "flow-shape-unknown"))
         return None
+    gates: Set[str] = set(ids.FIX_REQUIRED_PROOF_GATES)
+    for step in f.steps:
+        if step.passed:
+            gates.update(_STEP_GATES.get(step.name, ()))
+    if transformation is not None:
+        return _transformation_candidate(ev, transformation, app, gates, terms, families, skipped)
     if ev.descriptor.family not in ids.FIX_OPERATOR_CLASSES[str(operator)]:
         skipped.append(("fix", "operator-class-mismatch"))
         return None
-    params = abstract_params(str(operator), f.params or {})
+    params = abstract_params(str(operator), raw_params)
     op_pre, op_neg = FIX_OPERATOR_CONSTRAINTS.get(str(operator), ((), ()))
     try:  # an operator may declare its own constraints
         from pyspector.fix import registry as registry_mod
@@ -602,10 +664,6 @@ def _fix_candidate(ev: RunEvidence, terms: Sequence[str], families: Set[str],
     except Exception:
         pass
     pre, neg = _descriptor_constraints(ev, exploit=False)
-    gates: Set[str] = set(ids.FIX_REQUIRED_PROOF_GATES)
-    for step in f.steps:
-        if step.passed:
-            gates.update(_STEP_GATES.get(step.name, ()))
     recipe: Dict[str, Any] = {
         "schema_version": ids.SCHEMA_VERSION, "kind": "fix", "applicability": app, "operator": operator,
         "preconditions": sorted(set(pre) | set(op_pre)), "negative_constraints": sorted(set(neg) | set(op_neg)),
@@ -735,6 +793,8 @@ def _core_key(c: Candidate) -> str:
         core: Any = [sorted(r.get("operators", [])), r.get("oracle_family"), r.get("payload_family")]
     elif c.kind == "fix":
         core = [r.get("operator"), r.get("params") or {}]
+        if r.get("transformation"):
+            core.append(r["transformation"])
     else:
         core = [r.get("capability"), sorted(json.dumps(p, sort_keys=True) for p in r.get("predicates", []))]
     return json.dumps(core, sort_keys=True)
