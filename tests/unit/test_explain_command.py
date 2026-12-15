@@ -19,6 +19,11 @@ def test_a_causal_rule_names_its_sinks_its_verifier_and_its_fix_operators():
     assert info["fix_operators"]                                    # the SQL fix operator of its family
 
 
+def test_a_sink_two_rule_files_declare_is_listed_once():
+    detection = explain_rule("PY103")["detection"]
+    assert detection and len(detection) == len(set(detection))
+
+
 def test_an_unknown_rule_is_an_error():
     with pytest.raises(ExplainError):
         explain_rule("NOPE999")
@@ -37,10 +42,11 @@ REPORT = {"summary": {"issue_count": 2}, "schema_version": 2, "issues": [
 ]}
 
 
-def test_a_finding_is_found_by_its_id_or_a_unique_fingerprint_prefix():
+def test_a_finding_is_found_by_a_unique_prefix_of_its_id_or_fingerprint():
     assert find_in_report(REPORT, "PYS1-1111AAAA2222BBBB")["rule_id"] == "PY103"
+    assert find_in_report(REPORT, "pys1-1111aaaa")["rule_id"] == "PY103"          # the id as the README shows it
     assert find_in_report(REPORT, "abcde")["rule_id"] == "PY103"
-    for ambiguous_short_or_unknown in ("abcd", "ab", "ffff"):
+    for ambiguous_short_or_unknown in ("abcd", "ab", "ffff", "pys1-", "pys1-111", "pys1-9999"):
         with pytest.raises(ExplainError):
             find_in_report(REPORT, ambiguous_short_or_unknown)
     text = render_finding(find_in_report(REPORT, "abcde"))

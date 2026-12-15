@@ -2,8 +2,8 @@
 
 A rule is explained from the built-in rule files (description, severity, CWE, remediation, the taint sinks and
 patterns that raise it), the rule catalog (whether a request can exploit it and which verifier proves it) and the
-fix operators of its family.  A finding is found by its ``finding_id`` or a unique prefix of at least four
-characters of its fingerprint, in a JSON report of ``pyspector scan`` or - as JSSpector's explain - by scanning
+fix operators of its family.  A finding is found by a unique prefix of its ``finding_id`` or of its
+fingerprint (at least four characters, not counting ``pys1-``), in a JSON report of ``pyspector scan`` or - as JSSpector's explain - by scanning
 the project again (static: nothing of it runs).
 
 Python 3.9 compatible.
@@ -62,11 +62,12 @@ def explain_rule(rule_id: str) -> Dict[str, Any]:
             operators = sorted(op.id for op in for_family(entry.family))
         except Exception:  # noqa: BLE001 - the explanation never depends on the fix registry loading
             operators = []
-    detection = []
+    detection: List[str] = []
     for sink in sinks:
         index = sink.get("vulnerable_parameter_index")
-        detection.append("taint reaching %s%s" % (sink.get("function_call"), "" if index is None else
-                                                   " (argument %s)" % index))
+        line = "taint reaching %s%s" % (sink.get("function_call"), "" if index is None else " (argument %s)" % index)
+        if line not in detection:               # the same sink declared by two rule files reads once
+            detection.append(line)
     if rule.get("ast_match"):
         detection.append("code matching %s" % rule["ast_match"])
     if rule.get("pattern"):
@@ -105,19 +106,23 @@ def render_rule(info: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+FINDING_ID_PREFIX = "pys1-"
+
+
 def find_in_report(report: Dict[str, Any], ref: str) -> Dict[str, Any]:
-    """The issue of a v2 JSON report whose ``finding_id`` is ``ref`` or whose fingerprint starts with it (at least
-    four characters)."""
+    """The issue of a v2 JSON report whose ``finding_id`` or fingerprint starts with ``ref`` (at least four
+    characters, not counting the ``pys1-`` of a finding id)."""
     ref = ref.strip().lower()
-    if len(ref) < 4:
-        raise ExplainError("give a finding id or at least four characters of a fingerprint")
+    if len(ref[len(FINDING_ID_PREFIX):] if ref.startswith(FINDING_ID_PREFIX) else ref) < 4:
+        raise ExplainError("give at least four characters of a finding id (after %s) or of a fingerprint"
+                           % FINDING_ID_PREFIX)
     issues = [i for i in (report.get("issues") or []) if isinstance(i, dict)]
-    matches = [i for i in issues if str(i.get("finding_id", "")).lower() == ref
+    matches = [i for i in issues if str(i.get("finding_id", "")).lower().startswith(ref)
                or str(i.get("fingerprint", "")).lower().startswith(ref)]
     if not matches:
-        raise ExplainError("no finding of the report has the id or fingerprint prefix %r" % ref)
+        raise ExplainError("no finding of the report has an id or fingerprint starting with %r" % ref)
     if len({str(m.get("finding_id") or m.get("fingerprint")) for m in matches}) > 1:
-        raise ExplainError("%r matches %d findings; give more of the fingerprint" % (ref, len(matches)))
+        raise ExplainError("%r matches %d findings; give more of the id or fingerprint" % (ref, len(matches)))
     return matches[0]
 
 

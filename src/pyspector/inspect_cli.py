@@ -39,7 +39,7 @@ def routes_command(path: Path, as_json: bool, openapi: bool, output: Optional[Pa
 
 
 @click.command(help="Explain a rule (what it detects, whether a request can exploit it and how PySpector proves "
-                    "and fixes it), or a finding by its finding id or a unique prefix of its fingerprint: found by "
+                    "and fixes it), or a finding by a unique prefix of its finding id or fingerprint: found by "
                     "scanning PATH again (default: the current directory) or in a JSON report given with --report.")
 @click.argument("ref", required=False)
 @click.argument("path", required=False, type=click.Path(exists=True, file_okay=False, path_type=Path))
