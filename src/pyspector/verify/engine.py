@@ -25,9 +25,12 @@ Algorithm (one call to :meth:`verify`)
     6. **Attempt**: for each plan - setup requests, mark the probe window, the malicious request, poll
        the oracle, bind the sink observation to *this* request, then controls.  The first plan whose
        oracle, sink binding and controls all pass completes the proof; others are recorded as attempts.
+       The finding's :class:`~pyspector.verify.budget.ExploitClock` starts when its app is ready to serve it
+       and refuses the plans its time budgets no longer allow (the first sink signal extends them once).
     7. **Verdict**: :meth:`~pyspector.verify.models.VerificationResult.proof_errors` is the single
        enforcement point - any error downgrades ``verified`` to ``inconclusive``.  No plan reproducing
-       the effect (but the app ran and plans were tried) is ``not-reproduced``.
+       the effect (but the app ran and every plan was tried) is ``not-reproduced``; plans a time budget
+       refused make it ``skipped``, with the budget named.
     8. Every sandbox/probe resource is released in ``finally``, whatever the outcome.
 
 Invariants
@@ -62,6 +65,7 @@ from urllib.parse import urlsplit
 from pyspector.findings.model import FindingDescriptor
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify import callbacks
+from pyspector.verify.budget import EXPLOIT, NO_SIGNAL, ExploitClock
 from pyspector.verify.families.base import (
     EvalContext, EvalOutcome, FamilyVerifier, PlanContext, isolated_container, verifier_for)
 from pyspector.verify.instrument.events import exec_call, observation_for
@@ -380,6 +384,16 @@ class VerificationEngine:
     def _check_cancelled(self) -> None:
         if self.options.cancelled is not None and self.options.cancelled():
             raise VerificationCancelled("verification cancelled")
+
+    def _sink_signal(self, finding_id: str) -> None:
+        """Tell ``options.sink_signal`` (the pipeline's phase budget) that a finding first reached its sink."""
+        listener = self.options.sink_signal
+        if listener is None:
+            return
+        try:
+            listener(finding_id)
+        except Exception:  # noqa: BLE001 - a listener never fails the finding
+            pass
 
     # ------------------------------------------------------------------------------------
     # detection
@@ -993,7 +1007,8 @@ class VerificationEngine:
                     instrumented: InstrumentResult, prepared: Optional[PreparedApp],
                     events: EventLog) -> VerificationResult:
         self._check_cancelled()
-        started = time.monotonic()
+        # the app is serving: the finding's time starts now, whatever building and starting it took
+        clock = ExploitClock(self.options.candidate_hard_timeout_s)
         factory = CanaryFactory(seed=_derived_seed(self.options.seed, descriptor.finding_id))
         sink = sink_target_for(descriptor)
         native_ctx = PlanContext(descriptor=descriptor, app=app, route=route, adapter=adapter,
@@ -1055,51 +1070,74 @@ class VerificationEngine:
 
         tried: set = set()
 
-        def run(plans: Sequence[ExploitPlan], deadline: float, plan_budget: StrategyBudget) -> bool:
-            """Try ``plans`` in order (a plan already tried is skipped); True once a complete proof is found."""
+        def cut(name: str, seconds: float, untried: int) -> None:
+            """A time budget refused the finding's next plan: the event, once per budget, and a note for the AI."""
+            if clock.cut(name, seconds):
+                events.emit("verify.budget.cut", finding=descriptor.finding_id, budget=name, budget_s=seconds,
+                            elapsed_s=clock.elapsed(), untried=untried, signal=clock.signal_at is not None)
+                native_ctx.notes.append("exploit time budget exhausted (%s, %gs)" % (name, seconds))
+
+        def run(plans: Sequence[ExploitPlan], lap: str, budget_s: float, plan_budget: StrategyBudget,
+                from_start: bool = False) -> bool:
+            """Try ``plans`` in order (a plan already tried is skipped) within the ``lap`` time budget of the
+            finding's clock, ``budget_s`` from its start or from now; True once a complete proof is found."""
             nonlocal complete, partial
-            for plan in plans:
+            clock.begin(lap, budget_s, from_start=from_start)
+            for index, plan in enumerate(plans):
                 self._check_cancelled()
                 if plan.plan_id and plan.plan_id in tried:
                     continue
-                tried.add(plan.plan_id)
-                if time.monotonic() > deadline:
-                    native_ctx.notes.append("exploit time budget exhausted")
+                refused = clock.refusal()
+                if refused is not None:
+                    untried = sum(1 for p in plans[index:] if not (p.plan_id and p.plan_id in tried))
+                    cut(refused[0], refused[1], untried)
                     return False
+                tried.add(plan.plan_id)
                 if not plan_budget.consume():
                     return False
                 with events.phase("verify.attempt", finding=descriptor.finding_id, strategy=strategy_name(plan)):
                     attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory,
                                                                              app=app)
                 attempts.append(attempt)
-                if not _bound_effect(plan, outcome, observation):
-                    if plan.recipes:
-                        recipe_roles.setdefault(plan.recipes[0], "accelerated")
-                    continue
-
-                candidate = self._candidate_result(descriptor, verifier.id, app.framework, plan, attempts,
-                                                  observation, outcome, controls, prepared, running)
-                errors = candidate.proof_errors()
-                if not errors or (not self.options.strict and not _non_legitimate_errors(errors, controls)):
-                    complete = (plan, candidate)
-                    if plan.recipes:
-                        recipe_roles[plan.recipes[0]] = "enabled"
-                    return True
-                if partial is None:
-                    why = getattr(outcome, "inconclusive_reason", None)
-                    partial = (plan, candidate, [str(why)] if why else errors)
+                signal = clock.observe(attempt)
+                if signal:
+                    self._sink_signal(descriptor.finding_id)
+                if _bound_effect(plan, outcome, observation):
+                    candidate = self._candidate_result(descriptor, verifier.id, app.framework, plan, attempts,
+                                                      observation, outcome, controls, prepared, running)
+                    errors = candidate.proof_errors()
+                    if not errors or (not self.options.strict and not _non_legitimate_errors(errors, controls)):
+                        complete = (plan, candidate)
+                        if plan.recipes:
+                            recipe_roles[plan.recipes[0]] = "enabled"
+                        return True
+                    if partial is None:
+                        why = getattr(outcome, "inconclusive_reason", None)
+                        partial = (plan, candidate, [str(why)] if why else errors)
                 if plan.recipes:
                     recipe_roles.setdefault(plan.recipes[0], "accelerated")
+                if signal:
+                    # the attempt reached the sink without completing the proof: the plans get more time, once
+                    deadline_s = clock.extend()
+                    events.emit("verify.budget.extended", finding=descriptor.finding_id, lap=lap, budget_s=budget_s,
+                                signal_s=clock.elapsed(clock.signal_at), deadline_s=deadline_s)
             return False
 
-        run(merged, started + self.options.exploit_timeout_s, budget)
+        def lanes_spent() -> bool:
+            """Whether the finding, with no sink signal, is past its limit: no AI lane is asked then."""
+            if not clock.unsignaled_spent():
+                return False
+            cut(NO_SIGNAL, self.options.candidate_hard_timeout_s, 0)
+            return True
+
+        run(merged, EXPLOIT, self.options.exploit_timeout_s, budget, from_start=True)
         ai_info: Dict[str, Any] = {}
         if complete is None and self.options.exploit_ai is not None:
             ai_info = self._ai_lanes(descriptor, verifier, app, route, adapter, running, instrumented, factory,
                                      sink, attempts, native_ctx.notes, run, lambda: partial is not None,
-                                     lambda: complete is not None)
+                                     lambda: complete is not None, lanes_spent)
 
-        timing = {"exploit_s": round(time.monotonic() - started, 4)}
+        timing = {"exploit_s": clock.elapsed()}
         if complete is not None:
             plan, result = complete
             result.timing = timing
@@ -1124,6 +1162,8 @@ class VerificationEngine:
                 runtime=(prepared.runtime if prepared is not None else running.__class__.__name__),
                 attempts=attempts, timing=timing,
             )
+        # plans a time budget refused: a negative verdict is no evidence, the finding is skipped with the budget named
+        clock.qualify(result)
 
         if ai_info:
             result.ai = ai_info
@@ -1150,10 +1190,12 @@ class VerificationEngine:
                   route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
                   instrumented: InstrumentResult, factory: CanaryFactory, sink: Any,
                   attempts: List[AttemptRecord], notes: List[str], run: Any,
-                  has_partial: Any, has_complete: Any) -> Dict[str, Any]:
+                  has_partial: Any, has_complete: Any, spent: Any = None) -> Dict[str, Any]:
         """Ask the alternative lane, then (only after positive evidence) the rescue lane; every shape a
         lane suggests is validated, turned into a request recipe and planned/proved by the family
-        verifier exactly like a native plan.  Returns the ``ai`` record of the result."""
+        verifier exactly like a native plan, within the lane's own time budget.  ``spent()`` is true once the
+        finding may ask no further lane (past its limit with no sink signal).  Returns the ``ai`` record of the
+        result."""
         from pyspector.verify import ai_exploit
 
         advisor = self.options.exploit_ai
@@ -1170,6 +1212,8 @@ class VerificationEngine:
                 continue
             evidence = ai_exploit.positive_evidence(attempts, has_partial())
             if lane == ai_exploit.LANE_RESCUE and not evidence:
+                break
+            if spent is not None and spent():
                 break
             lane_started = time.monotonic()
             record: Dict[str, Any] = {"lane": lane, "hints": 0, "plans": 0, "attempts": 0}
@@ -1212,7 +1256,7 @@ class VerificationEngine:
                 add_canaries(instrumented.probe_dir, factory.issued)
                 running.push_canaries(factory.issued)
                 before = len(attempts)
-                won = run(plans, time.monotonic() + self.options.ai_attempt_timeout_s,
+                won = run(plans, "ai-" + lane, self.options.ai_attempt_timeout_s,
                           StrategyBudget(max(self.options.max_attempts, 1)))
                 record["attempts"] = len(attempts) - before
                 if won:

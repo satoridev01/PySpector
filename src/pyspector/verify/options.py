@@ -19,11 +19,14 @@ Invariants
       disposable environment unless ``allow_unsafe_local`` is set (tests only; never reachable from
       the CLI parser).
     * Environment variables (all optional): ``PYSPECTOR_VERIFY_MODE``, ``PYSPECTOR_VERIFY_RUNTIME``,
-      ``PYSPECTOR_VERIFY_TIMEOUT`` (seconds per finding), ``PYSPECTOR_VERIFY_BUILD_TIMEOUT``,
+      ``PYSPECTOR_VERIFY_TIMEOUT`` (seconds per finding), ``PYSPECTOR_VERIFY_CANDIDATE_HARD_TIMEOUT`` (seconds per
+      finding with no sink signal), ``PYSPECTOR_VERIFY_BUILD_TIMEOUT``,
       ``PYSPECTOR_VERIFY_START_TIMEOUT``, ``PYSPECTOR_VERIFY_REQUEST_TIMEOUT``,
       ``PYSPECTOR_VERIFY_ORACLE_WAIT``, ``PYSPECTOR_VERIFY_CONCURRENCY``,
       ``PYSPECTOR_VERIFY_MAX_ATTEMPTS``, ``PYSPECTOR_VERIFY_ALLOW_INCOMPLETE``,
       ``PYSPECTOR_VERIFY_KEEP_ARTIFACTS``, ``PYSPECTOR_VERIFY_SEED``, ``PYSPECTOR_VERIFY_INSTALL_DEPS``.
+    * The time budgets of a finding (``exploit_timeout_s``, ``ai_attempt_timeout_s``, ``candidate_hard_timeout_s``)
+      count from when its app is ready to serve it; :mod:`pyspector.verify.budget` says how a sink signal extends them.
 
 Python 3.9 compatible.
 """
@@ -34,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from pyspector.telemetry import EventLog, NullEventLog
+from pyspector.verify.budget import DEFAULT_CANDIDATE_HARD_TIMEOUT_S
 from pyspector.verify.recipes_runtime import RecipeBook
 from pyspector.verify.sandbox.limits import ResourceLimits
 
@@ -82,7 +86,8 @@ class VerifyOptions:
     mode: str = "strict"                       # 'strict' | 'lenient'
     runtime: str = "auto"                      # 'auto' | 'docker' | 'local'
     max_attempts: int = 4                      # exploit plans tried per finding (recipe + native)
-    exploit_timeout_s: float = 120.0           # wall-clock budget per finding for the exploit phase
+    exploit_timeout_s: float = 120.0           # wall-clock budget per finding for the exploit phase (from app ready)
+    candidate_hard_timeout_s: float = DEFAULT_CANDIDATE_HARD_TIMEOUT_S  # no plan/AI lane past this, no sink signal
     oracle_wait_s: float = 3.0                 # longest wait for a delayed effect after a request
     concurrency: int = 1                       # applications verified in parallel
     recipes: Optional[RecipeBook] = None       # exploit-recipe book (None = native strategies only)
@@ -100,6 +105,7 @@ class VerifyOptions:
     exploit_ai: Optional[Any] = None           # AI exploit lanes (verify.ai_exploit.ExploitAdvisor; None = off)
     ai_attempt_timeout_s: float = 120.0        # wall-clock budget for the plans of one AI lane
     cancelled: Optional[Callable[[], bool]] = None  # online controller cancellation, never serialized
+    sink_signal: Optional[Callable[[str], None]] = None  # told a finding's id at its first sink signal; not serialized
 
     def __post_init__(self) -> None:
         self.validate()
@@ -113,6 +119,7 @@ class VerifyOptions:
         self.max_attempts = int(_parse_number(self.max_attempts, "max_attempts", integer=True))
         self.concurrency = int(_parse_number(self.concurrency, "concurrency", integer=True))
         self.exploit_timeout_s = float(_parse_number(self.exploit_timeout_s, "exploit_timeout_s"))
+        self.candidate_hard_timeout_s = float(_parse_number(self.candidate_hard_timeout_s, "candidate_hard_timeout_s"))
         self.oracle_wait_s = float(_parse_number(self.oracle_wait_s, "oracle_wait_s"))
         self.clock_slack_s = float(_parse_number(self.clock_slack_s, "clock_slack_s", minimum=-1.0))
         self.ai_attempt_timeout_s = float(_parse_number(self.ai_attempt_timeout_s, "ai_attempt_timeout_s"))
@@ -121,6 +128,8 @@ class VerifyOptions:
             raise VerifyOptionsError("exploit_ai must provide advise() and lane_enabled()")
         if self.cancelled is not None and not callable(self.cancelled):
             raise VerifyOptionsError("cancelled must be callable")
+        if self.sink_signal is not None and not callable(self.sink_signal):
+            raise VerifyOptionsError("sink_signal must be callable")
         if self.seed is not None:
             try:
                 self.seed = int(self.seed)
@@ -157,6 +166,7 @@ class VerifyOptions:
             "runtime": self.runtime,
             "max_attempts": self.max_attempts,
             "exploit_timeout_s": self.exploit_timeout_s,
+            "candidate_hard_timeout_s": self.candidate_hard_timeout_s,
             "oracle_wait_s": self.oracle_wait_s,
             "concurrency": self.concurrency,
             "recipes": self.recipes is not None,
@@ -181,7 +191,8 @@ class VerifyOptions:
         Accepted keys (``None`` means "not given" and falls through to the environment/default):
         every :class:`VerifyOptions` field name, plus the CLI spellings ``verify`` (the ``--verify``
         mode, ``'strict'``/``'lenient'``), ``local`` (``--local`` -> ``runtime='local'``),
-        ``verify_timeout`` (``--verify-timeout`` -> ``exploit_timeout_s``), ``verify_concurrency``
+        ``verify_timeout`` (``--verify-timeout`` -> ``exploit_timeout_s``), ``verify_candidate_hard_timeout``
+        (``--verify-candidate-hard-timeout`` -> ``candidate_hard_timeout_s``), ``verify_concurrency``
         (``--verify-concurrency``), ``no_recipes`` (``--no-recipes`` -> recipes ``None``),
         ``build_timeout`` / ``start_timeout`` / ``request_timeout`` and ``docker_cpus`` /
         ``docker_memory`` / ``pids_limit`` (resource limits).  Unknown keys raise ``TypeError``.
@@ -211,6 +222,8 @@ class VerifyOptions:
         for key, env_name, aliases, kind in (
             ("max_attempts", "PYSPECTOR_VERIFY_MAX_ATTEMPTS", (), "int"),
             ("exploit_timeout_s", "PYSPECTOR_VERIFY_TIMEOUT", ("verify_timeout", "timeout"), "float"),
+            ("candidate_hard_timeout_s", "PYSPECTOR_VERIFY_CANDIDATE_HARD_TIMEOUT",
+             ("verify_candidate_hard_timeout",), "float"),
             ("oracle_wait_s", "PYSPECTOR_VERIFY_ORACLE_WAIT", (), "float"),
             ("concurrency", "PYSPECTOR_VERIFY_CONCURRENCY", ("verify_concurrency",), "int"),
             ("seed", "PYSPECTOR_VERIFY_SEED", (), "int"),
@@ -238,7 +251,7 @@ class VerifyOptions:
             values["clock_slack_s"] = data.pop("clock_slack_s")
         if "ai_attempt_timeout_s" in data:
             values["ai_attempt_timeout_s"] = data.pop("ai_attempt_timeout_s")
-        for key in ("events", "recipes", "exploit_ai", "cancelled"):
+        for key in ("events", "recipes", "exploit_ai", "cancelled", "sink_signal"):
             if key in data:
                 values[key] = data.pop(key)
         if data.pop("no_recipes", False):

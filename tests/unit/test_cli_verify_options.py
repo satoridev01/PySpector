@@ -159,12 +159,21 @@ def test_defaults_are_kept_when_unspecified(project, captured):
     defaults = VerifyOptions()
     assert options.exploit_timeout_s == defaults.exploit_timeout_s and options.max_attempts == defaults.max_attempts
     assert options.limits == defaults.limits and options.allow_incomplete is False
+    assert options.candidate_hard_timeout_s == defaults.candidate_hard_timeout_s == 180.0
+
+
+def test_the_no_sink_signal_limit_reaches_verify_options(project, captured):
+    result = run(["scan", "--verify", "--verify-candidate-hard-timeout", "75", str(project)])
+    assert result.exit_code == 0, result.output
+    assert cfg(captured).verify_options.candidate_hard_timeout_s == 75.0
+    text = " ".join(run(["scan", "--help"]).output.split())
+    assert "--verify-candidate-hard-timeout" in text and "within about a minute" in text
 
 
 @pytest.mark.parametrize("args", [
     ["--verify-timeout", "0"], ["--verify-timeout", "-3"], ["--verify-timeout", "soon"],
     ["--max-attempts", "0"], ["--max-attempts", "1.5"], ["--docker-cpus", "0"], ["--docker-memory", "lots"],
-    ["--docker-memory", "0"], ["--pids-limit", "0"],
+    ["--docker-memory", "0"], ["--pids-limit", "0"], ["--verify-candidate-hard-timeout", "0"],
 ])
 def test_invalid_numbers_are_rejected(project, captured, args):
     result = run(["scan", "--verify", *args, str(project)])
@@ -198,6 +207,7 @@ def test_invalid_environment_value_is_a_usage_error(project, captured, monkeypat
 @pytest.mark.parametrize("args", [
     ["--runtime", "docker"], ["--local"], ["--verify-timeout", "5"], ["--max-attempts", "2"], ["--allow-incomplete"],
     ["--docker-cpus", "1"], ["--docker-memory", "1g"], ["--pids-limit", "10"], ["--events-file", "events.jsonl"],
+    ["--verify-candidate-hard-timeout", "60"],
 ])
 def test_verification_only_options_require_verify(project, captured, args):
     result = run(["scan", *args, str(project)])

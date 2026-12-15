@@ -22,7 +22,7 @@ from pyspector.findings.model import to_plain
 
 OUTCOMES = (
     "verified",
-    "not-reproduced",        # app ran, plans were tried, no causal effect observed
+    "not-reproduced",        # app ran, every plan was tried, no causal effect observed
     "inconclusive",          # infrastructure uncertainty (build/start/health/timeouts) - never a security result
     "skipped",               # not attempted on purpose (budget, filter, no route, needs external service)
     "static-only",           # rule/finding cannot claim runtime exploitation
@@ -482,7 +482,9 @@ class VerificationResult:
     oracle: Optional[OracleEvidence] = None
     reproduction: Optional[Reproduction] = None
     recipes: List[RecipeAttribution] = field(default_factory=list)
-    timing: Dict[str, float] = field(default_factory=dict)   # build_s, start_s, exploit_s, total_s
+    #: build_s, start_s, exploit_s, total_s, and what the exploit clock saw (``verify.budget``): signal_s, extended_s,
+    #: cut_s, in seconds after the app was ready
+    timing: Dict[str, float] = field(default_factory=dict)
     ai: Dict[str, Any] = field(default_factory=dict)          # AI exploit lanes asked (models, hints, notes)
     #: how the proof reads for a person (``verify.presentation``): the payload in words, the observed effect, the
     #: negative control, a harmless demonstration and the app's documented usage; never part of the verdict

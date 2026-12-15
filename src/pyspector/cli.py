@@ -578,7 +578,7 @@ _VERIFY_ONLY_OPTIONS = (
     ("events_file", "--events-file"), ("docker_cpus", "--docker-cpus"),
     ("docker_memory", "--docker-memory"), ("pids_limit", "--pids-limit"),
     ("ai_exploit", "--ai-exploit"), ("ai_model", "--ai-model"), ("ai_rescue_model", "--ai-rescue-model"),
-    ("ai_fix", "--ai-fix"),
+    ("ai_fix", "--ai-fix"), ("verify_candidate_hard_timeout", "--verify-candidate-hard-timeout"),
 )
 #: Exit code when the verification infrastructure itself failed (the report is still emitted).
 EXIT_VERIFY_INFRASTRUCTURE = 3
@@ -659,7 +659,7 @@ def _build_verify_config(
     corpus_dir: Optional[Path], allow_incomplete: bool, events_file: Optional[Path],
     docker_cpus: Optional[float], docker_memory: Optional[int], pids_limit: Optional[int],
     ai_exploit: bool = False, ai_model: Optional[str] = None, ai_rescue_model: Optional[str] = None,
-    ai_fix: bool = False, fail_on: Optional[str] = None,
+    ai_fix: bool = False, fail_on: Optional[str] = None, verify_candidate_hard_timeout: Optional[float] = None,
 ) -> _VerifyConfig:
     """Validate the option combination and build the verification options (raises ``click.UsageError``)."""
     if fix and not verify_mode:
@@ -678,6 +678,7 @@ def _build_verify_config(
             "events_file": events_file, "docker_cpus": docker_cpus, "docker_memory": docker_memory,
             "pids_limit": pids_limit, "ai_exploit": ai_exploit or None, "ai_model": ai_model,
             "ai_rescue_model": ai_rescue_model, "ai_fix": ai_fix or None,
+            "verify_candidate_hard_timeout": verify_candidate_hard_timeout,
         }
         for key, flag in _VERIFY_ONLY_OPTIONS:
             if given.get(key) is not None:
@@ -710,6 +711,7 @@ def _build_verify_config(
     try:
         options = VerifyOptions.from_cli(
             mode=verify_mode, runtime=("local" if local else runtime), verify_timeout=verify_timeout,
+            verify_candidate_hard_timeout=verify_candidate_hard_timeout,
             max_attempts=max_attempts, allow_incomplete=True if allow_incomplete else None,
             docker_cpus=docker_cpus, docker_memory=docker_memory, pids_limit=pids_limit,
             exploit_ai=advisor,
@@ -793,7 +795,15 @@ def _build_verify_config(
 @click.option('--local', 'local', is_flag=True, default=False,
               help="Alias for --runtime local (needs PYSPECTOR_DISPOSABLE=1 or a container).")
 @click.option('--verify-timeout', 'verify_timeout', type=click.FloatRange(min=0, min_open=True), default=None,
-              metavar='SECONDS', help="Wall-clock budget of the exploit phase per finding (default 120).")
+              metavar='SECONDS', help="Wall-clock budget of the exploit phase per finding, from when its app is "
+                                      "ready (default 120). The first attempt that reaches the planned sink without "
+                                      "completing the proof extends it once, to twice this after that attempt.")
+@click.option('--verify-candidate-hard-timeout', 'verify_candidate_hard_timeout',
+              type=click.FloatRange(min=0, min_open=True), default=None, metavar='SECONDS',
+              help="Ceiling for a finding whose attempts never reached the planned sink: no exploit plan or AI lane "
+                   "starts later than this after its app is ready (default 180; every verified exploit reached its "
+                   "sink within about a minute). A finding stopped by a time budget is reported skipped, not "
+                   "not-reproduced.")
 @click.option('--max-attempts', 'max_attempts', type=click.IntRange(min=1), default=None,
               help="Exploit plans tried per finding (recipe-guided and native; default 4).")
 @click.option('--recipes/--no-recipes', 'use_recipes', default=True,
@@ -855,6 +865,7 @@ def run_scan_command(
     runtime:          Optional[str],
     local:            bool,
     verify_timeout:   Optional[float],
+    verify_candidate_hard_timeout: Optional[float],
     max_attempts:     Optional[int],
     use_recipes:      bool,
     corpus_dir:       Optional[Path],
@@ -875,6 +886,7 @@ def run_scan_command(
         verify_mode.lower() if verify_mode else None, fix, runtime, local, verify_timeout, max_attempts,
         use_recipes, corpus_dir, allow_incomplete, events_file, docker_cpus, docker_memory, pids_limit,
         ai_exploit, ai_model, ai_rescue_model, ai_fix, fail_on=fail_on,
+        verify_candidate_hard_timeout=verify_candidate_hard_timeout,
     )
     # with --fail-on, 1 means findings only: a repository that cannot be cloned is not a security result either
     clone_failed = EXIT_INCOMPLETE if fail_on else 1
