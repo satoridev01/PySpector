@@ -22,14 +22,25 @@ DEGRADED_MIN_TIMEOUTS = 5
 DEGRADED_TIMEOUT_SHARE = 0.10
 #: A clone that timed out while the network is degraded is retried after this wait, its attempt not spent.
 NETWORK_RETRY_S = 900.0
+#: While the network is degraded a clone gets this long instead of the clone phase's own timeout.  On a degraded link
+#: each clone received 40 to 60 KB/s: the repositories being cloned held 2 to 5 MB when their 120 seconds ran out, a
+#: timed-out clone keeps nothing of what it received, and its retry starts again from zero.  At that rate this is
+#: enough for a shallow clone of the largest repository an online run takes (``--max-size-kb``, 30 MB by default).
+DEGRADED_CLONE_TIMEOUT_S = 600.0
+#: The job phase of a clone given :data:`DEGRADED_CLONE_TIMEOUT_S` (the controller does not count it against the
+#: repository's own time, as it does not count the wait for disk).
+SLOW_CLONE_PHASE = "clone (slow network)"
 
 
 class CloneHealth:
     """The clones of a pass that ended recently, and whether they say the network is degraded (see the module).
 
     ``record`` takes every network clone that ended, successful or timed out (other clone failures, such as a
-    repository that no longer exists, are left out: the network answered them).  Each change of the verdict is
-    reported once through ``on_change``.  Thread-safe: every job of the pass shares one."""
+    repository that no longer exists, are left out: the network answered them).  A clone that succeeded only because
+    the degraded network gave it more time counts as timed out: under the clone phase's own timeout it would have
+    run out, so the verdict holds while the link is slow instead of flipping back as soon as longer clones succeed.
+    Each change of the verdict is reported once through ``on_change``.  Thread-safe: every job of the pass shares
+    one."""
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic, window_s: float = CLONE_WINDOW_S,
                  min_timeouts: int = DEGRADED_MIN_TIMEOUTS, share: float = DEGRADED_TIMEOUT_SHARE,

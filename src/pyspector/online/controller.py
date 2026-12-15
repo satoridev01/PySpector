@@ -83,7 +83,7 @@ from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
 from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
-from pyspector.online.network_health import CloneHealth
+from pyspector.online.network_health import SLOW_CLONE_PHASE, CloneHealth
 from pyspector.online.governor import (DISK_WAIT_PHASE, DiskFloor, Governor, UsageReader, VerificationControl,
                                        buildkit_cache_usage, governed_ceiling)
 from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan, docker_root_dir, free_disk_gib
@@ -1092,8 +1092,9 @@ class OnlineController:
                 if not thread.is_alive():
                     break
                 now = self.clock()
-                if ctx.phase == DISK_WAIT_PHASE:
-                    waited += now - last            # held by the free-disk floor: not the repository's time
+                if ctx.phase in (DISK_WAIT_PHASE, SLOW_CLONE_PHASE):
+                    waited += now - last            # held by the free-disk floor or a slow network: not the
+                                                    # repository's time
                 last = now
                 self._poll_stop(run_dir, budget, events)
                 if row.id in self._lost:

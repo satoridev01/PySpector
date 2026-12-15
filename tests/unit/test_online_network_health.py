@@ -1,6 +1,8 @@
 """The clones' verdict on the network of an online run: a clone that times out while a good share of the pass's clones
 time out too is retried later without spending the repository's attempt; the queue reopens the repositories such
 clones failed; the summary and the dashboard say what happened.  Fakes only: no network, no git."""
+import time
+
 import pytest
 
 from pyspector.online import network_health as NH
@@ -107,12 +109,61 @@ def test_other_clone_failures_leave_the_verdict_alone_and_a_successful_clone_cou
     ctx = make_ctx(plain, clone=missing)
     ctx.clone_health, _ = health()
     assert process_repo(row(), ctx).retry_after_s == 0.0 and ctx.clone_health.clones == 0
-    def stop_after_the_clone(root, **kw):
-        raise RuntimeError("the scan is not what this test is about")
     ctx = make_ctx(plain, clone=make_clone(), scan=stop_after_the_clone)
     ctx.clone_health, _ = health()
     assert process_repo(row(), ctx).outcome == "failed"
     assert (ctx.clone_health.clones, ctx.clone_health.timeouts) == (1, 0)
+
+
+def recording_clone(seen, ctx_box, delay=0.0):
+    """A clone that succeeds after ``delay`` seconds and records its timeout and the job's phase."""
+    def clone(url, dest, **kw):
+        seen.append({"timeout": kw.get("timeout"), "phase": ctx_box[0].phase})
+        time.sleep(delay)
+        return make_clone()(url, dest, **kw)
+    return clone
+
+
+def stop_after_the_clone(root, **kw):
+    raise RuntimeError("the scan is not what this test is about")
+
+
+def test_a_degraded_network_gives_the_clone_more_time_and_a_slow_success_keeps_the_verdict(plain):
+    seen, box = [], [None]
+    ctx = make_ctx(plain, clone=recording_clone(seen, box, delay=0.05), scan=stop_after_the_clone)
+    box[0] = ctx
+    ctx.plan.phase_timeouts["clone"] = 0.01                   # the clone phase's own time: less than the clone takes
+    ctx.clone_health, _ = health()
+    for _ in range(5):
+        ctx.clone_health.record(timed_out=True)
+    process_repo(row(), ctx)
+    assert seen == [{"timeout": NH.DEGRADED_CLONE_TIMEOUT_S, "phase": NH.SLOW_CLONE_PHASE}]
+    # it succeeded only with the longer time: under its own it would have run out, so it says "slow" again
+    assert (ctx.clone_health.clones, ctx.clone_health.timeouts) == (6, 6) and ctx.clone_health.degraded()
+
+
+def test_a_healthy_network_keeps_the_clone_phase_timeout(plain):
+    seen, box = [], [None]
+    ctx = make_ctx(plain, clone=recording_clone(seen, box), scan=stop_after_the_clone)
+    box[0] = ctx
+    ctx.clone_health, _ = health()
+    process_repo(row(), ctx)
+    assert seen == [{"timeout": float(ctx.plan.phase_timeouts["clone"]), "phase": "clone"}]
+    assert (ctx.clone_health.clones, ctx.clone_health.timeouts) == (1, 0)
+
+
+def test_a_slow_clone_does_not_count_against_the_repository_time(plain):
+    repos = make_repos(plain, 1)
+
+    def fn(r, ctx):
+        ctx.phase = NH.SLOW_CLONE_PHASE
+        time.sleep(0.8)                                   # past the job's own 0.4 seconds
+        ctx.phase = "scan"
+        return done(r)
+    summary = controller(options(plain, repos, concurrency=1, repo_timeout_s=0.4), Job(fn)).run()
+    assert summary.metrics.repos_processed == 1
+    ends = [e for e in events_of(plain) if e["event"] == "repo.end"]
+    assert [e["outcome"] for e in ends] == ["done"]
 
 
 # ---- the queue --------------------------------------------------------------------------------------------------------

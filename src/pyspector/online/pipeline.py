@@ -63,7 +63,7 @@ from pyspector.evolve.stats import OutcomeEvent, StatsStore, independent_shape_c
 from pyspector.online.delivery import AccountRefusal
 from pyspector.online.github import CloneError, clone_repo
 from pyspector.online.governor import DEFAULT_MIN_FREE_GIB, DISK_WAIT_PHASE
-from pyspector.online.network_health import NETWORK_RETRY_S
+from pyspector.online.network_health import DEGRADED_CLONE_TIMEOUT_S, NETWORK_RETRY_S, SLOW_CLONE_PHASE
 from pyspector.online.report import RepoResult, is_startup_reason, read_repo_result, reason_code, write_repo_result
 from pyspector.online.resources import (Budget, DockerLimits, JobSlots, ResourcePlan, parse_memory, plan_resources)
 from pyspector.online.state import RunDir, atomic_write_json, read_json
@@ -1400,13 +1400,19 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             return result
         # ---- clone --------------------------------------------------------------------------
         _wait_for_disk(ctx, check)
+        clone_timeout = float(ctx.plan.phase_timeouts.get("clone", DEFAULT_CLONE_TIMEOUT))
+        slow_network = ctx.clone_health is not None and ctx.clone_health.degraded()
         t0 = time.monotonic()
         try:
-            ctx.phase = "clone"
-            with rlog.phase("clone"):
+            # a degraded network gives the clone more time: what a timed-out clone received is lost, and its retry
+            # starts again from zero
+            ctx.phase = SLOW_CLONE_PHASE if slow_network else "clone"
+            with rlog.phase("clone") as extra:
+                extra["slow_network"] = slow_network
                 cloned = ctx.clone(
                     str(repo.url), checkout, revision=(getattr(repo, "revision", "") or None),
-                    timeout=ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("clone", DEFAULT_CLONE_TIMEOUT)),
+                    timeout=ctx.budget.phase_timeout(max(clone_timeout, DEGRADED_CLONE_TIMEOUT_S) if slow_network
+                                                     else clone_timeout),
                     max_size_kb=opts.max_size_kb, size_kb=getattr(repo, "size_kb", None), allow_local=opts.local_only,
                     runner=ctx.runner)
         except CloneError as err:
@@ -1419,7 +1425,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 ctx.clone_health.note_deferred()
             return result
         if ctx.clone_health is not None:
-            ctx.clone_health.record(timed_out=False)
+            # a clone that needed more than the clone phase's own time would have run out of it
+            ctx.clone_health.record(timed_out=time.monotonic() - t0 > clone_timeout)
         result.timings["clone_s"] = round(time.monotonic() - t0, 4)
         result.revision = str(getattr(cloned, "sha", "") or "")
         check()
