@@ -1007,8 +1007,14 @@ class OnlineController:
 
         thread = threading.Thread(target=target, name="online-job", daemon=True)
         thread.start()
-        deadline = job.started + repo_timeout
+        normal, extended = opts.verify_budgets(plan)
+        waited = 0.0
         last = job.started
+
+        def timeout() -> float:
+            # a finding that reached its sink gives the verification phase its extended budget: the job's too
+            return repo_timeout + (extended - normal if ctx.verify_extended.is_set() else 0)
+
         try:
             while thread.is_alive():
                 thread.join(0.05)
@@ -1016,20 +1022,20 @@ class OnlineController:
                     break
                 now = self.clock()
                 if ctx.phase == DISK_WAIT_PHASE:
-                    deadline += now - last          # held by the free-disk floor: not the repository's time
+                    waited += now - last            # held by the free-disk floor: not the repository's time
                 last = now
                 self._poll_stop(run_dir, budget, events)
                 if row.id in self._lost:
                     job.reason = "lease lost"
                 elif self._hard_deadline_passed(budget, drain_s):
                     job.reason = "hard stop"
-                elif self.clock() >= deadline:
+                elif self.clock() >= job.started + waited + timeout():
                     job.reason = "timeout"
                 if job.reason:
                     ctx.cancel.set()
                     thread.join(JOB_GRACE_S)
                     break
-            result = self._result_of(row, job, box, thread, repo_timeout)
+            result = self._result_of(row, job, box, thread, timeout())
             if job.reason or "error" in box or not isinstance(box.get("result"), RepoResult):
                 self._persist_result(run_dir, row, result)        # the job could not write its own result.json
             self._dispose(queue, row, owner, result, events)

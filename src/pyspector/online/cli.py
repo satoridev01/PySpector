@@ -101,6 +101,15 @@ def _echo_err(message: str) -> None:
                    "(default 15).")
 @click.option("--verify-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
               help="Wall-clock budget of the verification phase of one repository (default 900).")
+@click.option("--verify-extended-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
+              help="Budget of the verification phase of a repository once an attempt of one of its findings reached "
+                   "the planned sink (default 1800; at least --verify-timeout).  A route that merely answers extends "
+                   "nothing.")
+@click.option("--verify-candidate-hard-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
+              help="Ceiling for a finding whose attempts never reached the planned sink: no exploit plan or AI lane "
+                   "starts later than this after its app is ready (default 180; every verified exploit reached its "
+                   "sink within about a minute).  A finding stopped by a time budget is reported skipped, not "
+                   "not-reproduced.")
 @click.option("--fix-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
               help="Wall-clock budget of the fix phase of one repository (default 1200).")
 @click.option("--build-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
@@ -273,7 +282,9 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         concurrency=params.get("concurrency"), utilization=params["utilization"], docker_cpus=params.get("docker_cpus"),
         docker_memory=params.get("docker_memory"), pids_limit=params.get("pids_limit"),
         run_minutes=params.get("run_minutes"), drain_minutes=params.get("run_drain_minutes"),
-        verify_timeout=params.get("verify_timeout"), fix_timeout=params.get("fix_timeout"),
+        verify_timeout=params.get("verify_timeout"), verify_extended_timeout=params.get("verify_extended_timeout"),
+        verify_candidate_hard_timeout=params.get("verify_candidate_hard_timeout"),
+        fix_timeout=params.get("fix_timeout"),
         build_timeout=params.get("build_timeout"), clone_timeout=params.get("clone_timeout"),
         max_attempts=params.get("max_attempts"), repo_attempts=params["repo_attempts"],
         min_free_gb=params["min_free_gb"], network_ceiling_mbps=params.get("network_ceiling_mbps"),

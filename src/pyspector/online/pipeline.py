@@ -118,6 +118,8 @@ class OnlineOptions:
     run_minutes: Optional[float] = None
     drain_minutes: Optional[float] = None
     verify_timeout: Optional[int] = None        # seconds for the verification phase of one repository
+    verify_extended_timeout: Optional[int] = None   # ... once one of its findings reached its sink (default 1800)
+    verify_candidate_hard_timeout: Optional[int] = None  # seconds a finding may try plans with no sink signal (180)
     fix_timeout: Optional[int] = None           # seconds for the fix phase of one repository
     build_timeout: Optional[int] = None         # seconds for one sandbox image build
     clone_timeout: Optional[int] = None
@@ -199,11 +201,14 @@ class OnlineOptions:
                                      "lane)")
         if not 0 < self.utilization <= 1:
             raise OnlineOptionsError("--utilization must be in (0, 1]")
-        for name in ("run_minutes", "verify_timeout", "fix_timeout", "build_timeout", "clone_timeout", "max_attempts",
-                     "docker_cpus", "pids_limit"):
+        for name in ("run_minutes", "verify_timeout", "verify_extended_timeout", "verify_candidate_hard_timeout",
+                     "fix_timeout", "build_timeout", "clone_timeout", "max_attempts", "docker_cpus", "pids_limit"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise OnlineOptionsError("--%s must be positive" % name.replace("_", "-"))
+        if self.verify_extended_timeout is not None and self.verify_timeout is not None \
+                and self.verify_extended_timeout < self.verify_timeout:
+            raise OnlineOptionsError("--verify-extended-timeout must be at least --verify-timeout")
         if self.drain_minutes is not None and self.drain_minutes < 0:
             raise OnlineOptionsError("--run-drain-minutes must be >= 0")
         if self.repo_attempts < 1:
@@ -346,10 +351,19 @@ class OnlineOptions:
 
     def phase_timeouts(self) -> Dict[str, int]:
         out: Dict[str, int] = {}
-        for key, value in (("verify", self.verify_timeout), ("fix", self.fix_timeout), ("clone", self.clone_timeout)):
+        for key, value in (("verify", self.verify_timeout), ("verify_extended", self.verify_extended_timeout),
+                           ("fix", self.fix_timeout), ("clone", self.clone_timeout)):
             if value:
                 out[key] = int(value)
         return out
+
+    @staticmethod
+    def verify_budgets(plan: ResourcePlan) -> Tuple[int, int]:
+        """``(normal, extended)`` seconds of a repository's verification phase: the extended budget applies once one
+        of its findings reached its sink, and is never shorter than the normal one."""
+        t = plan.phase_timeouts
+        normal = int(t.get("verify", 900))
+        return normal, max(normal, int(t.get("verify_extended", 1800)))
 
     def lanes(self, concurrency: int) -> Tuple[int, int]:
         """``(ai, deterministic)`` workers for ``concurrency`` slots, as JSSpector sizes them: the AI lane (the
@@ -382,7 +396,8 @@ class OnlineOptions:
             raise OnlineOptionsError(str(exc))
 
     def repo_timeout(self, plan: ResourcePlan) -> float:
-        """Hard wall-clock cap of one repository job: every phase timeout plus a build and a slack allowance."""
+        """Hard wall-clock cap of one repository job: every phase timeout plus a build and a slack allowance (the
+        controller adds what the extended verification budget adds, once a finding of the job reached its sink)."""
         if self.repo_timeout_s:
             return float(self.repo_timeout_s)
         t = plan.phase_timeouts
@@ -1101,6 +1116,8 @@ class RepoContext:
     source_trees: Optional[Dict[str, str]] = None   # exact Python/manifests seen in this pass -> first repository
     source_trees_lock: Optional[threading.Lock] = None
     reported: Optional[Any] = None         # online.satori.ReportedRepositories: not analyzed again
+    verify_extended: threading.Event = field(default_factory=threading.Event)  # a finding reached its sink: the
+                                           # verification phase (and the job's deadline) get the extended budget
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
@@ -1128,6 +1145,7 @@ def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: 
     try:
         return VerifyOptions.from_cli(
             mode="strict", runtime=options.runtime, max_attempts=options.max_attempts,
+            verify_candidate_hard_timeout=options.verify_candidate_hard_timeout,
             docker_cpus=plan.limits.cpus, docker_memory=max(1, plan.limits.memory_bytes // (1024 * 1024)),
             pids_limit=plan.limits.pids, build_timeout=options.build_timeout,
             start_timeout=plan.phase_timeouts.get("startup"), use_candidate_recipes=bool(options.include_candidates),
@@ -1197,6 +1215,26 @@ def _short(text: Any, limit: int = 300) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
 
 
+def _budget_decisions(pr: Any) -> Dict[str, int]:
+    """What the time budgets decided in one verification (``verify.budget``), for the dashboard: the findings whose
+    deadline their first sink signal extended (``extended``) and how many of those were verified
+    (``extended-verified``), the findings a budget stopped before their plans were all tried, with no sink signal
+    (``cut-no-signal``) or after one (``cut-after-signal``), and ``repository-extended`` when a finding's sink signal
+    gave the verification phase its extended budget."""
+    counts: Counter = Counter()
+    for v in pr.verification.values():
+        timing = v.timing or {}
+        if "extended_s" in timing:
+            counts["extended"] += 1
+            counts["extended-verified"] += int(v.outcome == "verified")
+        if "cut_s" in timing:
+            signal = timing.get("signal_s")
+            counts["cut-after-signal" if signal is not None and signal <= timing["cut_s"] else "cut-no-signal"] += 1
+    if (pr.meta.get("verify_budget") or {}).get("extended"):
+        counts["repository-extended"] += 1
+    return {k: n for k, n in sorted(counts.items()) if n}
+
+
 def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_started_offset: float = 0.0) -> None:
     """Fill the counters/histograms/timings of ``result`` from a :class:`~pyspector.verify.pipeline.PipelineResult`.
 
@@ -1208,6 +1246,7 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
     result.startup_failures = 0
     result.attempts_sink_reached = 0
     result.attempts_canary_at_sink = 0
+    result.budget_decisions = {}
     result.time_to_proof_s = []
     result.time_to_fix_s = []
     result.docker_s = 0.0
@@ -1242,6 +1281,7 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
     result.verification_outcomes = dict(sorted(outcomes.items()))
     result.attempt_statuses = dict(sorted(statuses.items()))
     result.inconclusive_reasons = dict(sorted(reasons.items()))
+    result.budget_decisions = _budget_decisions(pr)
     result.verified = outcomes.get("verified", 0)
     fix_outcomes: Counter = Counter()
     failed_steps: Counter = Counter()
@@ -1572,13 +1612,20 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
     vlog = EventLog(repo_dir / "pipeline-events.jsonl", component="pyspector.verify")
     try:
         book = build_recipe_book(opts, ctx.evolution, ctx.evolver.store if ctx.evolver is not None else None)
-        verify_budget = ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("verify", 900))
+        normal, extended = opts.verify_budgets(ctx.plan)
+        verify_budget = ctx.budget.phase_timeout(normal)
         fix_budget = ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("fix", 1200))
+
+        def sink_signal(_finding_id: str) -> None:
+            ctx.verify_extended.set()      # the controller's deadline of this job grows with the extended budget
+
         popts = PipelineOptions(
             verify=True, fix=opts.fix,
-            verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane).with_(cancelled=ctx.cancelled),
+            verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane).with_(
+                cancelled=ctx.cancelled, sink_signal=sink_signal),
             use_recipes=opts.recipes, corpus_dir=str(ctx.evolution.write_dir or ctx.evolution.read_dir or "") or None,
-            recipes=book, events=vlog, verify_budget_s=verify_budget, fix_budget_s=fix_budget,
+            recipes=book, events=vlog, verify_budget_s=verify_budget,
+            verify_extended_budget_s=ctx.budget.phase_timeout(extended), fix_budget_s=fix_budget,
             tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai(),
             skip_families=frozenset() if opts.verify_all_families else LOW_VALUE_FAMILIES)
         runner = ctx.pipeline or run_pipeline

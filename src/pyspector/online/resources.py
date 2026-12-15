@@ -32,7 +32,8 @@ DEFAULT_DRAIN_MINUTES = 15
 DEFAULT_MAX_CONCURRENCY = 16
 RESERVED_MEMORY_GIB = 1.0
 
-#: Per-phase wall-clock timeouts (seconds), option names mirror the CLI (``--clone-timeout`` ...).
+#: Per-phase wall-clock timeouts (seconds), option names mirror the CLI (``--clone-timeout`` ...).  ``verify_extended``
+#: replaces ``verify`` once a finding of the repository reached its sink (``--verify-extended-timeout``).
 DEFAULT_PHASE_TIMEOUTS: Dict[str, int] = {
     "clone": 120, "scan": 600, "startup": 180, "verify": 900, "verify_extended": 1800, "fix": 1200,
 }

@@ -12,7 +12,8 @@ Flow
     2. Verification (``options.verify``): findings whose classification is not ``causal`` get that
        classification as their outcome (with the catalog reason) and **never touch a sandbox**; the
        causal ones go to the engine (optionally in batches so ``verify_budget_s`` can be enforced
-       between engine calls).  A runtime that cannot be provided (local runtime outside a disposable
+       between engine calls; the first finding that reaches its sink extends it once to
+       ``verify_extended_budget_s``).  A runtime that cannot be provided (local runtime outside a disposable
        environment, Docker unreachable) is detected up front: every causal finding becomes
        ``inconclusive`` with the explanation and :attr:`PipelineResult.infrastructure_errors` records it.
     3. Fixing (``options.fix``): for each finding whose verification is *really* verified
@@ -46,6 +47,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +83,7 @@ class PipelineOptions:
     events_file: Optional[str] = None
     progress: Optional[bool] = None             # None: PYSPECTOR_VERIFY_PROGRESS=1
     verify_budget_s: Optional[float] = None     # wall-clock budget of the whole verification phase
+    verify_extended_budget_s: Optional[float] = None  # ... once an attempt reached its sink (None: no extension)
     skip_families: FrozenSet[str] = frozenset()  # causal families recorded but not exploited (online throughput)
     verify_batch_size: int = 25                 # causal findings per engine call when a budget is set
     fix_budget_s: Optional[float] = None        # wall-clock budget of the whole fix phase
@@ -99,7 +102,7 @@ class PipelineOptions:
             raise ValueError("fixing requires verification (fix=True needs verify=True)")
         if self.verify_batch_size < 1:
             raise ValueError("verify_batch_size must be >= 1")
-        for name in ("verify_budget_s", "fix_budget_s"):
+        for name in ("verify_budget_s", "verify_extended_budget_s", "fix_budget_s"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError("%s must be > 0" % name)
@@ -124,6 +127,38 @@ class PipelineResult:
 # --------------------------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------------------------
+
+class _PhaseBudget:
+    """The verification phase's wall-clock budget: ``budget_s`` from ``started``, extended once to ``extended_s`` when
+    a finding first reaches its sink (JSSpector's repository budget after sink or canary evidence; a route that merely
+    answers extends nothing).  Without ``budget_s`` the phase is unbounded."""
+
+    def __init__(self, started: float, budget_s: Optional[float], extended_s: Optional[float] = None) -> None:
+        self.started = started
+        self.budget_s = budget_s
+        self.extended_s = extended_s if budget_s and extended_s and extended_s > budget_s else None
+        self.extended = False
+        self._lock = threading.Lock()         # the apps of one phase may be verified on several threads
+
+    @property
+    def total_s(self) -> Optional[float]:
+        return self.extended_s if self.extended else self.budget_s
+
+    def deadline(self) -> Optional[float]:
+        return None if not self.total_s else self.started + float(self.total_s)
+
+    def expired(self) -> bool:
+        deadline = self.deadline()
+        return deadline is not None and time.monotonic() >= deadline
+
+    def extend(self) -> bool:
+        """Grant the extended budget (once); True when it was granted now."""
+        with self._lock:
+            if self.extended_s is None or self.extended:
+                return False
+            self.extended = True
+            return True
+
 
 def scan_root_of(scan_path: "str | Path") -> Path:
     """The directory finding paths are relative to: the scan path, or its parent for a single file."""
@@ -542,26 +577,38 @@ def _run(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOption
 
     if options.verify:
         t0 = time.monotonic()
-        verify_deadline = (t0 + options.verify_budget_s) if options.verify_budget_s else None
+        phase = _PhaseBudget(t0, options.verify_budget_s, options.verify_extended_budget_s)
         base_cancelled = vopts.cancelled
+        base_signal = vopts.sink_signal
         verify_active = [True]
 
         def verify_cancelled() -> bool:
             if base_cancelled is not None and base_cancelled():
                 return True
-            return bool(verify_active[0] and verify_deadline is not None and time.monotonic() >= verify_deadline)
+            return bool(verify_active[0] and phase.expired())
 
-        verify_vopts = vopts.with_(cancelled=verify_cancelled)
+        def sink_signal(finding_id: str) -> None:
+            # a finding reached its sink: the repository is worth the extended budget (once)
+            if verify_active[0] and phase.extend():
+                events.emit("pipeline.verify.budget_extended", finding=finding_id, budget_s=phase.budget_s,
+                            extended_s=phase.extended_s, elapsed_s=round(time.monotonic() - t0, 3))
+            if base_signal is not None:
+                base_signal(finding_id)
+
+        verify_vopts = vopts.with_(cancelled=verify_cancelled, sink_signal=sink_signal)
         if options.janitor is not None:
             options.janitor(verify_vopts)
         elif options.engine_factory is None:
             sweep_stale_resources(verify_vopts, events)
         engine = _make_engine(options, root, verify_vopts, book, events)
         try:
-            _verify_phase(result, options, verify_vopts, engine, events, verify_deadline, base_cancelled)
+            _verify_phase(result, options, verify_vopts, engine, events, phase, base_cancelled)
         finally:
             verify_active[0] = False
         meta["timing"]["verify_s"] = round(time.monotonic() - t0, 6)
+        if phase.budget_s:
+            meta["verify_budget"] = {"budget_s": phase.budget_s, "extended_s": phase.extended_s,
+                                     "extended": phase.extended}
         used = sorted({r.runtime for r in result.verification.values() if r.runtime})
         meta["runtimes_used"] = used
         if len(used) == 1:
@@ -592,7 +639,7 @@ def _infra_error(result: PipelineResult, message: str, events: EventLog) -> None
 
 
 def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
-                  events: EventLog, deadline: Optional[float],
+                  events: EventLog, phase: _PhaseBudget,
                   base_cancelled: Optional[Callable[[], bool]]) -> None:
     from pyspector.verify.sandbox.base import StartError, VerificationCancelled
 
@@ -643,21 +690,20 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
         fail_all("runtime check failed: %s" % exc, "verification runtime check failed: %s: %s" % (type(exc).__name__, exc))
         return
 
-    batch_size = options.verify_batch_size if deadline is not None else max(len(causal), 1)
+    batch_size = options.verify_batch_size if phase.budget_s else max(len(causal), 1)
     pool = getattr(engine, "instrument_pool", None)
     if pool is not None and len(causal) > batch_size:
         # every batch instruments the sinks of all the findings: each app's image is built once, not once per batch
         try:
             pool(causal)
         except VerificationCancelled:
-            if (base_cancelled is not None and base_cancelled()) or deadline is None \
-                    or time.monotonic() < deadline:
+            if (base_cancelled is not None and base_cancelled()) or not phase.expired():
                 raise
             for descriptor in causal:
                 result.verification.setdefault(descriptor.finding_id, VerificationResult(
                     finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
                     reason="the verification phase budget (%gs) was exhausted before this finding was completed"
-                           % options.verify_budget_s))
+                           % phase.total_s))
             return
 
     def exhaust(from_index: int) -> None:
@@ -665,12 +711,13 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
             result.verification.setdefault(descriptor.finding_id, VerificationResult(
                 finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
                 reason="the verification phase budget (%gs) was exhausted before this finding was completed"
-                       % options.verify_budget_s))
-        events.emit("pipeline.verify.budget_exhausted", remaining=len(causal) - from_index)
+                       % phase.total_s))
+        events.emit("pipeline.verify.budget_exhausted", remaining=len(causal) - from_index, budget_s=phase.total_s,
+                    extended=phase.extended)
 
     for start in range(0, len(causal), batch_size):
         batch = causal[start:start + batch_size]
-        if deadline is not None and time.monotonic() >= deadline:
+        if phase.expired():
             exhaust(start)
             break
         try:
@@ -678,7 +725,7 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
         except VerificationCancelled:
             if base_cancelled is not None and base_cancelled():
                 raise
-            if deadline is None or time.monotonic() < deadline:
+            if not phase.expired():
                 raise
             exhaust(start)
             break

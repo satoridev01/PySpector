@@ -60,7 +60,9 @@ HELP = """[b]Keys[/b]
 [b]Panels[/b]
   Lanes        repositories, causal findings, verified and fixed issues and Docker minutes per lane
                (ai: the Sonnet/Opus exploit lanes; deterministic: native plans and recipes only)
-  Improve      why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck:
+  Improve      why findings ended inconclusive, what the time budgets decided (findings a sink signal gave
+               more time, findings stopped before all their plans ran), Docker minutes per verified issue,
+               and the bottleneck:
                verification = every slot busy with work queued (more slots help); discovery = GitHub
                search; draining = nothing left to start
                machine = CPU, memory (the Docker VM's when there is one), I/O stalls, downloads, free disk
@@ -110,6 +112,7 @@ class DashboardState:
     attempt_statuses: Counter = field(default_factory=Counter)   # not-reproduced attempts by HTTP status
     sink_reached: int = 0
     canary_at_sink: int = 0
+    budget_decisions: Counter = field(default_factory=Counter)   # what the time budgets decided (verify.budget)
     synced: int = 0
     slots: Dict[str, int] = field(default_factory=dict)
     verification_slots: Dict[str, int] = field(default_factory=dict)
@@ -154,6 +157,7 @@ class DashboardState:
         self.attempt_statuses.clear()
         self.sink_reached = 0
         self.canary_at_sink = 0
+        self.budget_decisions.clear()
         self.synced = 0
         self.slots.clear()
         self.verification_slots.clear()
@@ -289,7 +293,7 @@ class DashboardState:
         self.sink_reached += int(event.get("attempts_sink_reached") or 0)
         self.canary_at_sink += int(event.get("attempts_canary_at_sink") or 0)
         for name, target in (("recipes_consulted", self.recipes_consulted), ("recipe_wins", self.recipe_wins),
-                             ("evolution", self.learned)):
+                             ("evolution", self.learned), ("budget_decisions", self.budget_decisions)):
             for key, n in (event.get(name) or {}).items():
                 if isinstance(n, (int, float)):
                     target[str(key)] += int(n)
@@ -398,6 +402,9 @@ class DashboardState:
             top = ", ".join("%s ×%d" % (k, n) for k, n in self.attempt_statuses.most_common(5))
             lines.append("not reproduced: %d attempts (%s); sink reached %d, with the payload %d"
                          % (total, top, self.sink_reached, self.canary_at_sink))
+        budgets = self.budget_line()
+        if budgets:
+            lines.append(budgets)
         docker_min = t.docker_s / 60.0
         if t.verified:
             lines.append("Docker: %.0f min, %.1f min per verified issue" % (docker_min, docker_min / t.verified))
@@ -445,6 +452,17 @@ class DashboardState:
         if v.get("in_use") is not None:
             busy = " · %s busy, %s waiting" % (v.get("in_use"), v.get("waiting") or 0)
         return "verification slots: %s of %s%s%s" % (v.get("limit"), v.get("size"), " (%s)" % why if why else "", busy)
+
+    def budget_line(self) -> str:
+        """``time budgets: findings extended by a sink signal 3 (1 verified), stopped with no sink signal 5, stopped
+        after one 1; repositories on the extended budget 2`` ('' while the budgets decided nothing)."""
+        b = self.budget_decisions
+        if not any(b.values()):
+            return ""
+        return ("time budgets: findings extended by a sink signal %d (%d verified), stopped with no sink signal %d, "
+                "stopped after one %d; repositories on the extended budget %d" % (
+                    b.get("extended", 0), b.get("extended-verified", 0), b.get("cut-no-signal", 0),
+                    b.get("cut-after-signal", 0), b.get("repository-extended", 0)))
 
     def resource_line(self) -> str:
         """``machine: cpu 41% · memory 6.2/15.6 GiB (40%) · disk 151 GiB free · governor auto (target 80%)``."""

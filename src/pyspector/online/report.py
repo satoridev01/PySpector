@@ -164,6 +164,9 @@ class RepoResult:
     attempt_statuses: Dict[str, int] = field(default_factory=dict)  # not-reproduced attempts by HTTP status
     attempts_sink_reached: int = 0        # ... that reached the planned sink
     attempts_canary_at_sink: int = 0      # ... that reached it carrying this run's payload
+    # what the time budgets decided (verify.budget): findings extended by a sink signal (extended, extended-verified),
+    # stopped before their plans were all tried (cut-no-signal, cut-after-signal), the phase's extended budget
+    budget_decisions: Dict[str, int] = field(default_factory=dict)
     result_path: Optional[str] = None     # the report.json (JSON v2) with the full evidence
 
     def __post_init__(self) -> None:
@@ -213,7 +216,7 @@ class RepoResult:
                 kwargs[name] = int(_num(kwargs[name]))
         for name in ("timings", "verification_outcomes", "fix_outcomes", "fix_failed_steps", "inconclusive_reasons",
                      "recipes_consulted", "recipe_wins",
-                     "evolution", "peer_review", "satori", "contacts", "attempt_statuses"):
+                     "evolution", "peer_review", "satori", "contacts", "attempt_statuses", "budget_decisions"):
             if not isinstance(kwargs.get(name, {}), dict):
                 kwargs[name] = {}
         for name in ("infrastructure_errors", "time_to_proof_s", "time_to_fix_s"):
@@ -240,6 +243,7 @@ class RepoResult:
             "attempt_statuses": dict(sorted(self.attempt_statuses.items())),
             "attempts_sink_reached": self.attempts_sink_reached,
             "attempts_canary_at_sink": self.attempts_canary_at_sink,
+            "budget_decisions": dict(sorted(self.budget_decisions.items())),
             # what the recipes did for this repository, and what the run learned from it (the dashboard's Recipes)
             "recipes_consulted": dict(sorted(self.recipes_consulted.items())),
             "recipe_wins": dict(sorted(self.recipe_wins.items())),
