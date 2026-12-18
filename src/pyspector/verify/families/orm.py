@@ -228,6 +228,11 @@ class OrmVerifier(SqlDifferentialVerifier):
             return _odoo.explain(plan)
         return super().explain(plan)
 
+    def replay_keeps(self, plan: ExploitPlan) -> List[str]:
+        if plan.oracle.kind == _odoo.ORACLE_KIND:
+            return _odoo.replay_keeps(plan)
+        return super().replay_keeps(plan)
+
 
 def analyze_orm_context(descriptor: FindingDescriptor, source_text: Optional[str] = None) -> SqlContext:
     """Which SQL fragment the attacker value becomes for an ORM sink (see the module table)."""

@@ -717,6 +717,7 @@ class VerificationEngine:
                 rebound = self._rebind_canaries(plan, factory, running, verifier)
                 add_canaries(instrumented.probe_dir, factory.issued)
                 running.push_canaries(factory.issued)
+                self._prepare_replay(adapter, app, rebound, running)
                 attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory,
                                                                          raw=True, app=app)
                 raw_effect = bool(getattr(outcome, "raw_effect", None) or outcome.effect_observed)
@@ -1050,6 +1051,23 @@ class VerificationEngine:
                 notes.append("align: %s: %s" % (type(exc).__name__, exc))
             return 0
         return aligned if isinstance(aligned, int) else 0
+
+    @staticmethod
+    def _prepare_replay(adapter: Any, app: Any, plan: ExploitPlan, running: RunningApp) -> int:
+        """Prepare the freshly started app of a replay as the verified one was prepared (``FrameworkAdapter.
+        prepare_replay``: an Odoo database's administrator-created records); best effort: a failure is noted and the
+        replay runs as it is."""
+        hook = getattr(adapter, "prepare_replay", None)
+        if not callable(hook):
+            return 0
+        try:
+            sent = hook(app, plan, running)
+        except Exception as exc:  # noqa: BLE001 - the replay still runs, and reports what it observes
+            notes = getattr(app, "notes", None)
+            if isinstance(notes, list):
+                notes.append("prepare replay: %s: %s" % (type(exc).__name__, exc))
+            return 0
+        return sent if isinstance(sent, int) else 0
 
     @staticmethod
     def _align_routes(app: Any, descriptors: Sequence[FindingDescriptor], running: RunningApp) -> int:
@@ -1881,7 +1899,13 @@ class VerificationEngine:
                          verifier: Any = None) -> ExploitPlan:
         """Re-mint every token/canary-dir/oracle-url of ``plan`` for a replay run (and, through the verifier's
         ``rebind_payloads``, every request value that carries them only in encoded form)."""
-        replacements: List[Tuple[str, str]] = [(old, factory.token("replay").token) for old in _plan_canaries(plan)]
+        # values the verifier keeps (an Odoo threshold: an integer in the requests, which no text replacement
+        # reaches) are this run's canaries as they are; every other one is minted again
+        keep = getattr(verifier, "replay_keeps", None)
+        kept = [str(token) for token in (keep(plan) or [])] if callable(keep) else []
+        factory.adopt(kept)
+        replacements: List[Tuple[str, str]] = [(old, factory.token("replay").token) for old in _plan_canaries(plan)
+                                               if old not in kept]
         old_dir = plan.oracle.params.get("canary_dir")
         if old_dir:
             replacements.append((str(old_dir), running.canary_dir))

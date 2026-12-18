@@ -25,7 +25,7 @@ import posixpath
 import re
 import secrets
 from dataclasses import dataclass
-from typing import List, Optional, Union
+from typing import List, Optional, Sequence, Union
 from urllib.parse import quote
 
 SAFE_MARKER_RE = re.compile(r"^[a-z][a-z0-9]{5,63}$")
@@ -167,6 +167,13 @@ class CanaryFactory:
     def issued(self) -> List[str]:
         """Every token/marker/expression handed out so far (feed to ``prepare_probe``)."""
         return list(self._issued)
+
+    def adopt(self, tokens: Sequence[str]) -> None:
+        """Register tokens a plan already carries as this run's, so the probe watches for them: a replay keeps the
+        values no text replacement of the plan reaches (an integer threshold), on its own fresh app."""
+        for token in tokens:
+            if token and token not in self._issued:
+                self._issued.append(str(token))
 
     def token(self, label: str = "canary", nbytes: int = 8) -> Canary:
         """A fresh marker: ``<prefix><hex>`` (``nbytes`` of entropy, 8 = 64 bits)."""

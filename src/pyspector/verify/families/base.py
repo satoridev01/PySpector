@@ -270,6 +270,12 @@ class FamilyVerifier(ABC):
         whose request values encode them rebuilds those values here.  Default: none."""
         return []
 
+    def replay_keeps(self, plan: ExploitPlan) -> List[str]:
+        """Canary tokens a replay of ``plan`` keeps as they are (registered as the replay's own) instead of minting
+        them again: values no text replacement of the plan reaches, such as an integer the requests compare.  Default:
+        none (every token is minted again)."""
+        return []
+
     def bypass_variants(self, plan: ExploitPlan, run: RunningApp) -> List[BypassVariant]:
         """The other spellings of the verified ``plan`` (already rebound to ``run``) that a fix must stop too.
 

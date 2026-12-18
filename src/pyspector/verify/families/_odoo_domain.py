@@ -100,6 +100,17 @@ def build_plans(ctx: PlanContext, verifier: Any) -> List[ExploitPlan]:
     return plans
 
 
+def replay_keeps(plan: ExploitPlan) -> List[str]:
+    """The thresholds a replay of ``plan`` keeps: integers in its requests (the exploit's, the negative control's),
+    which no text replacement reaches.  A replay starts a fresh database, so it cannot meet a value an earlier run
+    stored, and the probe of the replay watches for them."""
+    params = plan.oracle.params
+    tokens = list(params.get("tokens") or [])
+    for control in (params.get("controls") or {}).values():
+        tokens.extend(control.get("tokens") or [])
+    return [str(token) for token in dict.fromkeys(tokens) if str(token).isdigit()]
+
+
 def _count(ctx: EvalContext) -> Any:
     from pyspector.verify.adapters.odoo import rpc_answer
 

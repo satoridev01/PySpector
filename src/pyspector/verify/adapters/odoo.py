@@ -383,6 +383,27 @@ class OdooAdapter(FrameworkAdapter):
             prepared, len(routes), ", ".join(sorted({str(r.extras.get("odoo_model")) for r in routes}))))
         return prepared
 
+    def prepare_replay(self, app: AppModel, plan: ExploitPlan, running: Any) -> int:
+        """A replay starts a fresh database: what the administrator prepared for the verified plan (its oracle's
+        ``prepared`` requests: the attacker's account and the records its search goes through) is sent again, as the
+        administrator, before the plan's own setup and exploit run.  A fix proof replays the plan on each of its
+        copies, and without them the exploit found no record to count."""
+        prepared = [RequestSpec.from_dict(r) for r in plan.oracle.params.get("prepared") or [] if isinstance(r, dict)]
+        if not prepared:
+            return 0
+        admin = _Client(running)
+        admin.login(*ADMIN)
+        sent = 0
+        for spec in prepared:
+            try:
+                admin.send(spec)
+            except OdooRpcError:
+                # a call the verification's database refused too: plans recorded before only accepted calls were
+                # kept it, and the preparation went on after it (the record it would have made was the next one's)
+                continue
+            sent += 1
+        return sent
+
     # -- reproduction ---------------------------------------------------------------------------------
     def reproduction(self, app: AppModel, plan: ExploitPlan, base_url: str) -> Optional[List[str]]:
         """The JSON-RPC calls of a verified plan as ``curl`` with the session cookies (an administrator's, then the
@@ -431,9 +452,12 @@ class _Client:
     def call(self, model: str, method: str, args: Sequence[Any] = (), kwargs: Optional[Dict[str, Any]] = None,
              record: bool = False) -> Any:
         spec = call_kw(model, method, args, kwargs)
+        result = self.send(spec)
         if record:
+            # what the database did: a call it refused changed nothing, and neither the reproduction nor a replay
+            # sends it again
             self.sent.append(spec)
-        return self.send(spec)
+        return result
 
 
 def _fields(client: _Client, domain: List[Any], names: Sequence[str], order: str = "id") -> List[Dict[str, Any]]:

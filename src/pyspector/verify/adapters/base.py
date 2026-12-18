@@ -215,6 +215,12 @@ class FrameworkAdapter(ABC):
         many routes changed."""
         return 0
 
+    def prepare_replay(self, app: AppModel, plan: "ExploitPlan", running: Any) -> int:
+        """Prepare a freshly started app, before a replay of ``plan``, the way :meth:`align_running` prepared the app
+        the plan was verified on (records an administrator created, which the plan's requests rely on); returns how
+        many requests were sent."""
+        return 0
+
     def reproduction(self, app: AppModel, plan: "ExploitPlan", base_url: str) -> Optional[List[str]]:
         """The commands a reader runs to reproduce a verified ``plan`` when ``curl`` of its requests cannot (a
         protocol session); ``None``: the requests' ``curl``."""

@@ -396,6 +396,104 @@ def served_app(tmp_path: Path):
     return app, route
 
 
+def test_a_replay_on_a_fresh_database_sends_again_what_the_administrator_prepared(tmp_path):
+    """A fix proof replays the verified plan on a freshly started copy: without the attacker's account and the record
+    the administrator created, its exploit found nothing to count on any copy."""
+    from pyspector.verify.engine import VerificationEngine
+
+    app, route = served_app(tmp_path)
+    assert ADAPTER.align_running(app, FakeOdoo()) == 1
+    seed = route.extras["odoo_seed"]
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="orm-injection", verifier="orm", framework="odoo",
+                       sink=SinkTarget(sink_id="s", file="addons/x_rental/models/lease.py", line=40, call="_search"),
+                       request=call_kw("res.users", "search_count", [[["x_lease_ids", "any", []]]]),
+                       oracle=OracleSpec(kind="protected-field-differential", params={"prepared": seed["prepared"]}))
+    fresh = FakeOdoo()
+    assert ADAPTER.prepare_replay(app, plan, fresh) == 2
+    assert [(uid, model, method) for uid, model, method in fresh.calls] == [
+        (2, "res.users", "create"), (2, "x_rental.lease", "create")]          # as the administrator, in order
+    attacker = seed["attacker"]
+    assert fresh.passwords[attacker["login"]][1] == attacker["uid"] and fresh.leases[1]["tenant_id"] == 2
+    # nothing prepared: nothing sent; a hook that fails leaves a note and the replay runs as it is
+    bare = ExploitPlan(plan_id="q", finding_id="f", family="orm-injection", verifier="orm", framework="odoo",
+                       sink=plan.sink, request=plan.request, oracle=OracleSpec(kind="protected-field-differential"))
+    assert ADAPTER.prepare_replay(app, bare, FakeOdoo()) == 0
+
+    class Failing:
+        def prepare_replay(self, app, plan, running):
+            raise RuntimeError("the server went away")
+
+    assert VerificationEngine._prepare_replay(Failing(), app, plan, fresh) == 0
+    assert any("prepare replay: RuntimeError: the server went away" in n for n in app.notes)
+
+
+class RefusingOdoo(FakeOdoo):
+    """A database that refuses the administrator's first lease (as a real one refused a record whose required
+    relation did not exist) and accepts the next."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.refused = 0
+
+    def call(self, uid, model, method, args, kwargs):
+        if model == "x_rental.lease" and method == "create" and args and args[0] and args[0][0].get("refuse"):
+            self.refused += 1
+            raise PermissionError("the department does not exist")
+        return super().call(uid, model, method, args, kwargs)
+
+
+def test_only_the_calls_the_database_accepted_are_recorded_and_a_replay_goes_on_after_a_refused_one():
+    from pyspector.verify.adapters import odoo as O
+
+    server = RefusingOdoo()
+    admin = O._Client(server)
+    admin.login(*O.ADMIN)
+    with pytest.raises(OdooRpcError):
+        admin.call("x_rental.lease", "create", [[{"refuse": True}]], record=True)
+    admin.call("x_rental.lease", "create", [[{"name": "kept", "tenant_id": 2}]], record=True)
+    assert [s.json["params"]["args"][0][0].get("name") for s in admin.sent] == ["kept"]
+    # a plan recorded before kept the refused call: the replay sends it, is refused again, and goes on
+    refused = call_kw("x_rental.lease", "create", [[{"refuse": True}]]).to_dict()
+    kept = call_kw("x_rental.lease", "create", [[{"name": "kept", "tenant_id": 2}]]).to_dict()
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="orm-injection", verifier="orm", framework="odoo",
+                       sink=SinkTarget(sink_id="s", file="addons/x_rental/models/lease.py", line=40, call="_search"),
+                       request=call_kw("res.users", "search_count", [[["x_lease_ids", "any", []]]]),
+                       oracle=OracleSpec(kind="protected-field-differential", params={"prepared": [refused, kept]}))
+    fresh = RefusingOdoo()
+    assert ADAPTER.prepare_replay(None, plan, fresh) == 1
+    assert fresh.refused == 1 and fresh.leases[1]["name"] == "kept"
+
+
+def test_a_replay_keeps_the_numeric_threshold_and_its_probe_watches_for_it():
+    """The threshold is an integer in the search's domain, which the replay's text replacement of canaries never
+    reached: the probe watched for a new token the search could not carry, so the replay never bound its effect."""
+    from types import SimpleNamespace
+
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.families.orm import VERIFIER
+    from pyspector.verify.oracle.canary import CanaryFactory
+
+    params = {"tokens": ["587056104"], "canary": 587056105, "above": 587056104, "below": 587056106,
+              "controls": {"negative": {"tokens": ["587056106"]}, "direct": {"tokens": ["587056104"]}}}
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="orm-injection", verifier="orm", framework="odoo",
+                       sink=SinkTarget(sink_id="s", file="addons/x_rental/models/lease.py", line=40, call="_search"),
+                       request=call_kw("res.users", "search_count",
+                                       [[["x_lease_ids", "any", [["monthly_rent", ">", 587056104]]]]]),
+                       oracle=OracleSpec(kind="protected-field-differential", params=params))
+    assert VERIFIER.replay_keeps(plan) == ["587056104", "587056106"]
+    factory = CanaryFactory(seed=1)
+    running = SimpleNamespace(canary_dir="/tmp/canaries", oracle_url="http://oracle.invalid/cb")
+    engine = VerificationEngine.__new__(VerificationEngine)
+    rebound = VerificationEngine._rebind_canaries(engine, plan, factory, running, VERIFIER)
+    assert rebound.request.json == plan.request.json                      # the integer threshold stays
+    assert {"587056104", "587056106"} <= set(factory.issued)              # and the probe watches for it
+    # any other plan's tokens are still minted again
+    other = ExploitPlan(plan_id="q", finding_id="f", family="orm-injection", verifier="orm", framework="django",
+                        sink=plan.sink, request=plan.request, oracle=OracleSpec(kind="sql-differential",
+                                                                                params={"tokens": ["pysabc12345"]}))
+    assert VERIFIER.replay_keeps(other) == []
+
+
 def test_the_administrator_prepares_the_record_the_canary_goes_to(tmp_path):
     app, route = served_app(tmp_path)
     server = FakeOdoo()
