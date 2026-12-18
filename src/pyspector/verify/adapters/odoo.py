@@ -66,6 +66,8 @@ ADDONS_DIRS = ("addons", "odoo/addons")
 #: image's copy ahead of the scanned tree's addons paths, and the server would run the image's code, not the tree's.
 IMAGE_ODOO = "/usr/lib/python3/dist-packages/odoo"
 MANIFEST = "__manifest__.py"
+#: The directories of an addon that hold its translation catalogs (``odoo.tools.translate.get_po_paths``).
+CATALOG_DIRS = ("i18n", "i18n_extra")
 _TIMEOUT_S = 60.0
 #: Field types a canary number can be stored in.
 NUMERIC_TYPES = ("integer", "float", "monetary")
@@ -286,17 +288,23 @@ class OdooAdapter(FrameworkAdapter):
         # of every addon are copied too
         modules_of_all = ["%s/*.py" % base for base in tree.addons_dirs if not base.startswith("odoo/")]
         copy_paths = ["odoo-bin", "odoo"] + installed + modules_of_all
+        # the database is created in English, for which no addon ships a translation catalog: none is read, and the
+        # catalogs would make the copy several times larger
+        catalogs = ["%s/%s" % (info.path, name) for info in tree.addons.values() for name in CATALOG_DIRS
+                    if (root / info.path / name).is_dir()]
         notes = ["odoo: the series %s; the database gets %s and the %d addons installed with it" % (
                      tree.series, addon, len(modules) - 1),
                  "odoo: the sandbox copies the core, those addons, and the Python files of the %d others" % (
-                     len(tree.addons) - len(modules))]
+                     len(tree.addons) - len(modules)),
+                 "odoo: the translation catalogs of %d addons are left out (the database is in English)" % len(
+                     {c.rsplit("/", 1)[0] for c in catalogs})]
         entries = {C.root_id((info.path, "", info.name)): info.name for info in tree.addons.values()}
         return AppModel(framework=self.name, project_root=str(root), app_dir=".", routes=[],
                         launch=launch_for(tree, addon), health_path="/web/health",
                         databases=[DbInfo(kind="postgres", detail="the official Odoo image's database", external=True)],
                         services_provided=["postgres"], python_version=None, entrypoint="odoo-bin", notes=notes,
                         entry=getattr(detection, "entry", None), entries=entries, copy_paths=copy_paths,
-                        runtime_dependencies=True)
+                        copy_exclude=catalogs, runtime_dependencies=True)
 
     # -- routes ----------------------------------------------------------------------------------
     def resolve_route(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:

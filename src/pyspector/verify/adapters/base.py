@@ -136,6 +136,9 @@ class AppModel:
     #: the sandbox); empty: all of it.  An Odoo tree serves the modules of one addon's install from its core and those
     #: addons.
     copy_paths: List[str] = field(default_factory=list)
+    #: Directories inside those parts the app never reads (project-relative): not copied into the sandbox either.  A
+    #: database an Odoo tree creates in English reads none of its addons' translation catalogs.
+    copy_exclude: List[str] = field(default_factory=list)
     #: The runtime the project declares ships every dependency the app imports (the official image of an Odoo series):
     #: none is inferred or installed.
     runtime_dependencies: bool = False

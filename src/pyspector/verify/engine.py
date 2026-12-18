@@ -665,7 +665,8 @@ class VerificationEngine:
         try:
             self._check_cancelled()
             safe_copy_project(self.project_root if root == self.project_root else root, copy_dir,
-                              max_mb=self.options.limits.max_copy_mb, include=getattr(app, "copy_paths", None))
+                              max_mb=self.options.limits.max_copy_mb, include=getattr(app, "copy_paths", None),
+                              exclude=getattr(app, "copy_exclude", None))
             sink = plan.sink
             instrumented = prepare_probe(copy_dir, [sink], canaries=[], probe_dir=probe_dir,
                                         out_path=str(probe_dir / "probe-events.jsonl"), run_id=run_id)
@@ -857,7 +858,8 @@ class VerificationEngine:
             self._check_cancelled()
             with events.phase("verify.build", app=group.key[1], findings=len(group.descriptors)):
                 safe_copy_project(self.project_root, copy_dir, max_mb=self.options.limits.max_copy_mb,
-                                  include=getattr(group.app, "copy_paths", None))
+                                  include=getattr(group.app, "copy_paths", None),
+                                  exclude=getattr(group.app, "copy_exclude", None))
                 sinks = []
                 sink_by_finding = {}
                 for descriptor in group.descriptors:

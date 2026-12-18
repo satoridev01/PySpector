@@ -162,3 +162,17 @@ def test_include_copies_the_paths_and_the_files_a_pattern_matches_and_still_scru
     assert sorted(manifest.files) == ["addons/one/__init__.py", "addons/one/data/d.xml", "addons/two/__init__.py",
                                       "addons/two/lib/c.py", "core/a.py", "core/sub/b.txt", "run.py"]
     assert not (tmp_path / "copy" / "other").exists()
+
+
+def test_exclude_leaves_out_directories_even_inside_an_included_path(tmp_path: Path):
+    root = tmp_path / "tree"
+    for rel in ("run.py", "core/a.py", "core/i18n/fr.po", "addons/one/__init__.py", "addons/one/i18n/fr.po",
+                "addons/one/i18nx/keep.txt", "addons/two/i18n/x.py"):
+        _w(root, rel)
+    manifest = safe_copy_project(root, tmp_path / "copy", include=["run.py", "core", "addons/one", "addons/*.py"],
+                                 exclude=["core/i18n", "addons/one/i18n/", "addons/two/i18n"])
+    assert sorted(manifest.files) == ["addons/one/__init__.py", "addons/one/i18nx/keep.txt", "core/a.py", "run.py"]
+    assert not (tmp_path / "copy" / "core" / "i18n").exists()
+    # without include, the rest of the tree is copied
+    manifest = safe_copy_project(root, tmp_path / "all", exclude=["addons/one"])
+    assert "addons/two/i18n/x.py" in manifest.files and not any(f.startswith("addons/one") for f in manifest.files)

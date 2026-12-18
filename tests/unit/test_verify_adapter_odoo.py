@@ -163,6 +163,25 @@ def test_the_copy_of_a_tree_takes_the_addons_of_the_install_and_the_python_files
         "addons/x_unrelated/__init__.py", "addons/x_unrelated/__manifest__.py", "addons/x_unrelated/tools/__init__.py"]
 
 
+def test_the_translation_catalogs_of_the_addons_are_left_out_of_the_copy(tmp_path):
+    root = tree(tmp_path / "src", ADDONS)
+    catalogs = ["odoo/addons/base/i18n/fr.po", "addons/x_rental/i18n/fr.po", "addons/x_rental/i18n/x_rental.pot",
+                "addons/web/i18n_extra/fr_BE.po", "addons/x_unrelated/i18n/fr.po"]
+    for rel in catalogs:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text('msgid ""\nmsgstr ""\n')
+    (root / "addons" / "x_rental" / "data").mkdir()
+    (root / "addons" / "x_rental" / "data" / "records.xml").write_text("<odoo/>\n")
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="x_rental"))
+    # the database is created in English, for which no addon ships a catalog: Odoo reads none of them
+    assert sorted(app.copy_exclude) == ["addons/web/i18n_extra", "addons/x_rental/i18n", "addons/x_unrelated/i18n",
+                                        "odoo/addons/base/i18n"]
+    assert any("translation catalogs of 4 addons" in note for note in app.notes)
+    manifest = safe_copy_project(root, tmp_path / "copy", include=app.copy_paths, exclude=app.copy_exclude)
+    assert not set(catalogs) & set(manifest.files)
+    assert {"odoo/addons/base/models.py", "addons/x_rental/data/records.xml"} <= set(manifest.files)
+
+
 def test_the_route_of_a_finding_belongs_to_the_entry_of_its_addon(tmp_path):
     root = tree(tmp_path, ADDONS)
     default = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))

@@ -18,6 +18,8 @@ Invariants
   ``StartError('copy-failed')`` and leaves nothing for the caller to clean up except ``dst``.
 * With ``include`` (project-relative paths, or patterns of files with ``*``), only those files and directories are
   copied (the app runs from them, ``AppModel.copy_paths``); the rules above apply inside them unchanged.
+* With ``exclude`` (project-relative directories), those directories are not copied even inside an included path
+  (the app never reads them, ``AppModel.copy_exclude``).
 
 Python 3.9 compatible, standard library only.
 """
@@ -144,9 +146,11 @@ def safe_copy_project(
     max_mb: float = 200,
     max_files: int = 100_000,
     include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
 ) -> CopyManifest:
     """Copy ``src`` to ``dst`` (created) honouring the invariants in the module docstring."""
     include = [p.strip("/") for p in (include or []) if p and p.strip("/") not in ("", ".")] or None
+    excluded = {p.strip("/") for p in (exclude or []) if p and p.strip("/") not in ("", ".")}
     src_root = os.path.realpath(os.fspath(src))
     dst_path = os.path.abspath(os.fspath(dst))
     if not os.path.isdir(src_root):
@@ -184,7 +188,7 @@ def safe_copy_project(
                     manifest.skipped.append((rel, reason))
                     skipped_dirs.add(rel)
                     continue
-                if not _included(rel, include, True):
+                if not _included(rel, include, True) or rel in excluded:
                     continue
                 kept.append(name)
                 if not dst_real.startswith(os.path.realpath(full) + os.sep):  # never mirror dst's own ancestors
