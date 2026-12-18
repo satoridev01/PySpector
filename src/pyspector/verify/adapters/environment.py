@@ -17,6 +17,10 @@ Declarations, in the order they are used (the first usable one is *the* runtime;
    newest first.
 4. ``enclosing-container`` - the Dockerfile of an enclosing directory (possibly another application's).
 
+An Odoo source tree (``odoo/release.py`` and ``odoo-bin``) declares its series in its release file
+(``version_info``): its runtime is Odoo's official image of that series (``odoo:20.0``), which ships the series'
+dependencies, after the application's own container definition and instead of any Python image (``odoo-release``).
+
 A *range* (``requires-python`` / ``python_requires`` / poetry's ``python``) never chooses: with no pin the single
 :data:`~pyspector.verify.sandbox.image.DEFAULT_PYTHON` image is used, unless the range excludes it - then the
 series is the one the range allows nearest the default, read from the range's own bounds.  A pin outside the range is still used as written (noted), with the
@@ -47,8 +51,10 @@ from pyspector.verify.sandbox.image import DEFAULT_PYTHON
 #: Oldest interpreter the injected probe runtime supports (``verify/instrument/_probe_runtime.py``).
 PROBE_MIN_PYTHON = (3, 8)
 
-CONTAINER, VERSION_FILE, CI, ENCLOSING, RANGE, DEFAULT = (
-    "container", "version-file", "ci", "enclosing-container", "range", "default")
+CONTAINER, VERSION_FILE, CI, ENCLOSING, RANGE, DEFAULT, ODOO_RELEASE = (
+    "container", "version-file", "ci", "enclosing-container", "range", "default", "odoo-release")
+#: The repository of Odoo's official images (one tag per series).
+ODOO_IMAGE = "odoo"
 
 
 @dataclass(frozen=True)
@@ -596,6 +602,49 @@ def apply_declared_init(app: Any, project_root: Path) -> List[str]:
     return sources
 
 
+def odoo_series(root: Path) -> Optional[Tuple[str, int]]:
+    """``(series, line)`` an Odoo source tree at ``root`` declares in ``odoo/release.py`` (``version_info = (20, 0,
+    ...)`` -> ``20.0``; ``('saas~18', 3, ...)`` -> ``saas~18.3``), or ``None`` when ``root`` is no Odoo tree (it needs
+    ``odoo-bin`` beside the release file) or the file names no series."""
+    release = root / "odoo" / "release.py"
+    if not (release.is_file() and (root / "odoo-bin").is_file()):
+        return None
+    text = C.read_text(release)
+    if not text:
+        return None
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "version_info"
+                                                     for t in node.targets)):
+            continue
+        if not isinstance(node.value, ast.Tuple) or len(node.value.elts) < 2:
+            return None
+        parts = []
+        for element in node.value.elts[:2]:
+            if isinstance(element, ast.Constant) and isinstance(element.value, (int, str)) \
+                    and not isinstance(element.value, bool):
+                parts.append(str(element.value))
+            else:
+                return None
+        series = ".".join(parts)
+        return (series, node.lineno) if re.match(r"^[A-Za-z0-9~_-]+\.[0-9]+$", series) else None
+    return None
+
+
+def _odoo_declaration(root: Path, app_dir: str) -> Optional[Declaration]:
+    """The official Odoo image of the series the tree at ``app_dir`` declares (``odoo-release``)."""
+    base = C.safe_join(root, app_dir) or root
+    found = odoo_series(base)
+    if found is None:
+        return None
+    series, line = found
+    return Declaration(ODOO_RELEASE, "%s:%s" % (ODOO_IMAGE, series), "%s:%d" % (_rel(base / "odoo" / "release.py", root),
+                                                                           line))
+
+
 def _version_file_declarations(root: Path, app_dir: str) -> List[Declaration]:
     out: List[Declaration] = []
     for directory in _chain(root, app_dir):
@@ -736,6 +785,13 @@ def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[
             environment.env = dict(container_env)
             environment.volumes = list(volumes)
             environment.env_source = declaration.source
+    odoo = _odoo_declaration(root, app_dir)
+    if odoo is not None:
+        # an Odoo tree runs on the official image of the series it declares, which ships that series' dependencies:
+        # no Python image can host its server, so none follows it
+        runtimes.append(Runtime(image=odoo.value, python="", declared=odoo))
+        environment.notes.append("%s is the official image of the Odoo series %s declares" % (odoo.value, odoo.source))
+        return environment
     for declaration in _version_file_declarations(root, app_dir):
         add(runtime_for_series(_series_of(declaration.value), declaration))
     for declaration in _ci_declarations(root):

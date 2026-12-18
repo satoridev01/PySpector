@@ -60,6 +60,13 @@ _IMPACT: Dict[str, Tuple[str, str, str, str, str, str, str, str]] = {
     "mass-assignment": ("N", "H", "N", "N", "N", "N", "N",
                         "a client stores values in fields of the application's records it was never meant to set"),
 }
+#: sink family -> the impact of a class that shares its family with others (an Odoo search evaluated as superuser is an
+#: ORM injection that reads, and writes nothing)
+_SINK_IMPACT: Dict[str, Tuple[str, str, str, str, str, str, str, str]] = {
+    "odoo-sudo-search": ("H", "N", "N", "N", "N", "N", "N",
+                         "a signed-in user's search is evaluated as superuser and answers questions about field values "
+                         "that user's access rights hide"),
+}
 _OTHER = ("L", "L", "N", "N", "N", "N", "N", "the attacker controls a security-sensitive operation")
 #: the classes PySpector rates with an impact of their own (any other class gets ``_OTHER``)
 CLASSES = tuple(_IMPACT)
@@ -87,7 +94,8 @@ def base_vector(issue: Mapping[str, Any]) -> Tuple[str, str]:
     """``(CVSS 4.0 Base vector, rationale)`` for a verified report ``issue``; needs no scoring library."""
     exploitation = _mapping(issue.get("exploitation"))
     family = str(issue.get("family") or "")
-    vc, vi, va, sc, si, sa, ui, impact = _IMPACT.get(family, _OTHER)
+    vc, vi, va, sc, si, sa, ui, impact = (_SINK_IMPACT.get(str(issue.get("sink_family") or ""))
+                                          or _IMPACT.get(family, _OTHER))
     oracle = str(_mapping(exploitation.get("plan")).get("oracle") or "")
     if family == "path-traversal" and oracle == "canary-file":
         vc, vi, impact = "N", "H", "the server writes attacker-chosen files"    # the proof wrote a file

@@ -132,6 +132,13 @@ class AppModel:
     #: The settings the sandbox set to its throw-away account (``verify.seed_accounts``): a project script that reads
     #: them creates that account (``adapters.environment.declared_seed_scripts``).
     seeded_settings: List[str] = field(default_factory=list)
+    #: The parts of the project the app runs from (project-relative files and directories, the rest is not copied into
+    #: the sandbox); empty: all of it.  An Odoo tree serves the modules of one addon's install from its core and those
+    #: addons.
+    copy_paths: List[str] = field(default_factory=list)
+    #: The runtime the project declares ships every dependency the app imports (the official image of an Odoo series):
+    #: none is inferred or installed.
+    runtime_dependencies: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)

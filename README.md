@@ -670,8 +670,9 @@ That took about two minutes, and no AI model was involved:
   `requests.get`, `pickle.loads`…
 - **Causal finding.** A finding whose source a client controls, so that a request can trigger it: an HTTP request to
   a route of a supported framework (Flask, FastAPI/Starlette, Django and Django REST framework, aiohttp), the arguments
-  of a tool of an MCP server, or the data of a Socket.IO event ([beyond HTTP
-  routes](#beyond-http-routes-mcp-tools-and-socketio-events)). Only causal findings are attacked. The others are
+  of a tool of an MCP server, the data of a Socket.IO event ([beyond HTTP
+  routes](#beyond-http-routes-mcp-tools-and-socketio-events)), or the search domain an Odoo model receives over
+  JSON-RPC ([Odoo](#odoo-a-search-domain-evaluated-as-superuser)). Only causal findings are attacked. The others are
   reported as before and never claimed exploitable: `static-only` (embedded secrets, weak cryptography, risky
   settings, vulnerable dependencies…) or `unsupported-framework`.
 - **Oracle.** How PySpector tells that an attack worked. Attacks are harmless by design and leave an effect it can
@@ -862,7 +863,8 @@ and the annotated path from the route to the sink. When the scanned directory is
 records the commit.
 
 Other fields appear when they apply: `exploitation.timing` with `signal_s`, `extended_s` and `cut_s` ([time
-budgets](#time-budgets)); `entry.mcp` and `exploitation.mcp` for a finding in an MCP tool; the spellings each check
+budgets](#time-budgets)); `entry.mcp` and `exploitation.mcp` for a finding in an MCP tool; `entry.odoo` and
+`exploitation.odoo` for a finding in an Odoo model's search; the spellings each check
 replayed (`variants`, `variant`) and the second application of the fix (`reapplied`) in the `data` of
 `fix.validation.steps`; and, for a fix that a model wrote, `fix.ai` (`recognized` names the operator that writes the
 same code).
@@ -905,6 +907,48 @@ its reason. Not covered yet: Socket.IO servers outside a Flask application (thei
 attacked) and servers that do not speak Engine.IO version 4 (Socket.IO 3 and later do).
 
 `pyspector routes` lists the tools and the events ([explore a project](#explore-a-project-routes-and-explain)).
+
+### Odoo: a search domain evaluated as superuser
+
+Odoo's web client calls model methods over JSON-RPC (`/web/dataset/call_kw/<model>/<method>`), and every signed-in
+internal user chooses the domain of a search. A model's `_search` override receives that domain, also when the user
+searches another model whose domain follows a relational field to this one. PySpector proves one class there:
+`ORM_SUDO001` (family `orm-injection`, verifier `orm`, High, CWE-863), a caller's domain evaluated as superuser.
+
+- *What is found.* An Odoo model is a class whose base is the ORM's `Model` or `AbstractModel` as its module imports
+  it (`models.Model` after `from odoo import models`). The `domain` parameter of its `_search` override is a source of
+  kind `odoo-rpc`. When the override hands the conditions of the domain to a callback it defines
+  (`domain.map_conditions(adapt_condition)`), the callback's first parameter carries them. The sink is an ORM search
+  (`_search`, `search`, `search_count`) called on a receiver that calls `.sudo()`
+  (`self.env['x.terms'].sudo()._search(Domain('id', 'any!', cond.value))`): the sub-domain is evaluated without the
+  caller's access rights, so a condition on a field restricted to a group the caller lacks is evaluated anyway. The
+  domain is a source for this rule only: no other rule takes it, it crosses no call but the one to the callback, and a
+  request value in a domain the code writes itself is no domain the caller chose. The descriptor and the JSON report
+  name the model (its `_name`, else its `_inherit`) and the many2one field the callback compares in `entry.odoo`.
+- *How it runs.* The scanned tree must be an Odoo source tree (`odoo/release.py` and `odoo-bin` at its root). It runs
+  on Odoo's official image of the series that `odoo/release.py` declares (`odoo:20.0`), which ships the series'
+  dependencies: nothing is inferred or installed. The tree's own `odoo-bin` runs with its addons paths. The sandbox
+  copies only the core and the addons that the install needs: the addon that holds the finding, its dependencies and
+  the addons that Odoo installs with them. PostgreSQL is a sandbox service that the image reaches as it expects (host
+  `db`, role `odoo`). The container creates a new database with that addon installed (`-i <addon>
+  --stop-after-init`), then serves it. Each addon of the tree is an entry of its own.
+- *How it is proven.* Once the server runs, the database's administrator (the `admin` account that the base module
+  creates) reads the running registry. It finds the comodel of the field the callback compares and the comodel's
+  stored numeric fields restricted to groups. It creates an internal user with nothing but the base user group, and a
+  record of the vulnerable model that another model (the *hop*) reaches through an x2many field that this user may
+  search, on a record whose id is also a comodel record's (the override compares the two). Each plan stores a fresh
+  canary number in a protected field of that comodel record, as the administrator. Then the user counts the hop's
+  records whose x2many holds a record whose many2one matches `<protected field> > canary - 1`
+  (`[(hop, 'any', [(m2o, 'any', [(field, '>', canary - 1)])])]`; through the hop, Odoo's optimizer turns the inner
+  `any` into the superuser `any!`). The oracle (`protected-field-differential`) needs a positive count, with the
+  superuser search in the callback carrying this run's threshold. The negative control is the same count above the
+  canary: zero. The other control is the user's own search of the protected field: refused with `AccessError`.
+  `exploitation.odoo` records the model, the fields and the hop, and the reproduction is the JSON-RPC calls as `curl`
+  with each session's cookie jar.
+- *How it is rated.* A signed-in user reads what the user's access rights hide: `PR:L`, `VC:H`, no integrity impact.
+- *Not covered yet.* Other overrides that evaluate a caller's domain as superuser, a protected field that is not a
+  stored number, and a database where no record of the vulnerable model shares its id with a comodel record. The
+  administrator's password must still be the one that the base module sets.
 
 ### CORS, uploads and mass assignment
 
@@ -1286,7 +1330,9 @@ pyspector evolve repair --case case-0123456789ab   # let an agent repair a case 
   with credentials (`CORS001`), uploads served back as pages (`UPLOAD001`) and mass assignment (`MASS_ASSIGN001`),
   and new taint sinks ([the last three](#cors-uploads-and-mass-assignment)).
 - New sources: the arguments of MCP tools (kind `mcp`) and the data of Socket.IO events (kind `socket-event`)
-  ([beyond HTTP routes](#beyond-http-routes-mcp-tools-and-socketio-events)).
+  ([beyond HTTP routes](#beyond-http-routes-mcp-tools-and-socketio-events)), and the domain of an Odoo model's
+  `_search` override (kind `odoo-rpc`), with the rule `ORM_SUDO001` for a search of it as superuser
+  ([Odoo](#odoo-a-search-domain-evaluated-as-superuser)).
 - A semantic layer in the Rust engine that adds the source-to-sink path and the route and authentication of each
   finding.
 - A rule catalog that records which rules a request can exploit, with a coverage check.

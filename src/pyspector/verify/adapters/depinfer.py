@@ -366,7 +366,10 @@ def with_install(launch: "LaunchSpec", dists: Sequence[str]) -> "LaunchSpec":
 def augment_app_dependencies(app: "AppModel", project_root: Path) -> InferredDependencies:
     """Add the inferred undeclared dependencies to ``app.launch`` and every ``app.alt_launches`` entry
     (in place) and record a note; returns the inference.  Never raises: a failed inference leaves the
-    model unchanged."""
+    model unchanged.  An app whose declared runtime ships its dependencies (``AppModel.runtime_dependencies``) gets
+    none."""
+    if getattr(app, "runtime_dependencies", False):
+        return InferredDependencies()
     try:
         inferred = infer_missing_dependencies(Path(project_root), app.app_dir or ".",
                                               extra_declared=_pip_installed_names(app.launch))

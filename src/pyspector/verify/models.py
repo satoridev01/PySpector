@@ -56,6 +56,7 @@ ORACLE_KINDS = (
     "archive-escape",       # an uploaded archive's member was written outside the extraction directory, in the call
     "credentialed-cors",    # a per-run foreign origin was granted Access-Control-Allow-Origin with credentials
     "served-upload",        # a per-run upload came back from the app's origin as a page whose script ran in the browser
+    "protected-field-differential",  # a count over a field the caller cannot read tells a fresh canary above/below
 )
 
 
@@ -703,6 +704,16 @@ class VerificationResult:
                 # the MCP tool the exploit called and how the sandbox reached its server (``stdio``: only the client
                 # that starts it can, which the CVSS rating reads as a local attack vector)
                 exploitation["mcp"] = mcp
+            if self.plan.oracle.kind == "protected-field-differential":
+                # the Odoo search the exploit made: the vulnerable model and its many2one, the comodel and its protected
+                # field, the model the attacker counted through (the hop) and the record the canary was stored on
+                params = self.plan.oracle.params
+                hop = params.get("hop") if isinstance(params.get("hop"), dict) else {}
+                odoo = {"model": params.get("model"), "field": params.get("field"), "comodel": params.get("comodel"),
+                        "protected_field": params.get("protected"),
+                        "hop": "%s.%s" % (hop.get("model"), hop.get("field")) if hop else None,
+                        "record": params.get("record")}
+                exploitation["odoo"] = {k: v for k, v in odoo.items() if v not in (None, "")}
         if self.controls:
             exploitation["controls"] = [c.to_dict() for c in self.controls]
         if self.sink_observation is not None or self.oracle is not None:
@@ -759,6 +770,14 @@ class VerificationResult:
                 evidence += ("; the upload is served back at %s from the application's own origin and its script "
                              "runs in the isolated browser, which may not be visible in the upload's HTTP output "
                              "below" % (served.get("path") or "a path of the application"))
+            elif oracle_kind == "protected-field-differential":
+                found = (self.oracle.data or {}) if self.oracle is not None else {}
+                params = self.plan.oracle.params if self.plan is not None else {}
+                evidence += ("; the count is the JSON-RPC answer below: %s record(s) for %s > %s where the "
+                             "administrator stored %s, 0 above it (negative control), and the same user's own search "
+                             "of %s.%s was refused with AccessError" % (
+                                 found.get("count"), params.get("protected"), params.get("above"),
+                                 params.get("canary"), params.get("comodel"), params.get("protected")))
             full = self.reproduction.stdout or ""
             # what a reader sees first: the out-of-band effect, else the harmless demonstration (``id``)
             lead = effect or demonstration_block(shown)

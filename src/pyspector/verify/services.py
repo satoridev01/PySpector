@@ -62,6 +62,9 @@ class ServiceSpec:
     user: str = SANDBOX_USER
     password: str = SANDBOX_PASSWORD
     database: str = SANDBOX_DATABASE
+    #: Postgres also speaks TLS (``sandbox.docker.POSTGRES_TLS_COMMAND``) for an app whose settings may demand it; a
+    #: runtime that declares how it connects without (the official Odoo image) needs no certificate image built
+    tls: bool = True
 
     @property
     def host(self) -> str:
@@ -91,8 +94,11 @@ class ServiceSpec:
         return "/var/lib/postgresql/data" if major is not None and major < 18 else "/var/lib/postgresql"
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"kind": self.kind, "image": self.image, "aliases": list(self.aliases), "env": dict(self.env),
-                "files": dict(self.files), "roles": list(self.roles), "databases": list(self.databases)}
+        out = {"kind": self.kind, "image": self.image, "aliases": list(self.aliases), "env": dict(self.env),
+               "files": dict(self.files), "roles": list(self.roles), "databases": list(self.databases)}
+        if not self.tls:
+            out["tls"] = False
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ServiceSpec":
@@ -100,7 +106,7 @@ class ServiceSpec:
                    env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
                    files={str(k): str(v) for k, v in (data.get("files") or {}).items()},
                    roles=[str(r) for r in data.get("roles") or []],
-                   databases=[str(d) for d in data.get("databases") or []])
+                   databases=[str(d) for d in data.get("databases") or []], tls=bool(data.get("tls", True)))
         spec.user, spec.password, spec.database = _credentials(spec.kind, spec.env)
         return spec
 
@@ -565,10 +571,26 @@ def env_reads(root: Path, app_dir: str = ".", limit: int = 400) -> List[str]:
     return found
 
 
+def declared_service(kind: str, aliases: Sequence[str], env: Dict[str, str], tls: bool = True) -> ServiceSpec:
+    """The service a declared runtime connects to with its own settings: the default official image of ``kind``,
+    reachable under ``aliases``, with the environment the runtime's documentation gives it (the official Odoo image
+    connects to ``db`` as ``odoo``/``odoo``, without TLS: ``tls=False``)."""
+    spec = _sidecar(kind, ENGINES[kind][1], list(aliases) + list(ENGINES[kind][2]), env)
+    spec.tls = tls
+    return spec
+
+
 def attach_services(app: Any, root: Path) -> ServicePlan:
     """Plan the app's backing services and attach them to every launch (Docker only; the caller decides).  The
-    app then no longer "needs an external database" for the engines the plan provides."""
+    app then no longer "needs an external database" for the engines the plan provides.  Services the adapter
+    declared already (the database the official image of the runtime it declares connects to) are kept as they
+    are."""
     from pyspector.verify.adapters.common import collect_dependencies
+
+    declared = list(getattr(getattr(app, "launch", None), "services", None) or [])
+    if declared:
+        app.services_provided = sorted(set(getattr(app, "services_provided", None) or []) | {s.kind for s in declared})
+        return ServicePlan(services=declared, source="adapter")
 
     try:
         deps = sorted(collect_dependencies(Path(root), app.app_dir or ".").names)
@@ -707,7 +729,7 @@ def postgres_objects_for_failure(log: str, services: Sequence[ServiceSpec]) -> O
     if not added:
         return None
     spec = ServiceSpec(kind=postgres.kind, image=postgres.image, aliases=list(postgres.aliases), env=dict(postgres.env),
-                       files=dict(postgres.files), roles=roles, databases=databases)
+                       files=dict(postgres.files), roles=roles, databases=databases, tls=postgres.tls)
     spec.user, spec.password, spec.database = postgres.user, postgres.password, postgres.database
     return [spec if s is postgres else s for s in services], added
 
@@ -727,5 +749,5 @@ def postgres_init_sql(spec: ServiceSpec) -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
-__all__ = ["ENGINES", "ServicePlan", "ServiceSpec", "complete_env", "image_engine", "plan_services",
+__all__ = ["ENGINES", "ServicePlan", "ServiceSpec", "complete_env", "declared_service", "image_engine", "plan_services",
            "postgres_init_sql", "postgres_objects_for_failure", "services_for_failure"]

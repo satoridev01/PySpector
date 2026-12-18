@@ -186,7 +186,13 @@ def service_run_args(run_id: str, network: str, image: str, spec: Any, index: in
              "--memory-swap", "768m", "--cpus", "1"] + _LOG_OPTS
     for key in sorted(spec.env):
         args += ["-e", "%s=%s" % (key, spec.env[key])]
-    return args + [image] + (list(POSTGRES_TLS_COMMAND) if getattr(spec, "kind", "") == "postgres" else [])
+    return args + [image] + (list(POSTGRES_TLS_COMMAND) if postgres_tls(spec) else [])
+
+
+def postgres_tls(spec: Any) -> bool:
+    """Whether a service is a Postgres that also speaks TLS (its certificate baked into a derived image): every one but a
+    service whose runtime declares a connection without TLS (``ServiceSpec.tls``)."""
+    return getattr(spec, "kind", "") == "postgres" and bool(getattr(spec, "tls", True))
 
 
 def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], have_probe: bool) -> Dict[str, str]:
@@ -398,8 +404,10 @@ class DockerPreparedApp(PreparedApp):
                 if res.returncode != 0:
                     raise StartError("start-failed", "cannot pull service image %s: %s" % (
                         spec.image, res.err.strip()[-300:]))
-        tls = getattr(spec, "kind", "") == "postgres"
-        if not spec.files and not tls:
+        tls = postgres_tls(spec)
+        objects = getattr(spec, "kind", "") == "postgres" and bool(getattr(spec, "roles", None)
+                                                                   or getattr(spec, "databases", None))
+        if not spec.files and not tls and not objects:
             return spec.image
         context = self.work / ("svc%d" % index)
         context.mkdir(parents=True, exist_ok=True)
@@ -416,13 +424,12 @@ class DockerPreparedApp(PreparedApp):
             (context / ("f%d" % n)).write_bytes(data)
             digest.update(dest.encode("utf-8") + b"\0" + data)
             lines.append("COPY f%d %s" % (n, json.dumps(dest)))
-        if tls:
+        if objects:
             # the roles and databases the app's own settings name (verify.services.postgres_objects_for_failure),
             # after the project's own init scripts
             from pyspector.verify.services import postgres_init_sql
 
-            init_sql = postgres_init_sql(spec) if (getattr(spec, "roles", None) or getattr(spec, "databases", None)) \
-                else ""
+            init_sql = postgres_init_sql(spec)
             if init_sql:
                 (context / "pyspector-objects.sql").write_text(init_sql, encoding="utf-8")
                 digest.update(b"\0objects\0" + init_sql.encode("utf-8"))

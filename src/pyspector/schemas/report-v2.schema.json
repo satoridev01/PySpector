@@ -606,6 +606,30 @@
             }
           }
         },
+        "odoo": {
+          "type": "object",
+          "description": "the Odoo search the exploit made: the vulnerable model and its many2one field, the comodel and its protected field, the model the attacker counted through and the record the canary was stored on",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "field": {
+              "type": "string"
+            },
+            "comodel": {
+              "type": "string"
+            },
+            "protected_field": {
+              "type": "string"
+            },
+            "hop": {
+              "type": "string"
+            },
+            "record": {
+              "type": "integer"
+            }
+          }
+        },
         "plan": {
           "type": "object",
           "properties": {

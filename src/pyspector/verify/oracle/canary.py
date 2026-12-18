@@ -106,6 +106,31 @@ class NumericOperands:
         return self.expression in re.sub(r"\s+", "", text)
 
 
+@dataclass(frozen=True)
+class NumericCanary:
+    """A fresh number stored where the attacker cannot read it, and the two thresholds that tell it apart: a search
+    for values above ``above`` matches it, one for values above ``below`` does not.  The thresholds are what the
+    attacker's request carries to the sink, so they are its tokens (decimal digits: a domain condition compares a
+    number, and the probe finds its digits in the sink argument however the number is written, ``734917351.0``)."""
+
+    value: int
+    margin: int = 1
+
+    @property
+    def above(self) -> int:
+        """A threshold the canary is above (``value > above``)."""
+        return self.value - self.margin
+
+    @property
+    def below(self) -> int:
+        """A threshold the canary is not above (``value > below`` is false)."""
+        return self.value + self.margin
+
+    @property
+    def tokens(self) -> List[str]:
+        return [str(self.above), str(self.below)]
+
+
 class CanaryFactory:
     """Fresh tokens per run; deterministic with ``seed`` (tests)."""
 
@@ -164,6 +189,16 @@ class CanaryFactory:
         ops = NumericOperands(a, b)
         self._issued.extend(ops.tokens)
         return ops
+
+    def numeric(self, digits: int = 9) -> NumericCanary:
+        """A fresh ``digits``-digit canary number (nine fit any integer column: below 2**31) and its thresholds, which
+        are registered as issued tokens."""
+        if not 6 <= digits <= 9:
+            raise ValueError("digits must be between 6 and 9")
+        low = 10 ** (digits - 1)
+        canary = NumericCanary(low + 1 + self._below(9 * low - 2))
+        self._issued.extend(canary.tokens)
+        return canary
 
     # -- files / urls -------------------------------------------------------------------------
     def file_name(self, label: str = "canary", suffix: str = ".txt") -> str:

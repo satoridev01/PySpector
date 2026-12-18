@@ -16,6 +16,8 @@ Invariants
   never point at host files.
 * The copy is bounded by ``max_mb`` (and ``max_files``); exceeding either raises
   ``StartError('copy-failed')`` and leaves nothing for the caller to clean up except ``dst``.
+* With ``include`` (project-relative paths), only those files and directories are copied (the app runs from them,
+  ``AppModel.copy_paths``); the rules above apply inside them unchanged.
 
 Python 3.9 compatible, standard library only.
 """
@@ -27,7 +29,7 @@ import shutil
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Set, Tuple, Union
+from typing import List, Optional, Sequence, Set, Tuple, Union
 
 from pyspector.verify.sandbox.base import StartError
 
@@ -112,14 +114,29 @@ def _path_skip_reason(src_root: str, rel_posix: str, is_dir: bool) -> Optional[s
     return None
 
 
+def _included(rel: str, include: Optional[Sequence[str]], is_dir: bool) -> bool:
+    """Whether ``rel`` is copied when only ``include`` is: one of those paths, inside one, or (a directory) on the
+    way to one."""
+    if not include:
+        return True
+    for path in include:
+        if rel == path or rel.startswith(path + "/"):
+            return True
+        if is_dir and path.startswith(rel + "/"):
+            return True
+    return False
+
+
 def safe_copy_project(
     src: Union[str, Path],
     dst: Union[str, Path],
     *,
     max_mb: float = 200,
     max_files: int = 100_000,
+    include: Optional[Sequence[str]] = None,
 ) -> CopyManifest:
     """Copy ``src`` to ``dst`` (created) honouring the invariants in the module docstring."""
+    include = [p.strip("/") for p in (include or []) if p and p.strip("/") not in ("", ".")] or None
     src_root = os.path.realpath(os.fspath(src))
     dst_path = os.path.abspath(os.fspath(dst))
     if not os.path.isdir(src_root):
@@ -157,6 +174,8 @@ def safe_copy_project(
                     manifest.skipped.append((rel, reason))
                     skipped_dirs.add(rel)
                     continue
+                if not _included(rel, include, True):
+                    continue
                 kept.append(name)
                 if not dst_real.startswith(os.path.realpath(full) + os.sep):  # never mirror dst's own ancestors
                     os.makedirs(os.path.join(dst_path, *rel.split("/")), exist_ok=True)
@@ -164,6 +183,8 @@ def safe_copy_project(
             for name in sorted(filenames):
                 rel = (rel_dir + "/" + name) if rel_dir else name
                 full = os.path.join(dirpath, name)
+                if not _included(rel, include, False):
+                    continue
                 if os.path.islink(full):
                     _handle_symlink(src_root, dst_path, full, rel, manifest)
                     continue

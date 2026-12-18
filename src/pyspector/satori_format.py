@@ -38,6 +38,11 @@ _TITLES = {
     "unrestricted-upload": "Unrestricted file upload served as a page (stored XSS)",
     "mass-assignment": "Mass assignment of model fields",
 }
+#: sink family -> the title of a class that shares its family with others (an Odoo search evaluated as superuser is no
+#: SQL injection).
+_SINK_TITLES = {
+    "odoo-sudo-search": "Search domain evaluated as superuser (Odoo ORM access bypass)",
+}
 #: PySpector exploitation outcome -> the outcome Satori's parser understands.
 _OUTCOMES = {"verified": "verified", "not-reproduced": "not-reproduced"}
 
@@ -71,8 +76,16 @@ def _mcp_entry(issue: Mapping[str, Any]) -> str:
     return text
 
 
+def _odoo_entry(issue: Mapping[str, Any]) -> str:
+    """The Odoo model method a finding's search domain arrives in (`` `_search` of Odoo model `x.y` ``), or ``""``."""
+    odoo = _mapping(_mapping(issue.get("entry")).get("odoo"))
+    if not odoo.get("model"):
+        return ""
+    return "`%s` of Odoo model `%s`" % (odoo.get("method") or "_search", odoo["model"])
+
+
 def _entry(issue: Mapping[str, Any]) -> str:
-    mcp = _mcp_entry(issue)
+    mcp = _mcp_entry(issue) or _odoo_entry(issue)
     if mcp:
         return mcp
     exploitation = _mapping(issue.get("exploitation"))
@@ -238,7 +251,8 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
         if not file or not line:
             continue
         family = str(issue.get("family") or "")
-        title = _TITLES.get(family) or str(issue.get("description") or issue.get("rule_id") or "Finding").split(".")[0]
+        title = (_SINK_TITLES.get(str(issue.get("sink_family") or "")) or _TITLES.get(family)
+                 or str(issue.get("description") or issue.get("rule_id") or "Finding").split(".")[0])
         where = _entry(issue) or "%s:%d" % (file, line)
         finding: Dict[str, Any] = {
             "title": _one_line("%s in %s" % (title, where)),

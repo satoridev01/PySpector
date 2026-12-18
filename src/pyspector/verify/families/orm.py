@@ -31,16 +31,22 @@ Invariants: those of :mod:`pyspector.verify.families.sql` - harmless read-only p
 recorded in the plan, every proof bound to the planned sink observation, controls attached
 (benign value + contradiction), error pages and payload echoes never counted.
 
+Odoo flavour (sink family ``odoo-sudo-search``, rule ``ORM_SUDO001``): a caller's search domain evaluated as
+superuser is proven with a record count over a protected field the caller cannot read, against a fresh canary
+(oracle kind ``protected-field-differential``, :mod:`pyspector.verify.families._odoo_domain`).
+
 Python 3.9 compatible.
 """
 from __future__ import annotations
 
 import ast
 import re
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from pyspector.findings.model import FindingDescriptor
-from pyspector.verify.families.base import PlanContext
+from pyspector.verify.families import _odoo_domain as _odoo
+from pyspector.verify.families.base import EvalContext, EvalOutcome, PlanContext
+from pyspector.verify.models import ExploitPlan
 from pyspector.verify.families.sql import (
     ORACLE_KIND,
     Located,
@@ -196,9 +202,31 @@ def _sqlalchemy_text(located: Located, descriptor: FindingDescriptor, name: str)
 class OrmVerifier(SqlDifferentialVerifier):
     id = "orm"
     families = ("orm-injection",)
+    oracle_kinds = (ORACLE_KIND, _odoo.ORACLE_KIND)
 
     def analyze(self, ctx: PlanContext) -> SqlContext:
         return analyze_orm_context(ctx.descriptor, self.source_text(ctx))
+
+    # -- the Odoo flavour: a search domain evaluated as superuser -----------------------------------
+    def build_plans(self, ctx: PlanContext) -> List[ExploitPlan]:
+        if _odoo.serves(ctx.descriptor):
+            return _odoo.build_plans(ctx, self)
+        return super().build_plans(ctx)
+
+    def evaluate(self, ctx: EvalContext) -> EvalOutcome:
+        if ctx.plan.oracle.kind == _odoo.ORACLE_KIND:
+            return _odoo.evaluate(ctx)
+        return super().evaluate(ctx)
+
+    def static_refusal(self, descriptor: FindingDescriptor, project_root: Any) -> Optional[str]:
+        if _odoo.serves(descriptor):
+            return _odoo.static_refusal(descriptor)
+        return super().static_refusal(descriptor, project_root)
+
+    def explain(self, plan: ExploitPlan) -> Optional[str]:
+        if plan.oracle.kind == _odoo.ORACLE_KIND:
+            return _odoo.explain(plan)
+        return super().explain(plan)
 
 
 def analyze_orm_context(descriptor: FindingDescriptor, source_text: Optional[str] = None) -> SqlContext:
