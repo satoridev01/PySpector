@@ -113,7 +113,8 @@ def _print_banner() -> None:
     click.echo(click.style(_BANNER))
     click.echo(f"Version: {_get_version()}")
     click.echo("Made with <3 by github.com/ParzivalHack\n")
-    note = get_startup_note()
+    # the first "{" on stdout must be the JSON report's (the spector report contract): a note never carries one
+    note = str(get_startup_note()).replace("{", "(").replace("}", ")")
     click.echo(click.style(f"{note}\n", fg="bright_black", italic=True))
 
 

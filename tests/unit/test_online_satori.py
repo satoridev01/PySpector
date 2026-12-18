@@ -412,7 +412,7 @@ def test_the_key_binds_repository_revision_and_reviewed_evidence():
 def test_sync_report_keeps_only_the_given_findings_with_relative_paths():
     report = sync_report(document(finding(), finding("fp-x")), [finding()], Path("/work/checkout"))
     assert [i["fingerprint"] for i in report["issues"]] == ["fp-1"] and report["issues"][0]["file_path"] == "app.py"
-    assert report["tool"] == "pyspector" and "scan_root" not in report
+    assert report["tool"]["name"] == "pyspector" and "scan_root" not in report
 
 
 def test_satori_error_reads_the_status_from_either_stream():

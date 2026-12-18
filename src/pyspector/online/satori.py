@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 from pyspector.online.delivery import AccountRefusal, RetryLedger
 from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
-from pyspector.satori_format import jsspector_findings
+from pyspector.satori_format import jsspector_findings, tool_identity
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
 #: The exploitability Satori gives an issue its verification-aware parser found proven (``satori-v2 issues``).
@@ -357,6 +357,10 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         issues = _relativize(issues, prefixes)
     report["issues"] = issues
     report["findings"] = jsspector_findings(report)
+    if not isinstance(report.get("tool"), Mapping):
+        # a pending sync queued before reports named their tool
+        scanner = report.get("scanner") if isinstance(report.get("scanner"), Mapping) else {}
+        report["tool"] = tool_identity(scanner.get("version"))
     return report
 
 

@@ -215,6 +215,19 @@ def _render_affected(issue: Mapping[str, Any], file: str, line: int) -> str:
     return "\n\n".join(blocks)
 
 
+#: The name Satori identifies this tool's findings under (part of each finding's fingerprint there): never change it.
+TOOL_NAME = "pyspector"
+
+
+def tool_identity(version: Any) -> Dict[str, str]:
+    """The report's top-level ``tool`` object of the spector report contract: ``{"name", "version"}``."""
+    return {"name": TOOL_NAME, "version": str(version or "unknown")}
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text).split())
+
+
 def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """The report's ``issues`` as the ``findings`` Satori's verification-aware parser reads."""
     out: List[Dict[str, Any]] = []
@@ -228,7 +241,7 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
         title = _TITLES.get(family) or str(issue.get("description") or issue.get("rule_id") or "Finding").split(".")[0]
         where = _entry(issue) or "%s:%d" % (file, line)
         finding: Dict[str, Any] = {
-            "title": "%s in %s" % (title, where),
+            "title": _one_line("%s in %s" % (title, where)),
             "class": str(issue.get("rule_id") or family or "pyspector"),
             "description": str(issue.get("description") or title),
             "severity": str(issue.get("severity") or "").lower() or None,
@@ -272,4 +285,4 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-__all__ = ["jsspector_findings"]
+__all__ = ["TOOL_NAME", "jsspector_findings", "tool_identity"]

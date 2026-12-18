@@ -274,6 +274,9 @@ class Reporter:
             return json.dumps(report, indent=2)
         # v2 top level (additive; the v1 keys above keep their position and shape)
         report["schema_version"] = 2
+        # the spector report contract: Satori recognizes the report, and names its findings, by `tool`
+        from pyspector.satori_format import tool_identity
+        report["tool"] = tool_identity(_PYSPECTOR_VERSION)
         report["scanner"] = {"name": "pyspector", "version": _PYSPECTOR_VERSION}
         revision = _git_revision(self.scan_root)
         if revision:

@@ -14,6 +14,26 @@
     "schema_version": {
       "const": 2
     },
+    "tool": {
+      "type": "object",
+      "description": "The spector report contract: Satori recognizes the report and names its findings by tool.name, which never changes.",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,39}$"
+        },
+        "version": {
+          "type": "string"
+        },
+        "adapter": {
+          "type": "string"
+        }
+      }
+    },
     "scanner": {
       "type": "object",
       "required": [
