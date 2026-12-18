@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from pyspector.satori_format import jsspector_findings  # noqa: E402
+from pyspector.satori_format import satori_findings  # noqa: E402
 from pyspector.verify.engine import VerificationEngine  # noqa: E402
 from pyspector.verify.options import VerifyOptions  # noqa: E402
 from pyspector.verify.sandbox.limits import ResourceLimits  # noqa: E402
@@ -83,7 +83,7 @@ def test_the_argument_of_a_tool_served_over_streamable_http_is_verified(http_ser
     fields = result.to_report_fields("http://app:8000")
     assert fields["exploitation"]["mcp"] == {"server": "mcp", "tool": "count_lines", "transport": "streamable-http"}
     assert "tools/call" in fields["poc"]["command"] and "Mcp-Session-Id: $sid" in fields["poc"]["command"]
-    (published,) = jsspector_findings({"issues": [report_issue(finding, result)]})
+    (published,) = satori_findings({"issues": [report_issue(finding, result)]})
     assert published["title"] == "OS command injection in MCP tool `count_lines` of server `notes`"
     assert "/AV:N/" in published["cvss_vector"] and published["severity"] == "critical"
 
@@ -94,6 +94,6 @@ def test_the_argument_of_a_tool_of_a_stdio_server_is_verified_through_the_bridge
     fields = result.to_report_fields("http://app:8000")
     assert fields["exploitation"]["mcp"]["transport"] == "stdio"
     assert "StdioServerParameters" in fields["poc"]["command"]
-    (published,) = jsspector_findings({"issues": [report_issue(finding, result)]})
+    (published,) = satori_findings({"issues": [report_issue(finding, result)]})
     assert published["title"].endswith("(stdio)")
     assert "/AV:L/" in published["cvss_vector"] and published["severity"] == "medium"

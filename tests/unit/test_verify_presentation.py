@@ -316,7 +316,7 @@ def test_a_relay_failure_is_reported_not_raised():
 # --------------------------------------------------------------------------------------------
 
 def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
-    from pyspector.satori_format import jsspector_findings
+    from pyspector.satori_format import satori_findings
 
     long_body = "<p>%s</p><pre>1193359</pre>%s" % ("x" * 3000, "y" * 3000)
     result = _result("response-contains", {"tokens": ["pysT"], "product": 1193359, "operands": [1229, 971]},
@@ -343,7 +343,7 @@ def test_the_poc_shows_the_evidence_and_satori_gets_the_excerpt(tmp_path):
         assert needle in poc["evidence"], needle
     issue = {"rule_id": "PY001", "family": "code-injection", "file_path": "app.py", "line_number": 3,
              "exploitation": {"outcome": "verified"}, "poc": poc}
-    sent = jsspector_findings({"issues": [issue]})[0]["poc"]
+    sent = satori_findings({"issues": [issue]})[0]["poc"]
     assert "stdout_full" not in sent and sent["stdout"] == poc["stdout"]
     result.presentation["public_callback"] = {"url": "https://abc123.callback.satori.ci/cb/pysT", "relayed": True,
                                               "confirmed": True}

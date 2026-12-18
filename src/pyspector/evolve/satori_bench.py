@@ -16,7 +16,7 @@ As JSSpector's ``build-regression-manifest`` and recipe backtest, on PySpector's
   with A: any case a configuration loses (detection, exploit or fix) is a regression, and a configuration is accepted
   only without one.  The recipe gate (:mod:`pyspector.evolve.gate`) runs the same evaluation on the same cases.
 * :func:`backfill` replays the cases whose Satori finding has no proven fix and, for a fix proven again and approved by
-  the peer review, attaches it to the existing finding (``satori-v2 issue <id> import-jsspector-fix``), as JSSpector's
+  the peer review, attaches it to the existing finding (``satori-v2 issue <id> import-fix``), as JSSpector's
   ``--missing-fixes --sync-fixes``.  An approved model-written fix is kept in the backfill's private replay store
   (``<out>/fix-examples``, :mod:`pyspector.fix.examples`): a later backfill of the same finding on the same file bytes
   tries it first, under the same proof and review.
@@ -616,14 +616,14 @@ def backfill_case(case: Mapping[str, Any], checkout: Path, out_dir: Path, *, cli
     """Replay one case whose Satori finding has no proven fix.  A fix proven again is peer-reviewed; a ``retry_fix``
     verdict makes the model search another fix with every objection so far (as the online run, at most
     ``MAX_PEER_FIX_RETRIES`` times), each proved and reviewed again.  An approved fix (``publish_fixed`` for its
-    exact diff) is imported into the existing finding with ``satori-v2 issue <id> import-jsspector-fix REPORT
+    exact diff) is imported into the existing finding with ``satori-v2 issue <id> import-fix REPORT
     --fingerprint F --attestation VERDICT`` when ``sync`` (else it is only staged).  The report, the verdicts and the
     result stay in ``out_dir/<case>``.  With a private replay store (``fix_examples``) the fix approved before for
     the same bytes is tried first, an approved model-written fix is kept and a replayed fix the reviewer rejects is
     forgotten."""
     from pyspector.online.peer_review import PeerReviewConfig, review_report
     from pyspector.online.pipeline import MAX_PEER_FIX_RETRIES, _accumulate_retry_feedback
-    from pyspector.satori_format import jsspector_findings
+    from pyspector.satori_format import satori_findings
 
     case_dir = Path(out_dir) / case["case_id"]
     shutil.rmtree(str(case_dir / "review"), ignore_errors=True)       # a bundle is never staged over another
@@ -669,13 +669,13 @@ def backfill_case(case: Mapping[str, Any], checkout: Path, out_dir: Path, *, cli
                 if verdict.get("decision") != "publish_fixed":
                     out["status"] = "not-approved"
                 else:
-                    single["findings"] = jsspector_findings(single)
+                    single["findings"] = satori_findings(single)
                     report = write_private(case_dir / "report.json", single)
                     attestation = write_private(case_dir / "verdict.json", verdict)
                     fingerprint = next(f["fingerprint"] for f in single["findings"] if f.get("fingerprint"))
                     out.update(status="approved", fingerprint=fingerprint)
                     if sync:
-                        done = client.run(["issue", case["satori_issue_id"], "import-jsspector-fix", str(report),
+                        done = client.run(["issue", case["satori_issue_id"], "import-fix", str(report),
                                            "--fingerprint", fingerprint, "--attestation", str(attestation)],
                                           timeout_s=300.0)
                         if done.returncode:

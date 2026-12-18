@@ -7,8 +7,8 @@ Explicit opt-in only (``pyspector online --satori-sync``).  For one repository i
 2. derives an idempotency key from the repository, the revision and the exact reviewed evidence, and looks for a
    Satori report already tagged with it (a resumed run never creates a second execution);
 3. otherwise creates ONE private execution with ``satori-v2 local --sync``: the already-proven report is replayed
-   through a tiny command named ``pyspector-jsspector-compat`` (``scan --json``), which selects Satori's
-   verification-aware parser: it reads the report's ``findings`` (see ``pyspector.satori_format``) with the exploit
+   by a tiny command named ``pyspector`` (``scan --json``).  Satori recognizes the report by its content, the
+   ``tool`` it names and its ``findings`` (see ``pyspector.satori_format``), and reads each finding with the exploit
    verdict, the reproduction and the proven fix, so the issues are marked exploitable.  Nothing is re-run or
    weakened.  ``satori-v2`` clones the default branch; the playbook first
    checks out the reviewed revision (or a given branch) so the issues refer to the verified code;
@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 from pyspector.online.delivery import AccountRefusal, RetryLedger
 from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
-from pyspector.satori_format import jsspector_findings, tool_identity
+from pyspector.satori_format import satori_findings, tool_identity
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
 #: The exploitability Satori gives an issue its verification-aware parser found proven (``satori-v2 issues``).
@@ -356,7 +356,7 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         prefixes = tuple(sorted({real.rstrip("/") + "/", str(checkout).rstrip("/") + "/"}, key=len, reverse=True))
         issues = _relativize(issues, prefixes)
     report["issues"] = issues
-    report["findings"] = jsspector_findings(report)
+    report["findings"] = satori_findings(report)
     if not isinstance(report.get("tool"), Mapping):
         # a pending sync queued before reports named their tool
         scanner = report.get("scanner") if isinstance(report.get("scanner"), Mapping) else {}
@@ -445,9 +445,9 @@ def _exploitability(issues: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
     return counts
 
 
-#: The replay's name: Satori picks its verification-aware (JSSpector-format) parser for ``... jsspector ... --json``
-#: and its issues-only PySpector parser for ``pyspector ... -f json``; this name with ``--json`` selects the first.
-REPLAY_NAME = "pyspector-jsspector-compat"
+#: The replay's name: PySpector's own, run with its JSON flag as a scan is (Satori reads the report it prints by
+#: its content).
+REPLAY_NAME = "pyspector"
 _REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 
 

@@ -67,7 +67,8 @@ class FakeSatori:
             commands = [json.loads(line.split("- ", 1)[1]) for line in yml.splitlines() if line.startswith("    - ")]
             self.commands = commands
             command = commands[-1]
-            assert command.endswith(" scan --json .") and Path(command.split()[0]).name == "pyspector-jsspector-compat"
+            # PySpector's own name and JSON flag: Satori reads the report by its content (its tool and findings)
+            assert command.endswith(" scan --json .") and Path(command.split()[0]).name == "pyspector"
             out = subprocess.run(command.split()[0], capture_output=True, text=True, check=True).stdout
             report = json.loads(out)
             self.staged = {"report": report, "args": args}

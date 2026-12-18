@@ -1,17 +1,15 @@
-"""PySpector findings in the shape Satori's verification-aware parser reads (JSSpector's ``findings``).
+"""PySpector's findings as the spector report contract states them for Satori.
 
-Satori parses ``pyspector ... -f json`` with a parser that keeps only rule/file/line/severity of ``issues``: the
-exploit proof, the reproduction and the proven fix never reach it, so a verified finding cannot be marked
-exploitable nor turned into a private security advisory for the maintainers.  Satori's JSSpector parser does read
-them: a top-level ``findings`` array whose entries carry ``title``/``class``/``description``/``sink``/
-``severity``, an inline ``exploitation`` verdict with its ``poc`` (reproduction command + output + evidence) and a ``fix``
-(unified diff + the outcome of proving it).  The JSON v2 report therefore also carries ``findings`` in exactly that
-shape (``issues`` is unchanged for every existing consumer), and the Satori sync replays it under a command name
-that selects that parser (``pyspector-jsspector-compat scan --json``).
+Satori recognizes a verifier's JSON report by its content, whatever the command that printed it: a top-level
+``tool`` object (``{"name": "pyspector", "version": <release>}``, :func:`tool_identity`) and a ``findings`` array
+whose entries carry ``title`` (one line), ``class``, ``description`` and ``sink`` (``file``, ``line``), here also the
+``severity``, an inline ``exploitation`` verdict with its ``poc`` (reproduction command + output + evidence) and a
+``fix`` (unified diff + the outcome of proving it).  Satori identifies each finding under ``tool.name``, so the proof
+and the proven fix reach its issues.  The JSON v2 report carries those ``findings`` beside ``issues``, which stays
+unchanged for every other consumer, and the Satori sync of the online passes sends the same report.
 
-Satori labels what that parser reads as ``jsspector`` (fixed in its parser).  The finding uses the same concise
-presentation as native JSSpector findings: the title and description state the vulnerability, while Satori's
-official proof and fix panels render the structured ``poc`` and ``fix`` exactly once.
+The title and description state the vulnerability, while Satori's proof and fix panels render the structured ``poc``
+and ``fix`` exactly once.
 
 Python 3.9 compatible.
 """
@@ -43,7 +41,7 @@ _TITLES = {
 _SINK_TITLES = {
     "odoo-sudo-search": "Search domain evaluated as superuser (Odoo ORM access bypass)",
 }
-#: PySpector exploitation outcome -> the outcome Satori's parser understands.
+#: PySpector exploitation outcome -> the outcome the report contract states.
 _OUTCOMES = {"verified": "verified", "not-reproduced": "not-reproduced"}
 
 
@@ -241,8 +239,8 @@ def _one_line(text: str) -> str:
     return " ".join(str(text).split())
 
 
-def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """The report's ``issues`` as the ``findings`` Satori's verification-aware parser reads."""
+def satori_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The report's ``issues`` as the contract's ``findings`` Satori reads."""
     out: List[Dict[str, Any]] = []
     for issue in document.get("issues") or []:
         if not isinstance(issue, Mapping):
@@ -299,4 +297,4 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-__all__ = ["TOOL_NAME", "jsspector_findings", "tool_identity"]
+__all__ = ["TOOL_NAME", "satori_findings", "tool_identity"]

@@ -647,9 +647,9 @@ class VerificationResult:
         return [n for n in dict.fromkeys(out) if n]
 
     def to_report_fields(self, base_url: str = "http://127.0.0.1:8000") -> Dict[str, Any]:
-        """JSON v2 per-finding fields, shaped like JSSpector's so Satori's existing verification
-        plumbing can consume them: ``exploitation`` (outcome/how/reason/tried + rich proof) and, when
-        verified, ``poc`` (reproduction command + bounded evidence)."""
+        """JSON v2 per-finding fields the report contract's findings carry to Satori: ``exploitation``
+        (outcome/how/reason/tried + rich proof) and, when verified, ``poc`` (reproduction command +
+        bounded evidence)."""
         errors = self.proof_errors() if self.outcome == "verified" else []
         outcome = self.outcome if not errors else "inconclusive"
         exploitation: Dict[str, Any] = {

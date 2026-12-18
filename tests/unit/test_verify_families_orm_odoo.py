@@ -11,7 +11,7 @@ import pytest
 from pyspector.cvss_rating import rate
 from pyspector.findings.model import (ArgumentInfo, EntryContext, FindingDescriptor, Location, OdooContext, SinkInfo,
                                       SourceInfo)
-from pyspector.satori_format import jsspector_findings
+from pyspector.satori_format import satori_findings
 from pyspector.verify.adapters.base import RouteSpec
 from pyspector.verify.adapters.odoo import ADAPTER
 from pyspector.verify.families.base import EvalContext, PlanContext, get_verifier
@@ -203,6 +203,6 @@ def test_a_verified_search_reports_its_odoo_entry_rating_and_title():
     issue.update(fields)
     rating = rate(issue)
     assert rating is not None and rating.vector == "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N"
-    (published,) = jsspector_findings({"issues": [issue]})
+    (published,) = satori_findings({"issues": [issue]})
     assert published["title"] == ("Search domain evaluated as superuser (Odoo ORM access bypass) in `_search` of "
                                   "Odoo model `x_rental.lease`")

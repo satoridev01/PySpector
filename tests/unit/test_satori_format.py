@@ -6,7 +6,7 @@ import json
 
 from cvss import CVSS4
 
-from pyspector.satori_format import jsspector_findings
+from pyspector.satori_format import satori_findings
 
 VERIFIED = {
     "rule_id": "PY-SQLI-001", "cwe": "CWE-89", "description": "SQL injection: a query is built from user input.",
@@ -33,7 +33,7 @@ VERIFIED = {
 
 
 def test_a_verified_finding_carries_its_proof_reproduction_and_fix():
-    (f,) = jsspector_findings({"issues": [VERIFIED]})
+    (f,) = satori_findings({"issues": [VERIFIED]})
     assert f["title"] == "SQL injection in GET /search"
     assert f["class"] == "PY-SQLI-001" and f["cwe"] == "CWE-89"
     # PySpector's own CVSS 4.0 rating travels with the finding: an injection into a query that reads, reached without
@@ -69,7 +69,7 @@ def test_a_verified_finding_uses_the_runtime_route_when_the_static_router_path_i
         plan={"method": "GET", "path": "/api/v1/tools/website-meta/"},
     )
 
-    (finding,) = jsspector_findings({"issues": [issue]})
+    (finding,) = satori_findings({"issues": [issue]})
 
     assert finding["title"] == "SQL injection in GET /api/v1/tools/website-meta/"
     assert finding["entry"] == "GET /api/v1/tools/website-meta/"
@@ -82,7 +82,7 @@ def test_a_verified_finding_whose_payload_travels_in_the_path_is_named_by_its_ro
         "method": "GET", "path": "/api/story/<canary-dir>/pys7e3005ddc4eabb21_secret", "encoding": "path",
         "route": "/api/story/{story_id}"})
 
-    (finding,) = jsspector_findings({"issues": [issue]})
+    (finding,) = satori_findings({"issues": [issue]})
 
     assert finding["title"] == "Path traversal in GET /api/story/{story_id}"
     assert finding["entry"] == "GET /api/story/{story_id}"
@@ -113,7 +113,7 @@ def test_affected_renders_file_line_numbers_and_the_annotated_source_to_sink_tra
              "location": {"file": "casmonitor.py", "line": 3401}},
         ],
     })
-    (finding,) = jsspector_findings({"issues": [issue]})
+    (finding,) = satori_findings({"issues": [issue]})
     affected = finding["affected"]
     assert affected.startswith("- `casmonitor.py`\n\n  ```python")
     assert "3341  @app.route('/api/terminal/execute', methods=['POST'])" in affected
@@ -129,7 +129,7 @@ def test_unverified_outcomes_map_to_the_parser_scale_and_static_findings_have_no
     def one(outcome, **extra):
         issue = dict(VERIFIED, exploitation=dict({"outcome": outcome, "tried": 2}, **extra))
         issue.pop("poc")
-        return jsspector_findings({"issues": [issue]})[0]
+        return satori_findings({"issues": [issue]})[0]
 
     assert one("not-reproduced")["exploitation"] == {"outcome": "not-reproduced", "tried": 2}
     assert one("inconclusive", reason="timeout")["exploitation"]["outcome"] == "skipped"
@@ -147,19 +147,19 @@ def test_a_finding_in_an_mcp_tool_is_named_by_the_tool_and_a_stdio_one_rated_loc
                         "mcp": {"server": "mcp", "name": "notes", "tool": "count_lines", "api": "fastmcp"}},
                  exploitation=dict(VERIFIED["exploitation"], plan={"method": "POST", "path": "/mcp"},
                                    mcp={"server": "mcp", "tool": "count_lines", "transport": "stdio"}))
-    (f,) = jsspector_findings({"issues": [issue]})
+    (f,) = satori_findings({"issues": [issue]})
     assert f["title"] == "OS command injection in MCP tool `count_lines` of server `notes` (stdio)"
     assert f["entry"] == "MCP tool `count_lines` of server `notes` (stdio)"
     assert "/AV:L/" in f["cvss_vector"] and f["severity"] == "medium"
     unverified = dict(issue, exploitation={"outcome": "not-reproduced", "tried": 1})
-    (g,) = jsspector_findings({"issues": [unverified]})
+    (g,) = satori_findings({"issues": [unverified]})
     assert g["title"] == "OS command injection in MCP tool `count_lines` of server `notes`"
 
 
 def test_a_plain_static_issue_is_located_by_its_v1_fields_and_unlocated_issues_are_dropped():
     plain = {"rule_id": "PY-X", "description": "Use of eval. Avoid it.", "file_path": "m.py", "line_number": 3,
              "severity": "High", "code": "eval(x)"}
-    (f,) = jsspector_findings({"issues": [plain, {"rule_id": "PY-Y", "description": "d"}]})
+    (f,) = satori_findings({"issues": [plain, {"rule_id": "PY-Y", "description": "d"}]})
     assert f["title"] == "Use of eval in m.py:3"
     assert f["sink"] == {"file": "m.py", "line": 3}
     assert f["affected"] == "- `m.py`\n\n  ```python\n  3  eval(x)  # [1] VULNERABLE: attacker input reaches PY-X\n  ```"

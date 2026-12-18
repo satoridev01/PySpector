@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 from pyspector.findings import enrich
-from pyspector.satori_format import jsspector_findings
+from pyspector.satori_format import satori_findings
 from pyspector.verify.engine import VerificationEngine
 from pyspector.verify.options import VerifyOptions
 from pyspector.verify.sandbox.limits import ResourceLimits
@@ -154,7 +154,7 @@ def test_the_superuser_search_of_the_callers_domain_is_verified(tree, finding, m
              "file_path": finding.file_path, "line_number": finding.line_number, "severity": finding.severity,
              "description": finding.description, "entry": finding.entry.to_dict(), "sink": finding.sink.to_dict()}
     issue.update(fields)
-    (published,) = jsspector_findings({"issues": [issue]})
+    (published,) = satori_findings({"issues": [issue]})
     assert published["title"] == ("Search domain evaluated as superuser (Odoo ORM access bypass) in `_search` of "
                                   "Odoo model `x_rental.lease`")
     assert "/PR:L/" in published["cvss_vector"] and "/VC:H/VI:N/" in published["cvss_vector"]

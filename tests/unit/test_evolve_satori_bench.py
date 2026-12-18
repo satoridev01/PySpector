@@ -224,7 +224,7 @@ def test_an_approved_proven_fix_is_imported_into_the_existing_finding(tmp_path):
                            reviewer=w["reviewer"], replayer=w["replayer"])
     assert out["status"] == "imported" and out["imported"] is True
     (args,) = w["calls"]
-    assert args[:4] == ["issue", "I" * 21, "import-jsspector-fix", str(tmp_path / "backfill" / "case-000000000001" / "report.json")]
+    assert args[:4] == ["issue", "I" * 21, "import-fix", str(tmp_path / "backfill" / "case-000000000001" / "report.json")]
     assert args[4:6] == ["--fingerprint", "f" * 40] and args[6] == "--attestation"
     # what satori-v2 checks: one finding of that fingerprint, verified, a proven diff; a verdict approving that diff
     report = json.loads(Path(args[3]).read_text())

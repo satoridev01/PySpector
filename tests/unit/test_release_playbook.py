@@ -71,9 +71,9 @@ def test_test_step_contract():
                    "PYSPECTOR_VERIFY_PROGRESS=1", "--verify strict", "--fix", "--allow-incomplete", "--json",
                    "scan ."):
         assert needle in TEST, needle
-    # the report reaches Satori's verification-aware parser (the name and --json PySpector's online sync uses);
-    # "-f json" would select the parser that keeps only rule, file and line
-    assert "pyspector-jsspector-compat scan . --json" in TEST and "-f json" not in TEST
+    # PySpector runs under its own name with its JSON flag: Satori recognizes the report by its content (the tool it
+    # names and its findings), whatever the command
+    assert "pyspector scan . --json" in TEST and "jsspector" not in TEST
     assert "--runtime" in TEST and "exit 2" in TEST
     for forbidden in ("corpus", "git push", "evolve"):
         assert forbidden not in TEST.replace("# Reads the stable corpus bundled in the binary; Satori jobs never write to it.", "")
@@ -139,8 +139,7 @@ def test_install_succeeds_against_simulated_release(env, release_dir, tmp_path):
     assert binary.is_file() and os.access(binary, os.X_OK)
     out = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
     assert out.stdout.strip() == "pyspector 0.0.0"
-    alias = binary.parent / "pyspector-jsspector-compat"          # the name the test step runs the scan under
-    assert alias.resolve() == binary.resolve()
+    assert sorted(p.name for p in binary.parent.iterdir()) == ["pyspector"]   # the binary alone, under its name
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith("tmp.")]
     assert leftovers == []  # the install temp dir is cleaned up
 
@@ -200,7 +199,6 @@ def run_test_step(env, tmp_path, docker_ok, satori_container):
     bindir.mkdir(parents=True, exist_ok=True)
     _shim(bindir / "pyspector",
           'echo "ARGS: $*"; echo "DISPOSABLE=${PYSPECTOR_DISPOSABLE:-unset} PROGRESS=${PYSPECTOR_VERIFY_PROGRESS:-unset}"\n')
-    (bindir / "pyspector-jsspector-compat").symlink_to(bindir / "pyspector")     # as the install step leaves it
     shims = Path(env["PATH"].split(":")[0])
     _shim(shims / "docker", "exit %d\n" % (0 if docker_ok else 1))
     if satori_container:

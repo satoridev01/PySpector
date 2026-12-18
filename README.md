@@ -851,15 +851,17 @@ unchanged. The example above, shortened:
                                {"name": "controls-preserved", "passed": true}, {"name": "restore-and-reproduce", "passed": true}]}
     }
   }],
-  "schema_version": 2, "scanner": {"name": "pyspector", "version": "0.2.2"},
+  "schema_version": 2, "tool": {"name": "pyspector", "version": "0.2.2-beta-satori.7"},
+  "scanner": {"name": "pyspector", "version": "0.2.2-beta-satori.7"},
   "verify": {"mode": "strict", "runtime": "docker", "summary": {"total": 1, "verified": 1, "fixes_proven": 1}},
   "findings": [{"title": "OS command injection in GET /ping", "severity": "critical", "security_severity": "9.3",
                 "cvss_vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", "...": "..."}]
 }
 ```
 
-`findings` repeats the issues in the form Satori reads: a title, a CVSS 4.0 vector and score derived from the proof,
-and the annotated path from the route to the sink. When the scanned directory is a git checkout, `git.revision`
+`tool` names PySpector and its release, and `findings` repeats the issues in the form Satori reads: a title, a CVSS
+4.0 vector and score derived from the proof, and the annotated path from the route to the sink. Satori recognizes the
+report by those two, whatever the command that printed it, and files each finding under `tool.name`. When the scanned directory is a git checkout, `git.revision`
 records the commit.
 
 Other fields appear when they apply: `exploitation.timing` with `signal_s`, `extended_s` and `cut_s` ([time
@@ -1438,7 +1440,7 @@ to verify.
 **Prerequisites by feature.** Verification: Docker (or a disposable environment for `--runtime local`; XSS and
 served-upload checks there need the `.[browser]` extra, Playwright). AI lanes, peer review and `evolve repair`: the
 `claude` command. `pyspector online`: a GitHub token. Filing in Satori and `pyspector evolve manifest|backfill`: the
-`satori-v2` command and a Satori profile (`--satori-profile` or `SATORI_PROFILE`). `pyspector evolve gate`: the
+`satori-v2` command of `satori-ci` 2.0.6 or later (a backfill attaches a fix with `issue import-fix`) and a Satori profile (`--satori-profile` or `SATORI_PROFILE`). `pyspector evolve gate`: the
 benchmark (`evolve manifest`), its checkouts and Docker.
 
 **Environment variables.**

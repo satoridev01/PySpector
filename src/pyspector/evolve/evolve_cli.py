@@ -138,7 +138,7 @@ def gate_command(out_dir: Path, corpus_dir: Optional[Path], limit: int, attempt_
 @evolve.command("backfill", help="Replay the benchmark's cases whose Satori finding has no proven fix: scan, "
                                  "verify and fix the pinned revision again (model fix candidates included, each "
                                  "proved), have a proven fix peer-reviewed, and with --sync-fixes attach an approved "
-                                 "fix to the existing finding (satori-v2 issue ID import-jsspector-fix).  Without "
+                                 "fix to the existing finding (satori-v2 issue ID import-fix).  Without "
                                  "--sync-fixes nothing reaches Satori: the report and the verdict are staged.")
 @click.option("--dir", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=SB.DEFAULT_DIR,
               show_default=True)

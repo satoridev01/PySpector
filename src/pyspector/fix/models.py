@@ -119,8 +119,8 @@ class FixResult:
         )
 
     def to_report_fields(self) -> Dict[str, Any]:
-        """JSON v2 per-finding ``fix`` object, a superset of JSSpector's (``diff``/``outcome``/
-        ``strategy``/``file``/``benign_status``) so Satori's PR workflow can consume it."""
+        """JSON v2 per-finding ``fix`` object; the report contract's findings carry its ``diff``/
+        ``outcome``/``strategy``/``file``/``benign_status`` to Satori, whose PR workflow consumes them."""
         errors = self.proof_errors() if self.outcome == "proven" else []
         outcome = self.outcome if not errors else "unproven"
         fix: Dict[str, Any] = {"outcome": outcome}
