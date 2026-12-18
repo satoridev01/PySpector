@@ -193,7 +193,8 @@ def _echo_err(message: str) -> None:
                    "vulnerable-by-design demos), which an online run records but skips by default.")
 @click.option("--analyze-uncontactable", "analyze_uncontactable", is_flag=True, default=False,
               help="Also analyze repositories whose maintainers publish no contact channel (an email, a LinkedIn "
-                   "profile, GitHub private vulnerability reporting), which an online run skips by default.")
+                   "profile, GitHub private vulnerability reporting, a security policy), which an online run skips "
+                   "by default.")
 @click.option("--analyze-reported", "analyze_reported", is_flag=True, default=False,
               help="Also analyze repositories Satori already holds an issue or advisory for, which a run with "
                    "--satori-sync skips by default.")

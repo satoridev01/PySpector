@@ -62,13 +62,15 @@ def test_profile_readme_keeps_only_presented_contacts():
 
 
 def owner_answer(*, owner_type="User", email="", socials=(), policy_url=None, profile=None, policies=None,
-                 errors=()):
+                 errors=(), default_branch="main", root_policy=False):
     """GitHub's answer to ``OWNER_QUERY`` (as observed: a missing profile or ``.github`` repository is a NOT_FOUND
-    error on that part, the others still answered)."""
+    error on that part, the others still answered; a path missing from the default branch is ``null``)."""
     holder = {"__typename": owner_type, "email": email}
     if owner_type == "User":
         holder["socialAccounts"] = {"nodes": [{"provider": p, "url": u} for p, u in socials]}
     data = {"repository": {"isSecurityPolicyEnabled": policy_url is not None, "securityPolicyUrl": policy_url,
+                           "defaultBranchRef": {"name": default_branch},
+                           "securityPolicyFile": {"__typename": "Blob"} if root_policy else None,
                            "owner": holder},
             "profile": {"readme": {"text": profile, "isTruncated": False}} if profile is not None else None,
             "policies": {place: {"text": text, "isTruncated": False} if text else None
@@ -131,6 +133,25 @@ def test_a_foreign_policy_url_is_refused_and_unanswered_pvr_is_unknown():
     nobody = repository_contacts("acme/app", None, FakeGitHub({}))
     assert nobody.security_advisories == "disabled" and not nobody.errors      # no profile, no .github: nothing failed
     assert contact_skip_reason(nobody) == "no-contact-channel"
+
+
+def test_a_security_policy_is_a_channel_linked_as_the_security_md_of_the_default_branch():
+    # as observed: GitHub shows the repository a policy, its SECURITY.md (at the root) points to a web page and names
+    # no email, and the repository takes no private reports
+    gh = FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": False}},
+                    owner_answer(owner_type="Organization", policy_url="https://github.com/acme/app/security/policy",
+                                 default_branch="20.0", root_policy=True))
+    found = repository_contacts("acme/app", None, gh, first_channel=True)
+    assert found.security_policy_url == "https://github.com/acme/app/blob/20.0/SECURITY.md"
+    assert found.reachable and contact_skip_reason(found) is None and not found.emails
+    assert gh.paths == []                                                     # no private reporting request
+    full = repository_contacts("acme/app", None, gh)
+    assert full.security_advisories == "disabled" and full.reachable
+    assert full.to_dict()["security_policy_url"] == "https://github.com/acme/app/blob/20.0/SECURITY.md"
+    # a policy outside the root of the default branch: GitHub's policy page
+    elsewhere = FakeGitHub({}, owner_answer(policy_url="https://github.com/acme/app/security/policy"))
+    assert repository_contacts("acme/app", None, elsewhere).security_policy_url == \
+        "https://github.com/acme/app/security/policy"
 
 
 def test_an_archived_repository_takes_no_private_reports_rather_than_failing_unknown():
@@ -393,9 +414,12 @@ def test_an_online_run_skips_a_repository_nobody_can_be_told_about_before_scanni
     assert "GitHub's API budget is spent" in r.reason
     r = run("reporting", FakeGitHub({"/repos/acme/app/private-vulnerability-reporting": {"enabled": True}}))
     assert "scan failed: RuntimeError: scanned" in r.reason and len(scanned) == 1
+    r = run("policy", FakeGitHub({}, owner_answer(policy_url="https://github.com/acme/app/security/policy",
+                                                  root_policy=True)))
+    assert "scan failed: RuntimeError: scanned" in r.reason and len(scanned) == 2
     unchecked = FakeGitHub({})
     r = run("unchecked", unchecked, analyze_uncontactable=True)
-    assert len(scanned) == 2 and unchecked.paths == [] and unchecked.queries == []
+    assert len(scanned) == 3 and unchecked.paths == [] and unchecked.queries == []
     # a reachable repository that verifies keeps every channel for its synchronization
     ctx = make_ctx(tmp_path / "verified", pipeline=verified_pipeline())
     ctx.github = FakeGitHub({}, owner_answer(email="ann@corp.io"))

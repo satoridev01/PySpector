@@ -1074,10 +1074,11 @@ command for the AI lanes and the peer review; and the `satori-v2` command with a
   `--min-stars`, `--limit`, `--language` (default `Python`) and `--max-size-kb` (default 100 MiB, checked again after
   cloning). The window is split by push date to get past GitHub's limit of 1,000 results per search, and the parts
   already covered are remembered. `--repos FILE` replaces discovery with a list of repositories or local paths.
-- *Only if the developers can be told privately*: GitHub's private vulnerability reporting, an email address in a
-  security policy (`SECURITY.md`, `security.txt`), in packaging metadata, contact files or the README/CONTRIBUTING, the
-  owner's public email or profile README, or a LinkedIn profile the owner lists on GitHub. `--analyze-uncontactable`
-  analyzes the others too.
+- *Only if the developers can be told*: GitHub's private vulnerability reporting, a security policy GitHub shows for
+  the repository (`SECURITY.md`: Satori links it on the issue, so a person reads how the developers take reports when
+  no email is found), an email address in a security policy (`SECURITY.md`, `security.txt`), in packaging metadata,
+  contact files or the README/CONTRIBUTING, the owner's public email or profile README, or a LinkedIn profile the owner
+  lists on GitHub. `--analyze-uncontactable` analyzes the others too.
 - *Not twice*: with `--satori-sync`, repositories Satori already holds an issue or an advisory for are skipped. The
   list is read before the first repository (a pass whose listing fails does not start) and again every 30 minutes, and
   a repository filed during the pass joins it at once. `--analyze-reported` analyzes them anyway.

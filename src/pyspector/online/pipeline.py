@@ -5,7 +5,8 @@
 1. **clone** the pinned commit (``github.clone_repo``: hardened, shallow, size-checked; a local path only
    when ``--local-only`` allows it) into ``runs/<owner>__<repo>/checkout``;
    **contacts**: unless ``--analyze-uncontactable``, a GitHub repository whose maintainers publish no channel (an
-   email, a LinkedIn profile, private vulnerability reporting: ``online.contacts``) is skipped before the scan, and
+   email, a LinkedIn profile, private vulnerability reporting, a security policy: ``online.contacts``) is skipped
+   before the scan, and
    one whose channels GitHub did not answer for is retried later;
 2. **scan** with the same code path as ``pyspector scan`` (:func:`scan_repository` calls
    ``get_python_file_asts`` + ``run_scan`` exactly like ``cli._execute_scan``: same config, recipe-extended
@@ -1931,7 +1932,8 @@ def _contact_skip(ctx: RepoContext, checkout: Path, name: str) -> Tuple[Any, Opt
     reason = contact_skip_reason(found)
     if reason == "no-contact-channel":
         return found, ("skipped", False,
-                       "no contact channel: no email, LinkedIn profile or private vulnerability reporting")
+                       "no contact channel: no email, LinkedIn profile, private vulnerability reporting or "
+                       "security policy")
     if reason == "contactability-unknown":
         spent = (" (GitHub's API budget is spent: retried after its reset, in %ds)" % found.retry_after
                  if found.retry_after else "")

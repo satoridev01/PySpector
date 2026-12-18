@@ -5,8 +5,10 @@ every channel of a repository with verified findings, so the maintainers of the 
 told privately how their software was built, shown vulnerable and fixed.  Sources, from most to least specific:
 
 * GitHub private vulnerability reporting (``security_advisories``: ``enabled`` / ``disabled`` / ``unknown``);
-* the security policy GitHub shows for the repository (its URL) and the default SECURITY.md of the owner's
-  ``.github`` repository;
+* the security policy GitHub shows for the repository, a channel by itself: it says how the maintainers take reports,
+  and a person reads it when no email is found (Satori links it on the issue; an advisory still needs private
+  vulnerability reporting).  Its link is the ``SECURITY.md`` at the root of the default branch, else GitHub's policy
+  page; the default SECURITY.md of the owner's ``.github`` repository is read for emails;
 * tracked repository metadata in the checkout: ``SECURITY.md`` / ``security.txt``; ``pyproject.toml``, ``setup.cfg``
   and ``setup.py`` maintainer and author emails; ``CONTACT`` / ``MAINTAINERS`` / ``AUTHORS``; and lines of the root
   README / CONTRIBUTING that mention security or contact.  Vendored and build directories are ignored, since they
@@ -272,6 +274,8 @@ OWNER_QUERY = """query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     isSecurityPolicyEnabled
     securityPolicyUrl
+    defaultBranchRef { name }
+    securityPolicyFile: object(expression: "HEAD:SECURITY.md") { __typename }
     owner {
       __typename
       ... on User { email socialAccounts(first: 100) { nodes { provider url } } }
@@ -308,6 +312,19 @@ def _policy_url(value: Any, repository: str) -> Optional[str]:
     return value
 
 
+def _policy_file_url(repo: Dict[str, Any], repository: str) -> Optional[str]:
+    """The ``SECURITY.md`` at the root of the default branch, as GitHub shows the file (``/blob/<branch>/SECURITY.md``),
+    when the repository has one there; ``None`` otherwise (the policy lives elsewhere, e.g. in the owner's ``.github``
+    repository, and GitHub's policy page shows it)."""
+    blob = repo.get("securityPolicyFile")
+    branch = repo.get("defaultBranchRef")
+    name = branch.get("name") if isinstance(branch, dict) else None
+    if not (isinstance(blob, dict) and blob.get("__typename") == "Blob" and isinstance(name, str) and name.strip()):
+        return None
+    return _policy_url("https://github.com/%s/blob/%s/SECURITY.md" % (repository, urllib.parse.quote(name, safe="/")),
+                       repository)
+
+
 def owner_contacts(client: Any, repository: str, found: "RepositoryContacts") -> List[Contact]:
     """The owner and policy contacts of ``repository`` (:data:`OWNER_QUERY`): its emails are returned, its LinkedIn
     profiles and security policy URL go to ``found``; a lookup GitHub did not answer is added to ``found.errors``."""
@@ -332,7 +349,8 @@ def owner_contacts(client: Any, repository: str, found: "RepositoryContacts") ->
         return []
     contacts: List[Contact] = []
     if repo.get("isSecurityPolicyEnabled"):
-        found.security_policy_url = _policy_url(repo.get("securityPolicyUrl"), repository)
+        found.security_policy_url = (_policy_file_url(repo, repository)
+                                     or _policy_url(repo.get("securityPolicyUrl"), repository))
     policies = data.get("policies") if isinstance(data.get("policies"), dict) else {}
     for place in ("github", "root", "docs"):
         text = _blob_text(policies.get(place))
@@ -363,7 +381,10 @@ class RepositoryContacts:
 
     @property
     def reachable(self) -> bool:
-        return self.security_advisories == "enabled" or bool(self.emails) or bool(self.socials)
+        """Private vulnerability reporting, an email, a LinkedIn profile or a security policy reach the
+        maintainers."""
+        return (self.security_advisories == "enabled" or bool(self.emails) or bool(self.socials)
+                or bool(self.security_policy_url))
 
     def email_dicts(self) -> List[Dict[str, str]]:
         return [{"email": e, "source": s, "confidence": c} for e, s, c in self.emails]
@@ -402,7 +423,7 @@ def repository_contacts(repository: str, checkout: Optional[Path], client: Any =
     contacts: List[Contact] = list(contacts_from_checkout(checkout)) if checkout is not None else []
     if client is not None and not (first_channel and contacts):
         contacts.extend(owner_contacts(client, repository, found))
-        if not (first_channel and (contacts or found.socials)):
+        if not (first_channel and (contacts or found.socials or found.security_policy_url)):
             try:
                 pvr = has_pvr(client, repository)
             except RateLimitExceeded as exc:
@@ -416,7 +437,7 @@ def repository_contacts(repository: str, checkout: Optional[Path], client: Any =
 
 def contact_skip_reason(found: RepositoryContacts) -> Optional[str]:
     """Why an online run does not analyze a repository (as JSSpector's ``contact_skip_reason``): ``None`` when its
-    maintainers can be reached (an email, a LinkedIn profile or private vulnerability reporting);
+    maintainers can be reached (an email, a LinkedIn profile, private vulnerability reporting or a security policy);
     ``contactability-unknown`` when a lookup GitHub did not answer might have found one; else
     ``no-contact-channel``."""
     if found.reachable:
