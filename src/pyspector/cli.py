@@ -8,7 +8,6 @@ import sys
 import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
-from importlib.metadata import version as _pkg_version, PackageNotFoundError
 from pathlib import Path
 from typing import Optional, Dict, Any, List, cast
 
@@ -98,10 +97,9 @@ _SEV_COLOR: Dict[str, str] = {
 
 
 def _get_version() -> str:
-    try:
-        return _pkg_version("pyspector")
-    except PackageNotFoundError:
-        return "unknown"
+    from pyspector.build_info import current_version
+
+    return current_version("unknown")
 
 
 def _print_banner() -> None:

@@ -1,6 +1,5 @@
 import json
 import html as html_module
-import importlib.metadata
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -32,11 +31,10 @@ _SEVERITY_TO_SARIF_LEVEL = {
 
 
 def _get_version():
-    """Return installed PySpector version dynamically."""
-    try:
-        return importlib.metadata.version("pyspector")
-    except importlib.metadata.PackageNotFoundError:
-        return "dev"
+    """The release this PySpector's build recorded, else the installed package's version."""
+    from pyspector.build_info import current_version
+
+    return current_version("dev")
 
 
 _PYSPECTOR_VERSION = _get_version()

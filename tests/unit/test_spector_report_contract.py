@@ -108,3 +108,34 @@ def test_the_released_binary_names_its_baked_version_in_the_report(projects, mon
     report = json.loads(Reporter([], "json", scan_root=vulnerable).generate())
     assert report["tool"] == {"name": "pyspector", "version": "9.9.9-test-satori.1"}
     assert cli_module._get_version() == "9.9.9-test-satori.1"
+
+
+def test_a_source_snapshot_names_the_release_its_build_recorded(tmp_path, monkeypatch):
+    """An online pass runs a source snapshot, whose installed metadata only knows the code's version: the release the
+    snapshot recorded beside the package is the report's tool.version and the banner's."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from pyspector import build_info
+
+    assert build_info.recorded_version(tmp_path) is None
+    (tmp_path / build_info.BUILD_INFO).write_text('{"version": "0.2.2-beta-satori.7-3-gabc1234"}\n')
+    assert build_info.recorded_version(tmp_path) == "0.2.2-beta-satori.7-3-gabc1234"
+    (tmp_path / build_info.BUILD_INFO).write_text("not json\n")
+    assert build_info.recorded_version(tmp_path) is None
+    monkeypatch.setattr(build_info, "recorded_version", lambda package_dir=None: "0.2.2-beta-satori.7-3-gabc1234")
+    from pyspector import reporting
+
+    assert cli_module._get_version() == reporting._get_version() == "0.2.2-beta-satori.7-3-gabc1234"
+    # a fresh process of a snapshot: the report a scan prints names the recorded release
+    snapshot = tmp_path / "snap"
+    package = Path(build_info.__file__).resolve().parent
+    (snapshot / "pyspector").mkdir(parents=True)
+    for name in ("build_info.py", "__init__.py"):
+        (snapshot / "pyspector" / name).write_bytes((package / name).read_bytes())
+    (snapshot / "pyspector" / build_info.BUILD_INFO).write_text('{"version": "0.2.2-beta-satori.8"}\n')
+    out = subprocess.run([sys.executable, "-c", "from pyspector.build_info import current_version; "
+                          "print(current_version('dev'))"], capture_output=True, text=True,
+                         env=dict(os.environ, PYTHONPATH=str(snapshot)), timeout=60)
+    assert out.stdout.strip() == "0.2.2-beta-satori.8", out.stderr

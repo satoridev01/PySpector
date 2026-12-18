@@ -86,3 +86,6 @@ runs/
 
 # the benchmark of real findings names third-party repositories: private, never committed
 /corpus/regressions/satori/
+
+# the release a source snapshot records (pyspector.build_info): written in snapshots, never committed
+/src/pyspector/_build_info.json
