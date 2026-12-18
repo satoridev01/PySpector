@@ -13,6 +13,9 @@ Invariants
       recreated with a relative target, any other (absolute, escaping, dangling) is skipped and
       recorded, so a copy can never reach host files through a link.
     * The copy is bounded (``max_mb``/``max_files``); exceeding either raises :class:`TreeCopyError`.
+    * ``exclude`` names project-relative paths left out as well: what the application's adapter leaves out of its
+      sandbox copies (an Odoo tree's translation catalogs, 900 of its 1,227 MB), which the replay of an exploit on
+      the copy would leave out again.
 
 Python 3.9 compatible, standard library only.
 """
@@ -56,9 +59,20 @@ def _inside(child: str, root: str) -> bool:
     return child == root or child.startswith(root + os.sep)
 
 
+def _excluded(exclude: Iterable[str]) -> frozenset:
+    """``exclude`` as project-relative POSIX paths (``.``, empty and absolute or escaping ones are ignored)."""
+    kept = set()
+    for path in exclude or ():
+        rel = str(path).replace(os.sep, "/").strip("/")
+        if rel and rel != "." and ".." not in rel.split("/"):
+            kept.add(rel)
+    return frozenset(kept)
+
+
 def copy_tree(src: Union[str, Path], dst: Union[str, Path], *, max_mb: float = 500,
-              max_files: int = 200_000) -> CopyStats:
-    """Copy ``src`` into the (new or empty) directory ``dst`` honouring the module invariants."""
+              max_files: int = 200_000, exclude: Iterable[str] = ()) -> CopyStats:
+    """Copy ``src`` into the (new or empty) directory ``dst`` honouring the module invariants; the paths in
+    ``exclude`` (project-relative) are left out."""
     src_root = os.path.realpath(os.fspath(src))
     dst_path = os.path.abspath(os.fspath(dst))
     if not os.path.isdir(src_root):
@@ -68,6 +82,7 @@ def copy_tree(src: Union[str, Path], dst: Union[str, Path], *, max_mb: float = 5
     os.makedirs(dst_path, exist_ok=True)
     dst_real = os.path.realpath(dst_path)
     stats = CopyStats()
+    excluded = _excluded(exclude)
     limit = int(max_mb * 1024 * 1024)
     for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
         rel_dir = os.path.relpath(dirpath, src_root)
@@ -83,6 +98,9 @@ def copy_tree(src: Union[str, Path], dst: Union[str, Path], *, max_mb: float = 5
             if name in IGNORE_DIRS or _is_venv(full):
                 stats.skipped.append((rel_posix, "ignored-directory"))
                 continue
+            if rel_posix in excluded:
+                stats.skipped.append((rel_posix, "excluded"))
+                continue
             if os.path.realpath(full) == dst_real or dst_real.startswith(os.path.realpath(full) + os.sep):
                 stats.skipped.append((rel_posix, "destination"))
                 continue
@@ -95,6 +113,9 @@ def copy_tree(src: Union[str, Path], dst: Union[str, Path], *, max_mb: float = 5
             rel = os.path.join(rel_dir, name) if rel_dir else name
             rel_posix = rel.replace(os.sep, "/")
             if name.endswith(IGNORE_SUFFIXES):
+                continue
+            if rel_posix in excluded:
+                stats.skipped.append((rel_posix, "excluded"))
                 continue
             if os.path.islink(full):
                 _link(src_root, dst_path, full, rel, rel_posix, stats)
@@ -165,11 +186,12 @@ class TreeCopy:
     """``with TreeCopy(project) as tc: tc.path`` - a private copy removed on exit."""
 
     def __init__(self, src: Union[str, Path], *, parent: Optional[Union[str, Path]] = None,
-                 prefix: str = "pyspector-fix-", max_mb: float = 500) -> None:
+                 prefix: str = "pyspector-fix-", max_mb: float = 500, exclude: Iterable[str] = ()) -> None:
         self.src = Path(src)
         self._parent = os.fspath(parent) if parent is not None else None
         self._prefix = prefix
         self._max_mb = max_mb
+        self._exclude = tuple(exclude or ())
         self._holder: Optional[str] = None
         self.path: Path = Path()
         self.stats = CopyStats()
@@ -178,7 +200,7 @@ class TreeCopy:
         self._holder = tempfile.mkdtemp(prefix=self._prefix, dir=self._parent)
         self.path = Path(self._holder) / "tree"
         try:
-            self.stats = copy_tree(self.src, self.path, max_mb=self._max_mb)
+            self.stats = copy_tree(self.src, self.path, max_mb=self._max_mb, exclude=self._exclude)
         except BaseException:
             self.cleanup()
             raise

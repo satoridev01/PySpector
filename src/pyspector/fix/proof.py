@@ -156,6 +156,21 @@ def _spellings(variants: Sequence[VariantResult]) -> str:
     return ", ".join(v.variant_id for v in variants)
 
 
+def _copy_exclude(runner: Any, root: Path, descriptor: FindingDescriptor, files: Sequence[str]) -> List[str]:
+    """The paths the runner's application leaves out of its sandbox copies (an Odoo tree's translation catalogs), for
+    the proof's own copies of ``root``; a path holding a file the fix changes stays in.  ``[]`` for a runner without
+    ``copy_exclude``."""
+    find = getattr(runner, "copy_exclude", None)
+    if not callable(find):
+        return []
+    try:
+        paths = [str(p).replace("\\", "/").strip("/") for p in (find(root, descriptor) or [])]
+    except Exception:
+        return []
+    changed = [str(f).replace("\\", "/").lstrip("/") for f in files or ()]
+    return [p for p in paths if p and not any(f == p or f.startswith(p + "/") for f in changed)]
+
+
 def prove_fix(
     project_root: Union[str, Path],
     descriptor: FindingDescriptor,
@@ -212,8 +227,10 @@ def prove_fix(
         emit("fix.proof.step.end", step=name, passed=True, detail=detail)
 
     state: Dict[str, object] = {}
+    exclude = _copy_exclude(runner, root, descriptor, proposal.files)
     try:
-        with TreeCopy(root, parent=work_dir) as vulnerable, TreeCopy(root, parent=work_dir) as patched:
+        with TreeCopy(root, parent=work_dir, exclude=exclude) as vulnerable, \
+                TreeCopy(root, parent=work_dir, exclude=exclude) as patched:
             files = list(proposal.files)
 
             def step1() -> Tuple[str, Dict[str, object]]:

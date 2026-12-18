@@ -615,14 +615,8 @@ class VerificationEngine:
                 results.update(self._run_group(group))
         return results
 
-    def replay(self, project_root: "str | Path", plan: ExploitPlan, descriptor: FindingDescriptor,
-               variants: Optional[Sequence[str]] = None) -> ReplayOutcome:
-        """Re-run ``plan`` (a plan previously produced for ``descriptor``) against ``project_root``.
-
-        ``variants`` names the bypass variants to replay after it in the same sandbox (``ALL_VARIANTS``: every one the
-        family derives); their results are ``ReplayOutcome.variants``."""
-        self._check_cancelled()
-        root = Path(project_root).resolve()
+    def _detect_on(self, root: Path, descriptor: FindingDescriptor) -> Optional[Tuple[Any, Any]]:
+        """``(adapter, detection)`` of the application in the tree ``root`` (as the replay detects it), or ``None``."""
         detected = self._resolver(descriptor) if self._resolver is not None else None
         if detected is None and self._adapters is not None:
             for adapter in self._adapters:
@@ -636,6 +630,32 @@ class VerificationEngine:
                 detected = detect_framework(root, descriptor=descriptor)
             except ImportError:
                 detected = None
+        return detected
+
+    def copy_exclude(self, project_root: "str | Path", descriptor: FindingDescriptor) -> List[str]:
+        """The project-relative paths the application's adapter leaves out of its sandbox copies (``copy_exclude``),
+        for a proof's copies of ``project_root``: ``[]`` when no adapter detects the application or its discovery
+        fails (the copies then hold the whole project, as before)."""
+        root = Path(project_root).resolve()
+        try:
+            detected = self._detect_on(root, descriptor)
+            if detected is None:
+                return []
+            adapter, detection = detected
+            app = adapter.discover(root, detection)
+        except Exception:
+            return []
+        return [str(path) for path in (getattr(app, "copy_exclude", None) or [])]
+
+    def replay(self, project_root: "str | Path", plan: ExploitPlan, descriptor: FindingDescriptor,
+               variants: Optional[Sequence[str]] = None) -> ReplayOutcome:
+        """Re-run ``plan`` (a plan previously produced for ``descriptor``) against ``project_root``.
+
+        ``variants`` names the bypass variants to replay after it in the same sandbox (``ALL_VARIANTS``: every one the
+        family derives); their results are ``ReplayOutcome.variants``."""
+        self._check_cancelled()
+        root = Path(project_root).resolve()
+        detected = self._detect_on(root, descriptor)
         empty = VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive")
         if detected is None:
             empty.reason = "no adapter detected the application framework on the replay tree"

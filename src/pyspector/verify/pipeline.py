@@ -270,6 +270,17 @@ class EngineExploitRunner:
         """Whether ``run`` can replay the plan's bypass variants (the engine's ``replay`` takes ``variants``)."""
         return getattr(self.engine, "replays_variants", False) is True
 
+    def copy_exclude(self, tree: Path, descriptor: FindingDescriptor) -> List[str]:
+        """What the application's adapter leaves out of its sandbox copies of ``tree`` (the engine's
+        ``copy_exclude``): the proof leaves it out of its own copies too, so they stay within its copy limit."""
+        find = getattr(self.engine, "copy_exclude", None)
+        if not callable(find):
+            return []
+        try:
+            return [str(path) for path in (find(tree, descriptor) or [])]
+        except Exception:
+            return []
+
     def run(self, tree: Path, plan: Any, descriptor: FindingDescriptor, variants: Optional[Sequence[str]] = None
             ) -> Any:
         from pyspector.fix.proof import ReplayOutcome

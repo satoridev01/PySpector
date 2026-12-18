@@ -170,6 +170,26 @@ def test_each_run_sees_the_right_tree(project, tmp_path):
     assert seen == ["vulnerable", "patched", "vulnerable", "patched"]
 
 
+def test_the_proofs_copies_leave_out_what_the_application_leaves_out_but_the_fixed_file(project, tmp_path):
+    """As an Odoo tree's translation catalogs (900 of its 1,227 MB): the proof's copies stay within their limit."""
+    (project / "catalogs").mkdir()
+    (project / "catalogs" / "fr.po").write_text('msgid ""\n')
+    seen: List[Path] = []
+
+    class Excluding(FakeRunner):
+        def copy_exclude(self, tree, descriptor):
+            return ["catalogs", "app.py"]          # app.py holds the fix: it stays in the copies
+
+        def run(self, tree, plan, descriptor):
+            seen.append(tree)
+            assert not (tree / "catalogs").exists() and (tree / "app.py").is_file()
+            return super().run(tree, plan, descriptor)
+
+    result, _ = prove(project, tmp_path, Excluding())
+    assert result.outcome == "proven" and len(seen) == 4
+    assert (project / "catalogs" / "fr.po").is_file()        # the project itself is untouched
+
+
 def test_tests_run_on_the_patched_tree_with_the_modified_files(project, tmp_path):
     tests = FakeTests()
     result, _ = prove(project, tmp_path, tests=tests)

@@ -147,6 +147,17 @@ def test_symlinks_inside_are_relative_outside_and_dangling_are_skipped(tmp_path)
         assert str(p.resolve()).startswith(str(dst.resolve()))
 
 
+def test_copy_tree_leaves_out_the_excluded_paths(tmp_path):
+    src = tmp_path / "src"
+    for rel in ("addon/i18n/fr.po", "addon/models.py", "notes.txt"):
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text("x\n")
+    stats = copy_tree(src, tmp_path / "dst", exclude=["addon/i18n", "notes.txt", "..", "/", "."])
+    copied = sorted(p.relative_to(tmp_path / "dst").as_posix() for p in (tmp_path / "dst").rglob("*") if p.is_file())
+    assert copied == ["addon/models.py"]
+    assert ("addon/i18n", "excluded") in stats.skipped and ("notes.txt", "excluded") in stats.skipped
+
+
 def test_copy_tree_errors(tmp_path):
     with pytest.raises(TreeCopyError, match="not a directory"):
         copy_tree(tmp_path / "missing", tmp_path / "d")

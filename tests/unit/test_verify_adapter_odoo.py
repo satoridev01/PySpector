@@ -182,6 +182,23 @@ def test_the_translation_catalogs_of_the_addons_are_left_out_of_the_copy(tmp_pat
     assert {"odoo/addons/base/models.py", "addons/x_rental/data/records.xml"} <= set(manifest.files)
 
 
+def test_a_fix_proof_leaves_the_catalogs_out_of_its_copies_as_the_sandbox_does(tmp_path):
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.options import VerifyOptions
+    from pyspector.verify.pipeline import EngineExploitRunner
+
+    root = tree(tmp_path / "src", ADDONS)
+    for rel in ("odoo/addons/base/i18n/fr.po", "addons/x_rental/i18n/fr.po"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text('msgid ""\nmsgstr ""\n')
+    engine = VerificationEngine(root, VerifyOptions(), adapters=[ADAPTER])
+    assert sorted(engine.copy_exclude(root, descriptor())) == ["addons/x_rental/i18n", "odoo/addons/base/i18n"]
+    assert sorted(EngineExploitRunner(engine).copy_exclude(root, descriptor())) == \
+        ["addons/x_rental/i18n", "odoo/addons/base/i18n"]
+    # no application the adapters detect: the proof copies the whole project, as before
+    assert engine.copy_exclude(tmp_path / "elsewhere", descriptor()) == []
+
+
 def test_the_route_of_a_finding_belongs_to_the_entry_of_its_addon(tmp_path):
     root = tree(tmp_path, ADDONS)
     default = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
