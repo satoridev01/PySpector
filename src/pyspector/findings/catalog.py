@@ -80,9 +80,13 @@ NON_CAUSAL_FAMILIES: Tuple[str, ...] = (
     "ai-prompt-injection", "ai-agent-tool", "ai-supply-chain", "ai-config",
 )
 
-#: Source kinds that are request-driven: attacker data arrives over HTTP, with a Socket.IO event the app serves, or as
-#: the arguments of an MCP tool, which the client that calls it chooses.
-REQUEST_DRIVEN_SOURCE_KINDS: Tuple[str, ...] = tuple(DRIVEN_SOURCE_KINDS) + ("mcp",)
+#: Source kinds that are request-driven: attacker data arrives over HTTP, with a Socket.IO event the app serves, as
+#: the arguments of an MCP tool, which the client that calls it chooses, or as the domain of an Odoo model's search,
+#: which the signed-in user who searches over JSON-RPC chooses.
+REQUEST_DRIVEN_SOURCE_KINDS: Tuple[str, ...] = tuple(DRIVEN_SOURCE_KINDS) + ("mcp", "odoo-rpc")
+#: The sink families the Odoo adapter drives a search domain (source kind ``odoo-rpc``) to: a search of it as
+#: superuser.  A finding of any other family with that source stays static-only.
+ODOO_SINK_FAMILIES: Tuple[str, ...] = ("odoo-sudo-search",)
 
 _UNCLASSIFIED_REASON = "rule id is not present in rule-catalog.toml"
 
@@ -218,6 +222,9 @@ def finding_classification(
         return FindingClassification(
             "static-only",
             "source kind %r is not request-driven; there is no HTTP flow to exploit" % kind, None)
+    if kind == "odoo-rpc" and entry.sink_family not in ODOO_SINK_FAMILIES:
+        return FindingClassification(
+            "static-only", "an Odoo search domain is driven only to a search of it as superuser", None)
     fw = normalize_framework(framework)
     if base == "unsupported-framework":
         return FindingClassification("unsupported-framework", entry.reason, None)

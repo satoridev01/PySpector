@@ -1,0 +1,4 @@
+id,name,model_id,group_id/id,operation,domain
+access_x_rental_lease_system,x_rental.lease system,x_rental.lease,base.group_system,crud,
+access_x_rental_lease_terms_user,x_rental.lease.terms user,x_rental.lease.terms,base.group_user,r,
+access_x_rental_lease_terms_system,x_rental.lease.terms system,x_rental.lease.terms,base.group_system,crud,

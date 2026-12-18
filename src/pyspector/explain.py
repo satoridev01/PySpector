@@ -68,7 +68,12 @@ def explain_rule(rule_id: str) -> Dict[str, Any]:
         if sink.get("subscript_key"):           # an assignment sink: `response.headers["<key>"] = value`
             line = "taint assigned to a [%s] subscript" % json.dumps(str(sink["subscript_key"]))
         else:
-            line = "taint reaching %s%s" % (sink.get("function_call"), "" if index is None else " (argument %s)" % index)
+            # only the domain an Odoo model's _search override receives triggers an `odoo_domain` sink
+            what = "an Odoo model's search domain" if sink.get("triggers_on") == "odoo_domain" else "taint"
+            line = "%s reaching %s%s" % (what, sink.get("function_call"),
+                                         "" if index is None else " (argument %s)" % index)
+            if sink.get("sudo_receiver"):       # only on a receiver that calls .sudo() (Odoo's superuser environment)
+                line += " on a .sudo() receiver"
         if line not in detection:               # the same sink declared by two rule files reads once
             detection.append(line)
     if rule.get("ast_match"):

@@ -188,6 +188,10 @@ pub struct TaintSinkRule {
     /// declarative base) instead of by `function_call`, which then only names the sink.
     #[serde(default)]
     pub model_constructor: bool,
+    /// Only a method called on a receiver chain that calls `.sudo()` triggers the sink (Odoo's superuser
+    /// environment: `self.env['x'].sudo()._search(domain)`); the same method on any other receiver does not.
+    #[serde(default)]
+    pub sudo_receiver: bool,
 }
 
 fn default_triggers_on() -> String { "all".to_string() }

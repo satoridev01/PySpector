@@ -59,9 +59,10 @@ CAUSAL_FAMILIES = (
 #:  unsupported-framework - causal, but awaiting a framework adapter
 CLASSIFICATIONS = ("causal", "static-only", "unsupported-framework")
 
-#: Framework adapters shipped with the first complete version, and the MCP (Model Context Protocol) server adapter:
-#: an MCP tool's arguments come from the client that calls it.
-SUPPORTED_FRAMEWORKS = ("flask", "fastapi", "django", "aiohttp", "mcp")
+#: Framework adapters shipped with the first complete version, the MCP (Model Context Protocol) server adapter (an MCP
+#: tool's arguments come from the client that calls it) and the Odoo adapter (a model's search domain comes from the
+#: signed-in user who searches over JSON-RPC).
+SUPPORTED_FRAMEWORKS = ("flask", "fastapi", "django", "aiohttp", "mcp", "odoo")
 #: ``starlette`` is served by the fastapi adapter, ``drf`` by the django adapter.
 FRAMEWORK_ALIASES = {"starlette": "fastapi", "drf": "django", "djangorestframework": "django"}
 
@@ -77,6 +78,7 @@ SOURCE_KINDS = (
     "http-any",
     "mcp",               # an argument of an MCP tool, chosen by the client that calls the tool
     "socket-event",      # the data a client sends with a Socket.IO event (an argument of its handler)
+    "odoo-rpc",          # the domain an Odoo model's search override receives, chosen by the user who searches
     "cli",
     "env",
     "file",
@@ -379,11 +381,32 @@ class McpContext:
 
 
 @dataclass
+class OdooContext:
+    """The Odoo model method a finding's search domain arrives in: the model, and the many2one field the method's
+    ``map_conditions`` callback compares (when it has one)."""
+
+    model: Optional[str] = None           # its ``_name``, else the model it extends (``_inherit``)
+    field: Optional[str] = None           # ``cond.field_expr != 'current_terms_id'`` -> "current_terms_id"
+    method: str = "_search"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["OdooContext"]:
+        if not data or not (data.get("model") or data.get("field")):
+            return None
+        return cls(model=_opt_str(data.get("model")), field=_opt_str(data.get("field")),
+                   method=str(data.get("method") or "_search"))
+
+
+@dataclass
 class EntryContext:
-    framework: Optional[str] = None       # "flask" | "fastapi" | "django" | "aiohttp" | "mcp" | other | None
+    framework: Optional[str] = None       # "flask" | "fastapi" | "django" | "aiohttp" | "mcp" | "odoo" | other | None
     route: Optional[RouteContext] = None
     authentication: AuthContext = field(default_factory=AuthContext)
     mcp: Optional[McpContext] = None      # the MCP tool, when the entry is one (framework "mcp")
+    odoo: Optional[OdooContext] = None    # the Odoo model method, when the entry is one (framework "odoo")
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -396,6 +419,7 @@ class EntryContext:
             route=RouteContext.from_dict(data.get("route")),
             authentication=AuthContext.from_dict(data.get("authentication")),
             mcp=McpContext.from_dict(data.get("mcp")),
+            odoo=OdooContext.from_dict(data.get("odoo")),
         )
 
 

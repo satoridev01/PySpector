@@ -578,6 +578,44 @@ description = "The request body unpacked into a Django model manager's create() 
 function_call = "objects.create"
 unpacked_mapping = true
 
+# Odoo: a search domain evaluated as superuser. Only an ORM search method called on a receiver chain that calls
+# `.sudo()` (`self.env['x'].sudo()._search(domain)`) triggers; the domain is its first argument (or `domain=`). The
+# same method on any other receiver checks the caller's access rights and does not. Only the domain an Odoo model's
+# `_search` override receives triggers it (`triggers_on = "odoo_domain"`): a value of a request in a domain the code
+# writes itself is no domain the caller chose.
+[[taint_sink]]
+id = "SK_ORM_SUDO001"
+vulnerability_id = "ORM_SUDO001"
+description = "A search domain the caller chose, searched as superuser with the ORM's _search() (Odoo .sudo())."
+function_call = "_search"
+is_method = true
+sudo_receiver = true
+triggers_on = "odoo_domain"
+vulnerable_parameter_index = 0
+parameter_name = "domain"
+
+[[taint_sink]]
+id = "SK_ORM_SUDO002"
+vulnerability_id = "ORM_SUDO001"
+description = "A search domain the caller chose, searched as superuser with the ORM's search() (Odoo .sudo())."
+function_call = "search"
+is_method = true
+sudo_receiver = true
+triggers_on = "odoo_domain"
+vulnerable_parameter_index = 0
+parameter_name = "domain"
+
+[[taint_sink]]
+id = "SK_ORM_SUDO003"
+vulnerability_id = "ORM_SUDO001"
+description = "A search domain the caller chose, counted as superuser with the ORM's search_count() (Odoo .sudo())."
+function_call = "search_count"
+is_method = true
+sudo_receiver = true
+triggers_on = "odoo_domain"
+vulnerable_parameter_index = 0
+parameter_name = "domain"
+
 [[taint_sink]]
 id = "SK001B"
 vulnerability_id = "PY102"
@@ -2905,6 +2943,14 @@ severity = "High"
 remediation = "Pass only the fields the route accepts (User(name=data['name'], email=data['email'])), or validate the body with a schema that declares exactly those fields, before the model is created."
 # No pattern - triggered by the taint engine (model write sinks SK_MASS*).
 cwe = "CWE-915"
+
+[[rule]]
+id = "ORM_SUDO001"
+description = "A search domain the caller chose is evaluated as superuser (an Odoo search on a .sudo() environment): conditions on fields and records the caller's access rights hide - a field restricted to a group, another model's records - are evaluated without those rights, so a count or a list of the caller's own search answers questions about values the caller cannot read (access control bypass through the ORM)."
+severity = "High"
+remediation = "Evaluate the caller's domain with the caller's own access rights (no .sudo() on the search that receives it), or rebuild the domain from conditions the caller is allowed to search before searching as superuser."
+# No pattern - triggered by the taint engine (superuser search sinks SK_ORM_SUDO*).
+cwe = "CWE-863"
 
 [[rule]]
 id = "NOSQL001"

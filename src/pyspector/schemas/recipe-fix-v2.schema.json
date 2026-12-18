@@ -845,6 +845,7 @@
             "http-any",
             "mcp",
             "socket-event",
+            "odoo-rpc",
             "cli",
             "env",
             "file",
@@ -890,6 +891,7 @@
             "django",
             "aiohttp",
             "mcp",
+            "odoo",
             null
           ]
         }

@@ -96,6 +96,19 @@ pub struct EntryInfo {
     /// The Socket.IO event the function handles (`@socketio.on("run")`): its arguments are what the client sends
     /// with the event, not an HTTP request.
     pub socket: Option<SocketEvent>,
+    /// The Odoo model method a search domain arrives in (`framework == "odoo"`, see `sem::odoo`).
+    pub odoo: Option<OdooInfo>,
+}
+
+/// The Odoo model method whose domain parameter is a caller's search domain.
+#[derive(Debug, Clone)]
+pub struct OdooInfo {
+    /// The model: its `_name`, else the model it extends (`_inherit`).
+    pub model: Option<String>,
+    /// The many2one field the method's `map_conditions` callback compares (`cond.field_expr != 'current_terms_id'`).
+    pub field: Option<String>,
+    /// The method the domain arrives in (`_search`).
+    pub method: &'static str,
 }
 
 /// An MCP tool registration: the server object it is registered on and the tool's name.
@@ -1832,6 +1845,11 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     // ---- MCP tool registrations ------------------------------------------------------------------
     if let Some(mcp) = children(func.node, "decorator_list").iter().find_map(|d| mcp_registration(sem, file_idx, func, d)) {
         return mcp;
+    }
+
+    // ---- the `_search` override of an Odoo model: its domain is the caller's (`sem::odoo`) ----------------------
+    if let Some(odoo) = super::odoo::search_entry(sem, file_idx, func) {
+        return odoo;
     }
 
     // ---- Socket.IO event handlers ------------------------------------------------------------------

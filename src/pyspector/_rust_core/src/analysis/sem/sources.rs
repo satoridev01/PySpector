@@ -206,6 +206,7 @@ pub fn location_of_kind(kind: &str) -> &'static str {
         "http-file" => "file",
         "http-body" => "body",
         "socket-event" => "json",
+        "odoo-rpc" => "json",
         _ => "query",
     }
 }

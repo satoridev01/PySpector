@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::enrich::ProbeMap;
-use super::provenance::{merge_preds, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
+use super::provenance::{holds_odoo_domain, merge_preds, odoo_key, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
 use super::sem::astutil::{const_str, fstr, function_params, subscript_key, walk};
 use super::sem::flow::shape_of;
 use super::sem::models;
@@ -59,6 +59,12 @@ pub enum TaintOrigin {
     /// ("reported only because of that model") and kept from displacing findings the rules alone
     /// already produced.
     ReqInput,
+
+    /// The search domain an Odoo model's `_search` override receives (`sem::odoo`): a signed-in user chooses it.
+    /// It serves one class only: it triggers the sinks whose policy is `odoo_domain` (a search of it as superuser)
+    /// and no other, and it crosses no call boundary but the local callback the domain hands its conditions to
+    /// (`map_conditions`), so a domain passed on to the ORM's own search never taints the ORM itself.
+    OdooDomain,
 
     // Legacy — kept for backward compatibility
     External,
@@ -303,9 +309,12 @@ pub fn analyze_program_for_taint(
                 .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
                 .unwrap_or("");
             let file_path = func_id.split("::").next().unwrap_or("");
+            let content = call_graph.file_contents.get(file_path).map(|c| c.as_str());
             !extract_cli_tainted_params(func_node).is_empty()
-                || !mcp_tool_params(global_ctx.sem, file_path, call_graph.file_contents.get(file_path).map(|c| c.as_str()), func_node).is_empty()
+                || !mcp_tool_params(global_ctx.sem, file_path, content, func_node).is_empty()
+                || !odoo_search_params(global_ctx.sem, file_path, content, func_node).is_empty()
                 || global_ctx.call_site_taints.get(func_name).map_or(false, |s| has_rule_origin(s))
+                || global_ctx.call_site_taints.get(func_id).map_or(false, |s| has_rule_origin(s))
                 || files_with_rule_class_attr.contains(file_path)
         };
         let req_trigger = |func_id: &str, func_node: &AstNode| -> bool {
@@ -448,13 +457,20 @@ pub fn analyze_program_for_taint(
                 if taint_active_files.contains(file_path) { return Some((func_id, false)); }
                 let func_node = call_graph.functions.get(func_id)?;
                 if !extract_cli_tainted_params(func_node).is_empty() { return Some((func_id, false)); }
-                if !mcp_tool_params(global_ctx.sem, file_path, call_graph.file_contents.get(file_path).map(|c| c.as_str()), func_node).is_empty() {
+                let content = call_graph.file_contents.get(file_path).map(|c| c.as_str());
+                if !mcp_tool_params(global_ctx.sem, file_path, content, func_node).is_empty()
+                    || !odoo_search_params(global_ctx.sem, file_path, content, func_node).is_empty()
+                {
                     return Some((func_id, false));
                 }
                 let func_name = func_node.fields.get("name")
                     .and_then(|v| v.as_ref()).and_then(|v| v.as_str()).unwrap_or("");
                 let call_sites = global_ctx.call_site_taints.get(func_name);
                 if call_sites.map_or(false, |s| has_rule_origin(s)) { return Some((func_id, false)); }
+                // a local callback a tainted object hands its conditions to (keyed by the callback's own id)
+                if global_ctx.call_site_taints.get(func_id.as_str()).map_or(false, |s| has_rule_origin(s)) {
+                    return Some((func_id, false));
+                }
                 if request_active_files.contains(file_path)
                     || call_sites.map_or(false, |s| has_req_origin(s))
                     || files_with_req_class_attr.contains(file_path)
@@ -605,6 +621,20 @@ fn analyze_function_taint(
                 offer(&mut initial_prov, param, seed_cx.param_seed(param, arg));
             }
         }
+        // the domain of an Odoo model's `_search` override → OdooDomain: the caller of any search on the model chooses
+        // it (only the sinks of a search of it as superuser take it, see `TaintOrigin::OdooDomain`); its chain lives
+        // under a key of its own (`odoo_key`), beside any explanation callers give the same parameter
+        for param in odoo_search_params(global_ctx.sem, file_path, Some(content), func_node) {
+            if initial_state.contains_key(&param) {
+                continue;
+            }
+            let mut origins = HashSet::new();
+            origins.insert(TaintOrigin::OdooDomain);
+            if let Some(arg) = param_nodes.get(param.as_str()) {
+                offer(&mut initial_prov, &odoo_key(&param), seed_cx.param_seed(&param, arg));
+            }
+            initial_state.insert(param, origins);
+        }
     }
     // Seed 1b: handlers the decorator detection above does not recognise (registered by call, class-based
     // views, `@api_view`, ...). Reads off the request object are tainted through the synthetic `REQ_NAME`
@@ -648,7 +678,14 @@ fn analyze_function_taint(
         .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
         .unwrap_or("");
     let self_offset = params.first().map(|p| p == "self" || p == "cls").unwrap_or(false) as usize;
-    if let Some(param_taints) = global_ctx.call_site_taints.get(func_name) {
+    // callers by name, and - keyed by this function's own id - the tainted object that hands its conditions to this
+    // function as a local callback (`domain.map_conditions(adapt_condition)`, see `map_conditions_callback`)
+    let own_key = format!("{}::{}", file_path, func_name);
+    for key in [func_name, own_key.as_str()] {
+        let param_taints = match global_ctx.call_site_taints.get(key) {
+            Some(t) => t,
+            None => continue,
+        };
         let seed_cx = FlowCx::new(&env, ProvMap::new());
         for (i, origins) in param_taints.iter().enumerate() {
             if !origins.is_empty() {
@@ -657,8 +694,10 @@ fn analyze_function_taint(
                     let entry = initial_state.entry(param_name.clone()).or_insert_with(HashSet::new);
                     entry.extend(origins.iter().cloned());
                     if let Some(arg) = param_nodes.get(param_name.as_str()) {
-                        let caller = global_ctx.gprov.call_sites.get(func_name).and_then(|v| v.get(i)).and_then(|c| c.as_ref());
-                        offer(&mut initial_prov, param_name, seed_cx.param_from_callers(caller, param_name, arg));
+                        let caller = global_ctx.gprov.call_sites.get(key).and_then(|v| v.get(i)).and_then(|c| c.as_ref());
+                        // the callback's own key carries only an Odoo search domain, explained under its own key
+                        let slot = if key == own_key { odoo_key(param_name) } else { param_name.clone() };
+                        offer(&mut initial_prov, &slot, seed_cx.param_from_callers(caller, param_name, arg));
                     }
                 }
             }
@@ -904,6 +943,20 @@ fn analyze_function_taint(
                             }
                         }
                     }
+                }
+
+                // `domain.map_conditions(adapt_condition)`: the domain calls the local callback with each of its
+                // conditions, so the callback's first parameter holds the tainted object's data
+                if let Some((callback, origins, chain)) =
+                    callback_of_tainted(call_node, func_node, &running_state, &env, &cx)
+                {
+                    let key = format!("{}::{}", file_path, callback);
+                    let entry = call_site_taints.entry(key.clone()).or_insert_with(Vec::new);
+                    if entry.is_empty() { entry.push(HashSet::new()); }
+                    entry[0].extend(origins);
+                    let pentry = prov_out.call_sites.entry(key).or_default();
+                    if pentry.is_empty() { pentry.push(None); }
+                    pentry[0] = best_of(pentry[0].take(), chain);
                 }
             }
 
@@ -1244,8 +1297,10 @@ fn transfer_function(
                                 let sink_taint = {
                                     let mut found = HashSet::new();
                                     for sink in &ruleset.taint_sinks {
-                                        if sink.subscript_key.is_some() {
-                                            continue;   // an assignment sink, never a call
+                                        if sink.subscript_key.is_some() || sink.sudo_receiver {
+                                            // an assignment sink is never a call; a superuser search reports, it does
+                                            // not make its result tainted (no flow changes because the sink exists)
+                                            continue;
                                         }
                                         let matches = if sink.function_call.contains('.') {
                                             // Forward-only: "urllib.request.urlopen".contains("open") would be a FP
@@ -1262,7 +1317,7 @@ fn transfer_function(
                                         } else {
                                             call_name == sink.function_call
                                         };
-                                        if !matches { continue; }
+                                        if !matches || !receiver_allowed(sink, value_node) { continue; }
                                         // Check if the vulnerable argument is tainted
                                         let direct_names: Vec<String> = if sink.vulnerable_receiver {
                                             if let Some(func) = value_node.children.get("func").and_then(|v| v.get(0)) {
@@ -1648,6 +1703,9 @@ pub(super) fn is_attacker_tainted(state: &TaintState, name: &str) -> bool {
     })
 }
 
+/// The taint policy of the sinks only an Odoo model's search domain triggers (`TaintOrigin::OdooDomain`).
+pub(super) const ODOO_DOMAIN: &str = "odoo_domain";
+
 /// Check taint considering the sink's triggers_on policy.
 ///
 /// "all" (default)        — fires for all attacker-controlled origins.
@@ -1670,6 +1728,7 @@ fn origin_triggers(o: &TaintOrigin, triggers_on: &str) -> bool {
         "sql_injectable"   => o.is_sql_injectable(),     // HttpRequest|External|ShellSanitized
         "html_injectable"  => o.is_attacker_controlled(), // all (HtmlSanitized is not attacker-controlled)
         "injectable_only"  => o.is_shell_injectable(),
+        ODOO_DOMAIN        => *o == TaintOrigin::OdooDomain, // an Odoo model's search domain, nothing else
         _                  => o.is_attacker_controlled(), // "all" default
     }
 }
@@ -1763,7 +1822,8 @@ fn detect_taint<'n>(
                 }
                 // Also check if the arg contains an inline taint source call
                 // e.g. httpx.stream("GET", r.json()["url"]) — r.json() is a source
-                if !found_taint {
+                // (never for a sink only an Odoo search domain triggers: no rule source is one)
+                if !found_taint && triggers_on != ODOO_DOMAIN {
                     let mut inline_calls: Vec<&AstNode> = Vec::new();
                     find_call_sites(arg, &mut inline_calls);
                     for inline_call in inline_calls {
@@ -1810,7 +1870,13 @@ fn detect_taint<'n>(
                 if let Some(kw_value) = kw.children.get("value").and_then(|v| v.get(0)) {
                     let kw_names = get_direct_taint_names(kw_value, rq);
                     for name in kw_names {
-                        if is_attacker_tainted(state, &name) {
+                        // a sink only an Odoo search domain triggers takes no other taint by keyword either
+                        let tainted = if triggers_on == ODOO_DOMAIN {
+                            is_tainted_for_sink(state, &name, triggers_on)
+                        } else {
+                            is_attacker_tainted(state, &name)
+                        };
+                        if tainted {
                             found_taint = true;
                             // an unpacked mapping has no keyword of its own: every argument of the call carries it
                             let keyword = if sink.unpacked_mapping { None } else { Some(kw_arg_name.to_string()) };
@@ -1912,7 +1978,7 @@ fn check_sink_and_report(
         } else {
             call_name == sink.function_call
         };
-        if !matches {
+        if !matches || !receiver_allowed(sink, call_node) {
             continue;
         }
         // an open redirect needs the target's scheme and host: a target built for one of the app's own endpoints, or
@@ -2766,6 +2832,101 @@ fn mcp_tool_params(sem: &SemIndex<'_>, file_path: &str, content: Option<&str>, f
     }
 }
 
+/// The `domain` parameter of an Odoo model's `_search` override (see `sem::odoo`): the caller of any search on the
+/// model chooses it, as a request chooses a route's parameters. Empty for every other function; a module that never
+/// mentions odoo is not looked at.
+fn odoo_search_params(sem: &SemIndex<'_>, file_path: &str, content: Option<&str>, func_node: &AstNode) -> Vec<String> {
+    let named = func_node.fields.get("name").and_then(|v| v.as_ref()).and_then(|v| v.as_str())
+        == Some(super::sem::odoo::SEARCH_METHOD);
+    if !named || !content.map_or(false, |c| c.contains("odoo")) {
+        return Vec::new();
+    }
+    let file = match sem.file_idx(file_path) {
+        Some(f) => f,
+        None => return Vec::new(),
+    };
+    let func = match sem.index(file).func_by_ptr(func_node as *const AstNode as usize) {
+        Some((fi, _)) => fi,
+        None => return Vec::new(),
+    };
+    let entry = sem.entry_info(file, func);
+    if entry.framework == Some("odoo") {
+        entry.seed_params.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `(callback, origins, chain)` when `call` is `<receiver>.map_conditions(<callback>)` with a receiver that holds an
+/// Odoo search domain (`TaintOrigin::OdooDomain`) and a callback `func` defines itself
+/// (`sem::odoo::map_conditions_callback`, `sem::odoo::local_def`): the domain calls the callback with each of its
+/// conditions, so the callback's first parameter carries them. Only that form: a callback the function does not
+/// define, any other method taking one, or any other taint propagates nothing.
+fn callback_of_tainted<'c>(
+    call: &'c AstNode,
+    func: &AstNode,
+    state: &TaintState,
+    env: &FnEnv,
+    cx: &FlowCx,
+) -> Option<(&'c str, HashSet<TaintOrigin>, Option<Chain>)> {
+    let (callback, receiver) = super::sem::odoo::map_conditions_callback(call)?;
+    // the domain an Odoo model's search override receives: the observed form, the only taint the callback carries
+    let origins: HashSet<TaintOrigin> = extract_names(receiver, &env.rq)
+        .iter()
+        .filter_map(|n| state.get(n))
+        .flat_map(|o| o.iter().filter(|o| **o == TaintOrigin::OdooDomain).cloned())
+        .collect();
+    if origins.is_empty() || super::sem::odoo::local_def(func, callback).is_none() {
+        return None;
+    }
+    let chain = cx.explain_odoo(receiver, state).map(|c| {
+        c.push(cx.step(StepKind::CallArg, call, &format!("the conditions of `{}` passed to the callback `{}`",
+                                                           get_full_call_name(call).trim_end_matches(".map_conditions"),
+                                                           callback)))
+    });
+    Some((callback, origins, chain))
+}
+
+/// Does the receiver chain of the method `call` call `.sudo()` (`self.env['x'].sudo()._search(...)`,
+/// `records.sudo().with_context(...).search(...)`)? Only the call without arguments switches to the superuser:
+/// `.sudo(False)` leaves it.
+fn receiver_calls_sudo(call: &AstNode) -> bool {
+    let mut node = call
+        .children
+        .get("func")
+        .and_then(|v| v.get(0))
+        .filter(|f| f.node_type == "Attribute")
+        .and_then(|f| f.children.get("value"))
+        .and_then(|v| v.get(0));
+    while let Some(n) = node {
+        node = match n.node_type.as_str() {
+            "Call" => {
+                let func = n.children.get("func").and_then(|v| v.get(0));
+                let no_arguments = n.children.get("args").map_or(true, |a| a.is_empty())
+                    && n.children.get("keywords").map_or(true, |k| k.is_empty());
+                let attr = func
+                    .filter(|f| f.node_type == "Attribute")
+                    .and_then(|f| f.fields.get("attr"))
+                    .and_then(|v| v.as_ref())
+                    .and_then(|v| v.as_str());
+                if no_arguments && attr == Some("sudo") {
+                    return true;
+                }
+                func
+            }
+            "Attribute" | "Subscript" => n.children.get("value").and_then(|v| v.get(0)),
+            _ => None,
+        };
+    }
+    false
+}
+
+/// Whether `sink` may fire on `call` at all, beyond its name: a sink that needs a `.sudo()` receiver
+/// (`TaintSinkRule::sudo_receiver`) only on such a call.
+fn receiver_allowed(sink: &TaintSinkRule, call: &AstNode) -> bool {
+    !sink.sudo_receiver || receiver_calls_sudo(call)
+}
+
 /// The argument (or receiver) through which tainted data reached a sink.
 struct SinkHit<'n> {
     arg: Option<&'n AstNode>,
@@ -2802,9 +2963,12 @@ fn taint_semantics(sink_node: &AstNode, rep: &SinkReport) -> Option<(String, u32
         // an additive finding is explained by its request-rooted chain (see `request_chain`)
     } else if let Some(arg) = hit.arg {
         let names = if hit.direct_names { get_direct_taint_names(arg, &rep.cx.env.rq) } else { extract_names(arg, &rep.cx.env.rq) };
+        // a sink only an Odoo search domain triggers is explained by the domain's own chain (`odoo_key`)
+        let odoo = rep.triggers_on == ODOO_DOMAIN;
         for name in names {
             if is_tainted_for_sink(rep.state, &name, rep.triggers_on) {
-                if let Some(c) = rep.cx.prov.get(&name) {
+                let slot = if odoo { odoo_key(&name) } else { name.clone() };
+                if let Some(c) = rep.cx.prov.get(&slot) {
                     chain = best_of(chain, Some(c.clone()));
                 }
             }
@@ -2838,6 +3002,9 @@ fn taint_semantics(sink_node: &AstNode, rep: &SinkReport) -> Option<(String, u32
         Shape::FString
     } else {
         match hit.arg {
+            Some(a) if rep.triggers_on == ODOO_DOMAIN => {
+                shape_of(a, &|n| prov.contains_key(&odoo_key(n)) && holds_odoo_domain(state, n))
+            }
             Some(a) => shape_of(a, &|n| prov.contains_key(n) && is_attacker_tainted(state, n)),
             None => Shape::Unknown,
         }

@@ -205,6 +205,7 @@
             "http-any",
             "mcp",
             "socket-event",
+            "odoo-rpc",
             "cli",
             "env",
             "file",
@@ -383,6 +384,20 @@
                 "fastmcp",
                 "lowlevel"
               ]
+            }
+          }
+        },
+        "odoo": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "field": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
             }
           }
         }

@@ -117,6 +117,10 @@ pub fn framework_json(entry: Option<&EntryInfo>) -> Value {
     if let (Some(ev), Some(m)) = (&e.socket, out.as_object_mut()) {
         m.insert("socketio".into(), json!({"event": ev.event, "namespace": ev.namespace}));
     }
+    // an Odoo model's search override: the model, the field its domain callback compares, the method
+    if let (Some(o), Some(m)) = (&e.odoo, out.as_object_mut()) {
+        m.insert("odoo".into(), json!({"model": o.model, "field": o.field, "method": o.method}));
+    }
     out
 }
 
@@ -372,8 +376,9 @@ fn encoding_for(kind: &str, entry: Option<&EntryInfo>) -> &'static str {
     if enc != "unknown" {
         return enc;
     }
-    if kind == "mcp" {
-        // a tool's arguments travel as the JSON object of a `tools/call` request
+    if kind == "mcp" || kind == "odoo-rpc" {
+        // a tool's arguments travel as the JSON object of a `tools/call` request, a search domain as the JSON-RPC
+        // parameters of a model method
         return "json";
     }
     if kind == "http-any" {

@@ -155,6 +155,14 @@ verifier = "mass_assignment"
 reason = "a request body written wholesale into a model is observable as a field the model declares, that the route does not expect, holding the value the request sent when the app's own read route (or the write's response) shows the stored record, against the same write without that field"
 
 [[entry]]
+id = "ORM_SUDO001"
+family = "orm-injection"
+sink_family = "odoo-sudo-search"
+classification = "causal"
+verifier = "orm"
+reason = "a caller's search domain evaluated as superuser is observable as a record count over a protected field the caller cannot read itself: positive for a threshold below a fresh canary stored there, zero above it, while the caller's own direct search of that field is denied"
+
+[[entry]]
 id = "NOSQL001"
 family = "nosql-injection"
 sink_family = "mongo-filter"

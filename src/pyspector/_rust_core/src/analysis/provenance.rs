@@ -22,7 +22,7 @@ use super::sem::trace::{best_of, merge_into, Chain, ProvMap, Shape, SrcTag, Step
 use super::sem::SemIndex;
 use super::taint_analysis::{
     extract_names, find_call_sites, get_full_call_name, get_name_from_node, get_subscript_container, is_attacker_tainted,
-    GlobalTaintContext, TaintState, HTTP_CONTAINERS,
+    GlobalTaintContext, TaintOrigin, TaintState, HTTP_CONTAINERS,
 };
 use crate::ast_parser::AstNode;
 use crate::rules::RuleSet;
@@ -388,6 +388,42 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         best
     }
 
+    /// Explain why `expr` holds an Odoo search domain (`TaintOrigin::OdooDomain`): the shortest of the chains kept
+    /// under `odoo_key` for the names it mentions. Nothing else explains a domain, and a domain explains nothing else.
+    pub fn explain_odoo(&self, expr: &AstNode, state: &TaintState) -> Option<Chain> {
+        let mut names: Vec<String> = extract_names(expr, &self.env.rq);
+        names.sort();
+        names.dedup();
+        names
+            .iter()
+            .filter(|n| holds_odoo_domain(state, n))
+            .filter_map(|n| self.prov.get(&odoo_key(n)).cloned())
+            .fold(None, |best, c| best_of(best, Some(c)))
+    }
+
+    /// The Odoo search domain chains of an assignment's `targets` (`odoo_key`): a target that holds a domain after it
+    /// extends the chain of the assigned value; any other target loses its own.
+    fn odoo_assign(&mut self, stmt: &AstNode, targets: &[String], state: &TaintState) {
+        let value = child(stmt, "value");
+        let explained = value.and_then(|v| self.explain_odoo(v, state));
+        for t in targets {
+            match &explained {
+                Some(c) if holds_odoo_domain(state, t) => {
+                    let mut s = self.step(StepKind::Assign, stmt, &format!("assigned to `{}`", t));
+                    s.var = Some(Arc::from(t.as_str()));
+                    if let Some(v) = value {
+                        let prov = &self.prov;
+                        s.shape = shape_of(v, &|n| prov.contains_key(&odoo_key(n)) && holds_odoo_domain(state, n));
+                    }
+                    self.prov.insert(odoo_key(t), c.push(s));
+                }
+                _ => {
+                    self.prov.remove(&odoo_key(t));
+                }
+            }
+        }
+    }
+
     /// Source chain of the first read of client input off the request object inside `expr`.
     pub fn read_chain(&self, expr: &AstNode) -> Option<Chain> {
         let reads = self.env.rq.reads_in(expr);
@@ -518,6 +554,7 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
                 if targets.is_empty() {
                     return;
                 }
+                self.odoo_assign(stmt, &targets, state);
                 let tainted: Vec<&String> = targets.iter().filter(|t| is_attacker_tainted(state, t)).collect();
                 for t in &targets {
                     if !tainted.contains(&t) {
@@ -567,6 +604,8 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
                 };
                 let explained = child(stmt, "iter").and_then(|it| self.explain_expr(it, state, ruleset, g));
                 for n in names {
+                    // an Odoo search domain is followed through assignments only (`odoo_assign`)
+                    self.prov.remove(&odoo_key(&n));
                     if !is_attacker_tainted(state, &n) {
                         continue;
                     }
@@ -583,6 +622,7 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
                         (Some(v), Some(c)) => (v, c),
                         _ => continue,
                     };
+                    self.prov.remove(&odoo_key(var));
                     if !is_attacker_tainted(state, var) {
                         continue;
                     }
@@ -602,6 +642,18 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         let name = get_full_call_name(call);
         Some(base.push(self.step(StepKind::CallArg, call, &format!("tainted argument {} passed to `{}`", index, name))))
     }
+}
+
+/// Key under which the provenance of an Odoo search domain held by `name` lives in the `ProvMap`, apart from any other
+/// explanation of the same variable: a domain (`TaintOrigin::OdooDomain`) triggers only its own sinks, and only this
+/// chain explains them. The NUL prefix cannot collide with an identifier.
+pub fn odoo_key(name: &str) -> String {
+    format!("\u{0}o:{}", name)
+}
+
+/// Does `name` hold an Odoo search domain (`TaintOrigin::OdooDomain`)?
+pub(super) fn holds_odoo_domain(state: &TaintState, name: &str) -> bool {
+    state.get(name).map_or(false, |o| o.contains(&TaintOrigin::OdooDomain))
 }
 
 /// Key under which descriptive (non-taint) provenance of `name` lives in the `ProvMap`; the NUL

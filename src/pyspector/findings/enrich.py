@@ -42,6 +42,7 @@ from pyspector.findings.model import (
     InputSpec,
     Location,
     McpContext,
+    OdooContext,
     RouteContext,
     SinkInfo,
     SourceInfo,
@@ -65,6 +66,7 @@ _SOURCE_KIND_TO_LOCATION = {
     "http-file": "file",
     "mcp": "json",          # a tool's arguments travel as the JSON object of a tools/call request
     "socket-event": "json",
+    "odoo-rpc": "json",     # a search domain travels in the JSON-RPC parameters of a model method
 }
 _SOURCE_KIND_TO_ENCODING = {
     "http-query": "query",
@@ -77,6 +79,7 @@ _SOURCE_KIND_TO_ENCODING = {
     "http-file": "multipart",
     "mcp": "json",
     "socket-event": "socketio",
+    "odoo-rpc": "json",
 }
 _CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(")
 _NOT_CALLS = frozenset((
@@ -341,9 +344,12 @@ def _parse_entry(sem: Dict[str, Any], file: str, fn: Dict[str, Any]) -> EntryCon
         evidence=_as_str_list(au.get("evidence")),
     )
     mcp = _as_dict(fw.get("mcp"))
+    odoo = _as_dict(fw.get("odoo"))
     return EntryContext(framework=framework, route=route, authentication=auth,
                         mcp=McpContext.from_dict({key: mcp[key] for key in ("server", "name", "tool", "api")
-                                                  if isinstance(mcp.get(key), str)}))
+                                                  if isinstance(mcp.get(key), str)}),
+                        odoo=OdooContext.from_dict({key: odoo[key] for key in ("model", "field", "method")
+                                                    if isinstance(odoo.get(key), str)}))
 
 
 def _parse_inputs(sem: Dict[str, Any], source: Optional[SourceInfo]) -> Tuple[List[InputSpec], Optional[str]]:
