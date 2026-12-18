@@ -55,3 +55,60 @@ jobs:
         env:
           PYSPECTOR_PLAYBOOK: ${{ github.workspace }}/.dependencies/satori-playbooks/code/python/pyspector.yml
         run: python -m pytest tests/unit -q -p no:cacheprovider
+
+  # The release's builds on every push, so a release tag finds both architectures building: each binary is built on
+  # its own architecture, checked for the glibc it requires (the playbook's image, python:3.12-bookworm, has 2.36) and
+  # smoke-tested (scripts/release/smoke_archive.py). satori-release repeats them for the tagged version.
+  binary-x86_64:
+    name: binary (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7 # major version tag; first-party action
+        with:
+          python-version: "3.12"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install PySpector with release extras
+        run: |
+          python -m pip install --upgrade pip setuptools wheel setuptools-rust
+          python -m pip install ".[release]"
+      - name: Build binary and assets
+        run: python scripts/release/build_binary.py --target x86_64-unknown-linux-gnu --version 0.0.0-ci --out release-assets
+      - name: Check the glibc the binary requires
+        run: python scripts/release/glibc_check.py --max-glibc 2.36 release-assets/pyspector-0.0.0-ci-x86_64-unknown-linux-gnu.tar.gz
+      - name: Smoke-test the archive
+        run: python scripts/release/smoke_archive.py --dir release-assets --version 0.0.0-ci --target x86_64-unknown-linux-gnu
+
+  binary-aarch64:
+    name: binary (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04-arm
+    container: python:3.12-bookworm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install PySpector with release extras
+        env:
+          PIP_ROOT_USER_ACTION: ignore
+        run: |
+          python -m pip install --upgrade pip setuptools wheel setuptools-rust
+          python -m pip install ".[release]"
+      - name: Build binary and assets
+        run: python scripts/release/build_binary.py --target aarch64-unknown-linux-gnu --version 0.0.0-ci --out release-assets
+      - name: Check the glibc the binary requires
+        run: python scripts/release/glibc_check.py --max-glibc 2.36 release-assets/pyspector-0.0.0-ci-aarch64-unknown-linux-gnu.tar.gz
+      - name: Smoke-test the archive
+        run: python scripts/release/smoke_archive.py --dir release-assets --version 0.0.0-ci --target aarch64-unknown-linux-gnu

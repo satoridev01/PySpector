@@ -8,7 +8,8 @@ Outputs in ``--out`` (``<v>`` = version, ``<t>`` = target triple)::
     pyspector-<v>-<t>.tar.gz.sha256     first line exactly ``<hex>  <filename>`` (sha256sum -c format)
     pyspector-<t>.tar.gz.sha256         same for the alias filename
     pyspector-<v>-<t>.tar.gz.cdx.json   CycloneDX SBOM
-    manifest.json                       version, git sha, target, sha256s, corpus manifest hash
+    manifest.json                       version, git sha, target, sha256s, corpus manifest hash (a release of
+                                        several targets publishes them merged: merge_manifests.py)
 
 Invariants: archives are deterministic (sorted entries, fixed mtime/uid/gid/uname/gname, gzip
 mtime 0), so the same binary always yields the same sha256; the alias is a byte copy of the
@@ -39,7 +40,8 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import sbom  # noqa: E402
 
-SUPPORTED_TARGETS = ("x86_64-unknown-linux-gnu",)
+#: The release builds each target on its own architecture (PyInstaller does not cross-compile).
+SUPPORTED_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 DEFAULT_EPOCH = 315532800  # 1980-01-01: archive/zip-safe, fixed
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$")
 
@@ -272,7 +274,8 @@ def _find_cargo_lock() -> Optional[Path]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build the standalone pyspector binary release assets.")
-    parser.add_argument("--target", default="host", help="host (default) or x86_64-unknown-linux-gnu")
+    parser.add_argument("--target", default="host",
+                        help="host (default) or the host's own target, e.g. %s" % " or ".join(SUPPORTED_TARGETS))
     parser.add_argument("--version", required=True, help="MAJOR.MINOR.PATCH")
     parser.add_argument("--out", required=True, type=Path, help="output directory for the assets")
     parser.add_argument("--python", default=sys.executable, help="interpreter that has pyspector + pyinstaller")

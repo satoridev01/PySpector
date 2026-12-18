@@ -88,6 +88,22 @@ def test_ci_triggers_and_matrix():
     assert "concurrency" in doc
 
 
+@pytest.mark.parametrize("job_name, target, runner", [
+    ("binary-x86_64", "x86_64-unknown-linux-gnu", "ubuntu-22.04"),
+    ("binary-aarch64", "aarch64-unknown-linux-gnu", "ubuntu-24.04-arm"),
+])
+def test_ci_builds_checks_and_smoke_tests_each_architecture(job_name, target, runner):
+    """A release tag finds both architectures building: CI runs the release's build, glibc check and smoke test."""
+    job = load(CI)["jobs"][job_name]
+    assert job["runs-on"] == runner
+    if target.startswith("aarch64"):
+        assert job["container"] == "python:3.12-bookworm"
+    text = "\n".join(s.get("run", "") for s in job["steps"])
+    assert "build_binary.py --target %s --version 0.0.0-ci" % target in text
+    assert "glibc_check.py --max-glibc 2.36 release-assets/pyspector-0.0.0-ci-%s.tar.gz" % target in text
+    assert "smoke_archive.py --dir release-assets --version 0.0.0-ci --target %s" % target in text
+
+
 def test_release_trigger_is_tag_only_and_never_main():
     doc = load(RELEASE)
     assert list(doc["on"]) == ["push"]
@@ -108,7 +124,7 @@ def test_release_permissions_are_least_privilege():
     assert [n for n, p in granted.items() if p.get("id-token") == "write"] == ["attest"]
     assert [n for n, p in granted.items() if p.get("attestations") == "write"] == ["attest"]
     assert [n for n, p in granted.items() if p.get("contents") == "write"] == ["release"]
-    for name in ("guard", "gates", "build-linux-x86_64"):
+    for name in ("guard", "gates", "build-linux-x86_64", "build-linux-aarch64", "smoke"):
         assert granted[name] == {"contents": "read"}
 
 
@@ -119,11 +135,17 @@ def test_release_job_ordering():
         value = jobs[name].get("needs", [])
         return [value] if isinstance(value, str) else list(value)
 
+    builds = {"build-linux-x86_64", "build-linux-aarch64"}
     assert "needs" not in jobs["guard"]
     assert needs("gates") == ["guard"]
-    assert set(needs("build-linux-x86_64")) == {"guard", "gates"}
-    assert needs("attest") == ["build-linux-x86_64"]
-    assert set(needs("release")) == {"guard", "build-linux-x86_64", "attest"}
+    for build in builds:
+        assert set(needs(build)) == {"guard", "gates"}
+    assert set(needs("smoke")) == {"guard"} | builds
+    assert set(needs("attest")) == builds | {"smoke"}
+    assert set(needs("release")) == {"guard", "smoke", "attest"} | builds
+    # every job fails closed: none runs on a condition that lets a failed or skipped need through
+    for name, job in jobs.items():
+        assert "if" not in job, name
 
 
 def test_guard_requires_ancestor_of_satori():
@@ -175,24 +197,56 @@ def test_build_job_uses_old_glibc_runner_and_release_extras():
     assert any(u.startswith("actions/setup-python@") for u in uses)
 
 
+def test_the_arm64_build_runs_natively_in_the_playbook_image():
+    """PyInstaller does not cross-compile: aarch64 is built on an ARM runner, in python:3.12-bookworm (the image
+    the playbook runs the binary in, glibc 2.36) rather than on the runner's newer Ubuntu."""
+    job = load(RELEASE)["jobs"]["build-linux-aarch64"]
+    assert job["runs-on"] == "ubuntu-24.04-arm" and job["container"] == "python:3.12-bookworm"
+    text = "\n".join(s.get("run", "") for s in job["steps"])
+    assert 'pip install ".[release]"' in text and "sh.rustup.rs" in text and "--proto '=https' --tlsv1.2" in text
+    assert "build_binary.py --target aarch64-unknown-linux-gnu" in text
+
+
+@pytest.mark.parametrize("job_name, target", [("build-linux-x86_64", "x86_64-unknown-linux-gnu"),
+                                              ("build-linux-aarch64", "aarch64-unknown-linux-gnu")])
+def test_each_build_checks_the_glibc_its_binary_requires_and_keeps_its_own_artifact(job_name, target):
+    job = load(RELEASE)["jobs"][job_name]
+    text = "\n".join(s.get("run", "") for s in job["steps"])
+    assert ('glibc_check.py --max-glibc 2.36 "release-assets/pyspector-$VERSION-%s.tar.gz"' % target) in text
+    upload = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")][0]
+    assert upload["with"]["name"] == "release-assets-%s" % target
+    assert upload["with"]["if-no-files-found"] == "error"
+
+
+def test_each_archive_is_smoke_tested_on_its_own_architecture_before_the_release():
+    bb = _build_binary()
+    job = load(RELEASE)["jobs"]["smoke"]
+    matrix = {row["target"]: row["runner"] for row in job["strategy"]["matrix"]["include"]}
+    assert sorted(matrix) == sorted(bb.SUPPORTED_TARGETS) and job["strategy"]["fail-fast"] is False
+    assert matrix["aarch64-unknown-linux-gnu"].endswith("-arm")
+    assert not matrix["x86_64-unknown-linux-gnu"].endswith("-arm")
+    assert job["runs-on"] == "${{ matrix.runner }}" and job["container"] == "python:3.12-bookworm"
+    download = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")][0]
+    assert download["with"]["name"] == "release-assets-${{ matrix.target }}"
+    run = [s for s in job["steps"] if "smoke_archive.py" in s.get("run", "")][0]
+    assert '--version "$VERSION" --target "$TARGET"' in run["run"] and run["env"]["TARGET"] == "${{ matrix.target }}"
+
+
 def test_attest_covers_archives():
     job = load(RELEASE)["jobs"]["attest"]
+    download = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")][0]
+    assert download["with"]["pattern"] == "release-assets-*" and "merge-multiple" not in download["with"]
     step = [s for s in job["steps"] if s.get("uses", "").startswith("actions/attest-build-provenance@")][0]
-    assert step["with"]["subject-path"] == "release-assets/*.tar.gz"
+    assert step["with"]["subject-path"] == "release-assets/*/*.tar.gz"
 
 
 def test_release_uploads_all_assets_with_gh_release_create():
     job = load(RELEASE)["jobs"]["release"]
     text = "\n".join(s.get("run", "") for s in job["steps"])
     assert "gh release create" in text and "--verify-tag" in text
-    for asset in (
-        'pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz',
-        "pyspector-x86_64-unknown-linux-gnu.tar.gz",
-        ".tar.gz.sha256",
-        ".cdx.json",
-        "manifest.json",
-    ):
-        assert asset in text
+    assert "for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do" in text
+    assert "merge_manifests.py --out manifest.json release-assets/*/manifest.json" in text
+    assert '"${assets[@]}"' in text and text.rstrip().endswith("manifest.json")
     assert "sha256sum -c" in text
     env = [s["env"] for s in job["steps"] if "env" in s and "GH_TOKEN" in s["env"]]
     assert env and env[0]["GH_TOKEN"] == "${{ github.token }}"
@@ -210,22 +264,35 @@ def test_release_serialised_not_cancelled():
     assert conc["cancel-in-progress"] is False
 
 
-def test_asset_names_match_build_script():
+def _build_binary():
     import importlib.util
+    import sys
 
-    spec = importlib.util.spec_from_file_location("build_binary_wf", REPO / "scripts" / "release" / "build_binary.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    names = mod.asset_names("1.2.3", "x86_64-unknown-linux-gnu")
-    text = RELEASE.read_text(encoding="utf-8")
-    assert names["alias"] in text
-    assert names["versioned"].replace("1.2.3", '"$VERSION"') in text
-    assert names["sbom"].replace("1.2.3", '"$VERSION"') in text
+    sys.path.insert(0, str(REPO / "scripts" / "release"))
+    try:
+        spec = importlib.util.spec_from_file_location("build_binary_wf", REPO / "scripts" / "release" / "build_binary.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path.remove(str(REPO / "scripts" / "release"))
+
+
+def test_asset_names_match_build_script():
+    """The release publishes, for every target the build script supports, the five files it writes for it."""
+    bb = _build_binary()
+    text = "\n".join(s.get("run", "") for s in load(RELEASE)["jobs"]["release"]["steps"])
+    templates = re.findall(r'"\$dir/(pyspector-[^"]+)"', text)
+    for target in bb.SUPPORTED_TARGETS:
+        names = bb.asset_names("1.2.3", target)
+        published = {t.replace("$VERSION", "1.2.3").replace("$target", target) for t in templates}
+        assert published == {names[k] for k in ("versioned", "alias", "versioned_sha256", "alias_sha256", "sbom")}
 
 
 def test_gitignore_negations_track_release_files():
     paths = ["packaging/pyspector.spec", "packaging/hooks/hook-pyspector.py", "scripts/release/build_binary.py",
-             "scripts/release/gates.py", "scripts/release/sbom.py", "scripts/release/simulate_release_server.py"]
+             "scripts/release/gates.py", "scripts/release/sbom.py", "scripts/release/simulate_release_server.py",
+             "scripts/release/glibc_check.py", "scripts/release/smoke_archive.py", "scripts/release/merge_manifests.py"]
     for path in paths:
         proc = subprocess.run(["git", "check-ignore", "-q", path], cwd=str(REPO))
         assert proc.returncode == 1, "%s must not be ignored" % path

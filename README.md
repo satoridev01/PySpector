@@ -709,12 +709,13 @@ That took about two minutes, and no AI model was involved:
 pip install .                          # in a checkout of the satori branch
 pip install ".[release]"               # + PyInstaller, to build the standalone binary
 
-# or the standalone Linux x86-64 binary of the latest release (checks its SHA-256 before unpacking)
+# or the standalone Linux binary of the latest release (checks its SHA-256 before unpacking): x86-64 or ARM64
+TARGET=x86_64-unknown-linux-gnu        # aarch64-unknown-linux-gnu on ARM64
 curl --proto '=https' --tlsv1.2 -fsSL -O \
-  https://github.com/satoridev01/PySpector/releases/latest/download/pyspector-x86_64-unknown-linux-gnu.tar.gz
+  "https://github.com/satoridev01/PySpector/releases/latest/download/pyspector-$TARGET.tar.gz"
 curl --proto '=https' --tlsv1.2 -fsSL -O \
-  https://github.com/satoridev01/PySpector/releases/latest/download/pyspector-x86_64-unknown-linux-gnu.tar.gz.sha256
-sha256sum -c pyspector-x86_64-unknown-linux-gnu.tar.gz.sha256 && tar -xzf pyspector-x86_64-unknown-linux-gnu.tar.gz
+  "https://github.com/satoridev01/PySpector/releases/latest/download/pyspector-$TARGET.tar.gz.sha256"
+sha256sum -c "pyspector-$TARGET.tar.gz.sha256" && tar -xzf "pyspector-$TARGET.tar.gz"
 ```
 
 `pip install pyspector` installs PySpector's own release from PyPI, without what this section describes. Verification
@@ -1396,10 +1397,14 @@ commit.
 A release is tagged with PySpector's own release tag for the version in the code plus `-satori` (for example
 `v0.2.2-beta-satori`), then `-satori.2`, `-satori.3`… for later releases on the same version, and only from a commit
 of the `satori` branch. The tag runs the release gates (unit, integration, corpus, holdout and smoke tests), builds
-the standalone Linux x86-64 binary, and publishes it as a GitHub Release with SHA-256 checksums, a CycloneDX SBOM and a
-build provenance you can check with `gh attestation verify`. The binary unpacks to
-`pyspector-<version>-x86_64-unknown-linux-gnu/pyspector` and has `--version` and `--self-test`; it still needs Docker
-to verify.
+the standalone Linux binaries, x86-64 and ARM64, each on its own architecture, and publishes them as a GitHub Release
+with SHA-256 checksums, a CycloneDX SBOM per architecture, one `manifest.json` for both, and a build provenance you can
+check with `gh attestation verify`. The release fails if either architecture fails. Before publishing, each archive is
+smoke-tested on its own architecture in the image the Satori playbook runs it in (`python:3.12-bookworm`): its
+`--version` and a scan of a small project. No binary may require a newer glibc than that image's (2.36): every ELF
+file in it is checked. A binary unpacks to `pyspector-<version>-<target>/pyspector`, where the target is
+`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. It has `--version` and `--self-test`, and it still needs
+Docker to verify. `satori-ci` builds, checks and smoke-tests both architectures on every push to `satori`.
 
 ### Safety model
 

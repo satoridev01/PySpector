@@ -1,7 +1,9 @@
-# Release of the standalone Linux x86-64 binary.
+# Release of the standalone Linux binaries, x86-64 and ARM64 (aarch64).
 # Trigger: push of PySpector's release tag with our branch appended (v0.2.2-beta-satori, then -satori.2 ...): the
 # version is PySpector's. Never runs for main.
-# guard -> gates (one job per gate, in parallel) -> build-linux-x86_64 -> attest -> release. Every job fails closed.
+# guard -> gates (one job per gate, in parallel) -> build-linux-x86_64 + build-linux-aarch64 -> smoke (each archive
+# on its own architecture) -> attest -> release. Every job fails closed: the release needs both architectures.
+# satori-ci builds and smoke-tests both architectures on every push, so a tag finds them building.
 name: satori-release
 
 on:
@@ -126,16 +128,93 @@ jobs:
         env:
           VERSION: ${{ needs.guard.outputs.version }}
         run: python scripts/release/build_binary.py --target x86_64-unknown-linux-gnu --version "$VERSION" --out release-assets
+      # Satori runs the binary in the playbook's image, python:3.12-bookworm (glibc 2.36)
+      - name: Check the glibc the binary requires
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: python scripts/release/glibc_check.py --max-glibc 2.36 "release-assets/pyspector-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
       - name: Upload assets
         uses: actions/upload-artifact@v7 # major version tag; first-party action
         with:
-          name: release-assets
+          name: release-assets-x86_64-unknown-linux-gnu
           path: release-assets/
           if-no-files-found: error
 
+  build-linux-aarch64:
+    name: build (aarch64-unknown-linux-gnu)
+    needs: [guard, gates]
+    # A native ARM runner (PyInstaller does not cross-compile). The build runs in the playbook's image,
+    # python:3.12-bookworm, so the binary requires no newer glibc (2.36) than the image Satori runs it in: the
+    # runner's own Ubuntu 24.04 has 2.39.
+    runs-on: ubuntu-24.04-arm
+    container: python:3.12-bookworm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install PySpector with release extras
+        env:
+          PIP_ROOT_USER_ACTION: ignore
+        run: |
+          python -m pip install --upgrade pip setuptools wheel setuptools-rust
+          python -m pip install ".[release]"
+      - name: Build binary and assets
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: python scripts/release/build_binary.py --target aarch64-unknown-linux-gnu --version "$VERSION" --out release-assets
+      - name: Check the glibc the binary requires
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: python scripts/release/glibc_check.py --max-glibc 2.36 "release-assets/pyspector-$VERSION-aarch64-unknown-linux-gnu.tar.gz"
+      - name: Upload assets
+        uses: actions/upload-artifact@v7 # major version tag; first-party action
+        with:
+          name: release-assets-aarch64-unknown-linux-gnu
+          path: release-assets/
+          if-no-files-found: error
+
+  # Each archive on its own architecture, in the image the playbook runs it in, before anything is released.
+  smoke:
+    name: smoke (${{ matrix.target }})
+    needs: [guard, build-linux-x86_64, build-linux-aarch64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: python:3.12-bookworm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8 # major version tag; first-party action
+        with:
+          name: release-assets-${{ matrix.target }}
+          path: release-assets
+      - name: Smoke-test the archive
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: python3 scripts/release/smoke_archive.py --dir release-assets --version "$VERSION" --target "$TARGET"
+
   attest:
     name: attest build provenance
-    needs: build-linux-x86_64
+    needs: [build-linux-x86_64, build-linux-aarch64, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -145,31 +224,36 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8 # major version tag; first-party action
         with:
-          name: release-assets
+          pattern: release-assets-*
           path: release-assets
       - uses: actions/attest-build-provenance@v4 # major version tag; first-party action
         with:
-          subject-path: release-assets/*.tar.gz
+          subject-path: release-assets/*/*.tar.gz
 
   release:
     name: create GitHub Release
-    needs: [guard, build-linux-x86_64, attest]
+    needs: [guard, build-linux-x86_64, build-linux-aarch64, smoke, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8 # major version tag; first-party action
         with:
-          name: release-assets
+          pattern: release-assets-*
           path: release-assets
       - name: Re-verify checksums
-        working-directory: release-assets
         run: |
           set -euo pipefail
-          for f in *.tar.gz.sha256; do
-            sed -n 1p "$f" | sha256sum -c -
+          for dir in release-assets/*/; do
+            (cd "$dir" && for f in *.tar.gz.sha256; do sed -n 1p "$f" | sha256sum -c -; done)
           done
+      # one manifest.json lists both architectures; each asset must match the manifest of its build
+      - name: Merge the manifests
+        run: python3 scripts/release/merge_manifests.py --out manifest.json release-assets/*/manifest.json
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,16 +263,19 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          assets=()
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            dir="release-assets/release-assets-$target"
+            assets+=("$dir/pyspector-$VERSION-$target.tar.gz" "$dir/pyspector-$target.tar.gz"
+                     "$dir/pyspector-$VERSION-$target.tar.gz.sha256" "$dir/pyspector-$target.tar.gz.sha256"
+                     "$dir/pyspector-$VERSION-$target.tar.gz.cdx.json")
+          done
           gh release create "$TAG" \
             --repo "$REPO" \
             --verify-tag \
             --latest \
             --target "$TAG_SHA" \
             --title "PySpector Online $VERSION" \
-            --notes "Standalone Linux x86-64 binary of PySpector (satori). Verify with the .sha256 file; build provenance is attested (gh attestation verify)." \
-            release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz \
-            release-assets/pyspector-x86_64-unknown-linux-gnu.tar.gz \
-            release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz.sha256 \
-            release-assets/pyspector-x86_64-unknown-linux-gnu.tar.gz.sha256 \
-            release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz.cdx.json \
-            release-assets/manifest.json
+            --notes "Standalone Linux binaries of PySpector (satori) for x86-64 and ARM64 (aarch64). Verify with the .sha256 files; build provenance is attested (gh attestation verify)." \
+            "${assets[@]}" \
+            manifest.json

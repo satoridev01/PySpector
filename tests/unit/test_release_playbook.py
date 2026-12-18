@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -44,6 +45,18 @@ sim = _load("simulate_release_server")
 PLAY = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
 INSTALL = PLAY["install"]["run"][1]
 TEST = PLAY["test"]["run"][0]
+
+
+def playbook_targets():
+    """``uname -m`` value -> target triple, as the install step's ``case`` maps them."""
+    mapping = {}
+    for patterns, target in re.findall(r"^\s*([\w|]+)\)\s*\n\s*PYSPECTOR_TARGET=(\S+)", INSTALL, re.M):
+        for pattern in patterns.split("|"):
+            mapping[pattern] = target
+    return mapping
+
+
+TARGETS = playbook_targets()
 
 
 def test_playbook_structure():
@@ -103,15 +116,18 @@ def env(tmp_path):
 
 @pytest.fixture()
 def release_dir(tmp_path):
+    """A release of every published target; each binary says which target it is built for."""
     rel = tmp_path / "release"
     rel.mkdir()
-    fake = tmp_path / "pyspector-fake"
-    fake.write_text("#!/bin/sh\necho 'pyspector 0.0.0'\n")
     lic = tmp_path / "LICENSE"
     lic.write_text("x")
-    root = "pyspector-0.0.0-%s" % TARGET
-    bb.create_archive(rel / ARCHIVE, root, {"pyspector": fake, "LICENSE": lic}, executables=["pyspector"])
-    bb.write_sha256_file(rel / ARCHIVE)
+    for target in bb.SUPPORTED_TARGETS:
+        fake = tmp_path / ("pyspector-fake-%s" % target)
+        fake.write_text("#!/bin/sh\necho 'pyspector 0.0.0'\n# built for %s\n" % target)
+        archive = rel / ("pyspector-%s.tar.gz" % target)
+        bb.create_archive(archive, "pyspector-0.0.0-%s" % target, {"pyspector": fake, "LICENSE": lic},
+                          executables=["pyspector"])
+        bb.write_sha256_file(archive)
     return rel
 
 
@@ -168,15 +184,40 @@ def test_install_fails_on_missing_asset(env, release_dir, tmp_path, missing):
     assert not installed(env).exists()
 
 
-@pytest.mark.parametrize("arch", ["aarch64", "arm64", "riscv64"])
-def test_install_refuses_unsupported_architecture(env, release_dir, tmp_path, arch):
+def test_the_playbook_installs_published_targets_only():
+    """Every architecture the playbook installs is one the release publishes; both names of each machine
+    (``uname -m`` says x86_64 or amd64, aarch64 or arm64) map to the same target."""
+    assert TARGETS.get("x86_64") == TARGETS.get("amd64") == "x86_64-unknown-linux-gnu"
+    assert set(TARGETS.values()) <= set(bb.SUPPORTED_TARGETS)
+    if "aarch64" in TARGETS or "arm64" in TARGETS:
+        assert TARGETS.get("aarch64") == TARGETS.get("arm64") == "aarch64-unknown-linux-gnu"
+
+
+def test_the_playbook_image_is_the_one_the_release_binaries_are_checked_in():
+    """The release smoke-tests each archive in the playbook's image and requires no newer glibc than its (2.36)."""
+    release = yaml.safe_load((REPO / ".github" / "workflows" / "satori-release.yml").read_text(encoding="utf-8"))
+    assert PLAY["settings"]["image"] == "python:3.12-bookworm"
+    assert release["jobs"]["smoke"]["container"] == PLAY["settings"]["image"]
+    assert release["jobs"]["build-linux-aarch64"]["container"] == PLAY["settings"]["image"]
+
+
+@pytest.mark.parametrize("arch", ["x86_64", "amd64", "aarch64", "arm64", "riscv64"])
+def test_install_takes_the_archive_of_the_machine_or_refuses_it(env, release_dir, tmp_path, arch):
     env["FAKE_UNAME_M"] = arch
     with sim.ReleaseServer(release_dir, tag="v0.0.0-satori") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
-        assert srv.requests == []  # refused before any network access
-    assert proc.returncode == 2
-    assert "unsupported PySpector architecture" in proc.stderr
-    assert not installed(env).exists()
+        requested = srv.requests
+    target = TARGETS.get(arch)
+    if target is None:
+        assert requested == []  # refused before any network access
+        assert proc.returncode == 2
+        assert "unsupported PySpector architecture" in proc.stderr
+        assert not installed(env).exists()
+        return
+    assert proc.returncode == 0, proc.stderr
+    archive = "pyspector-%s.tar.gz" % target
+    assert {r.rsplit("/", 1)[1] for r in requested} == {archive, archive + ".sha256"}   # its target's only
+    assert "# built for %s" % target in installed(env).read_text()
 
 
 def test_simulator_serves_versioned_path_and_rejects_traversal(release_dir):
