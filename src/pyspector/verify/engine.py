@@ -632,6 +632,17 @@ class VerificationEngine:
                 detected = None
         return detected
 
+    def _replay_app(self, adapter: "FrameworkAdapter", detection: "Detection", root: Path) -> "AppModel":
+        """The app of ``detection`` discovered on the replay tree ``root``, prepared as :meth:`_app_for` prepares the
+        verified one."""
+        app = adapter.discover(root, detection)
+        augment_app_dependencies(app, root)
+        apply_declared_environment(app, root)   # the replay builds on the same declared runtime
+        apply_seeded_accounts(app, root)        # and seeds the same sandbox account
+        apply_declared_init(app, root)          # after the same init steps
+        self._attach_services(app, root)        # the replay starts the same backing services
+        return app
+
     def copy_exclude(self, project_root: "str | Path", descriptor: FindingDescriptor) -> List[str]:
         """The project-relative paths the application's adapter leaves out of its sandbox copies (``copy_exclude``),
         for a proof's copies of ``project_root``: ``[]`` when no adapter detects the application or its discovery
@@ -663,12 +674,17 @@ class VerificationEngine:
                                  error="detection-failed")
         adapter, detection = detected
         try:
-            app = adapter.discover(root, detection)
-            augment_app_dependencies(app, root)
-            apply_declared_environment(app, root)   # the replay builds on the same declared runtime
-            apply_seeded_accounts(app, root)        # and seeds the same sandbox account
-            apply_declared_init(app, root)          # after the same init steps
-            self._attach_services(app, root)        # the replay starts the same backing services
+            app = self._replay_app(adapter, detection, root)
+            try:
+                route = adapter.resolve_route(app, descriptor)
+            except Exception:  # noqa: BLE001 - the detected entry still replays what it serves
+                route = None
+            wanted = self._wanted_entry(detection, app, route) if route is not None else None
+            if wanted is not None:
+                # the finding's route belongs to an entry the detected one does not serve (an Odoo addon its default
+                # entry does not install): the replay starts the entry the verification started
+                detection = _dc_replace(detection, entry=wanted)
+                app = self._replay_app(adapter, detection, root)
         except Exception as exc:
             empty.reason = "discover() failed on the replay tree: %s" % exc
             return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
@@ -820,18 +836,27 @@ class VerificationEngine:
         group.descriptors.append(descriptor)
         return None
 
-    def _entry_serving(self, adapter: "FrameworkAdapter", detection: "Detection", app: "AppModel",
-                       route: Any) -> Optional[Tuple["Detection", "AppModel"]]:
-        """A directory with several application objects (FastAPI or Flask apps of sibling modules, five in one
-        project): the finding's route belongs to one the launched entry does not serve, which answered every
-        request 404 or with its own route of the same path - the detection and app model of the entry that serves
-        it, else ``None``."""
+    @staticmethod
+    def _wanted_entry(detection: "Detection", app: "AppModel", route: Any) -> Optional[str]:
+        """The entry that serves ``route`` when the launched entry does not (``served`` false: its root file,
+        scope and app name an entry of ``app.entries``), else ``None``."""
         extras = getattr(route, "extras", None) or {}
         if extras.get("served", True) is not False or getattr(detection, "entry", None):
             return None
         wanted = (getattr(app, "entries", None) or {}).get(
             "|".join(str(extras.get(k)) for k in ("root_file", "root_scope", "root_app")))
         if not wanted or wanted == getattr(app, "entry", None):
+            return None
+        return wanted
+
+    def _entry_serving(self, adapter: "FrameworkAdapter", detection: "Detection", app: "AppModel",
+                       route: Any) -> Optional[Tuple["Detection", "AppModel"]]:
+        """A directory with several application objects (FastAPI or Flask apps of sibling modules, five in one
+        project): the finding's route belongs to one the launched entry does not serve, which answered every
+        request 404 or with its own route of the same path - the detection and app model of the entry that serves
+        it, else ``None``."""
+        wanted = self._wanted_entry(detection, app, route)
+        if wanted is None:
             return None
         other = _dc_replace(detection, entry=wanted)
         try:

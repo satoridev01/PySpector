@@ -199,6 +199,36 @@ def test_a_fix_proof_leaves_the_catalogs_out_of_its_copies_as_the_sandbox_does(t
     assert engine.copy_exclude(tmp_path / "elsewhere", descriptor()) == []
 
 
+def test_a_replay_starts_the_entry_of_the_findings_addon_as_the_verification_does(tmp_path, monkeypatch):
+    """A fix proof replays the verified exploit on its copies of the tree. The default entry of an Odoo tree does not
+    install the finding's addon, so its model was missing and the exploit could not reproduce on any copy."""
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.options import VerifyOptions
+    from pyspector.verify.sandbox.base import StartError
+
+    root = tree(tmp_path / "src", ADDONS)
+    d = descriptor()
+    default = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
+    route = ADAPTER.resolve_route(default, d)
+    wanted = default.entries["%s|%s|%s" % (route.extras["root_file"], route.extras["root_scope"],
+                                           route.extras["root_app"])]
+    engine = VerificationEngine(root, VerifyOptions(), adapters=[ADAPTER])
+    started = []
+
+    def start(sandbox, copy_dir, app, instrumented, events, run_id):
+        started.append(app)
+        raise StartError("start-failed", "the test stops at the start")
+
+    monkeypatch.setattr(engine, "_prepare_and_start", start)
+    plan = ExploitPlan(plan_id="p", finding_id=d.finding_id, family="orm-injection", verifier="orm", framework="odoo",
+                       sink=SinkTarget(sink_id="s", file="addons/x_rental/models/lease.py", line=1, call="_search"),
+                       request=call_kw("res.users", "search_count", [[["x_lease_ids", "any", []]]]),
+                       oracle=OracleSpec(kind="protected-field-differential", params={}))
+    outcome = engine.replay(root, plan, d)
+    assert outcome.error == "start-failed"
+    assert [app.entry for app in started] == [wanted] and wanted != default.entry
+
+
 def test_the_route_of_a_finding_belongs_to_the_entry_of_its_addon(tmp_path):
     root = tree(tmp_path, ADDONS)
     default = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
