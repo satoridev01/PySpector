@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -51,8 +52,6 @@ class FakeSatori:
         ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")  # noqa: E731
         if args[0] == "whoami":
             return ok("Profile: default\nName: Tester\n")
-        if args[:2] == ["config", "token"]:
-            return subprocess.CompletedProcess(argv, 1, "", "No token configured\n")
         if args[0] == "local":
             if self.refuse_local:
                 return subprocess.CompletedProcess(argv, 1, json.dumps(
@@ -465,23 +464,31 @@ def test_process_repo_syncs_the_peer_approved_findings(tmp_path_factory):
     assert (plain / "state" / "satori-sync.json").is_file()
 
 
-def test_the_api_token_is_the_one_the_cli_holds_under_the_profile():
-    """Satori's security callbacks act as the account the synchronization uses."""
-    import subprocess as _subprocess
-
+@pytest.mark.parametrize("pyyaml", [True, False])
+def test_the_api_token_is_the_one_the_cli_holds_under_the_profile(tmp_path, monkeypatch, pyyaml):
+    """Satori's security callbacks act as the account the synchronization uses: the token the CLI keeps for the
+    profile in its credentials file, as the CLI writes it (satori-ci 2 no longer prints it: ``config token`` sets
+    it, so it is never run)."""
+    if not pyyaml:
+        monkeypatch.setitem(sys.modules, "yaml", None)                 # read without PyYAML
     calls = []
 
     def runner(argv, env, timeout):
-        calls.append((argv, env.get("SATORI_PROFILE")))
-        return _subprocess.CompletedProcess(argv, 0, stdout="Satori CLI 0.1.0 - Started on 2026-12-12 01:32:08\n"
-                                                           "\x1b[1mabcdefghijklmnop0123456789\x1b[0m\n", stderr="")
+        calls.append(argv)
+        raise AssertionError("no satori-v2 command reads the token")
 
-    client = SatoriClient(runner=runner, profile="research", env={"PATH": "/bin"})
-    assert client.token() == "abcdefghijklmnop0123456789"
-    assert calls == [(["satori-v2", "config", "token"], "research")]
-    assert SatoriClient(runner=runner, env={"SATORI_TOKEN": " from-env-token-123456 "}).token() == "from-env-token-123456"
-
-    def unauthenticated(argv, env, timeout):
-        return _subprocess.CompletedProcess(argv, 0, stdout="Satori CLI 0.1.0\nNo token configured\n", stderr="")
-
-    assert SatoriClient(runner=unauthenticated, env={"PATH": "/bin"}).token() == ""
+    (tmp_path / ".satori_credentials.yml").write_text(
+        "default:\n  organization: null\n  token: default-token-0123456789\n"
+        "research:\n  token: abcdefghijklmnop0123456789\n"
+        "other:\n  organization: '12'\n")
+    home = {"PATH": "/bin", "HOME": str(tmp_path)}
+    assert SatoriClient(runner=runner, profile="research", env=home).token() == "abcdefghijklmnop0123456789"
+    # a profile without a token of its own takes the default profile's, as the CLI merges them
+    assert SatoriClient(runner=runner, profile="other", env=home).token() == "default-token-0123456789"
+    assert SatoriClient(runner=runner, env=home).token() == "default-token-0123456789"
+    assert SatoriClient(runner=runner, env=dict(home, SATORI_TOKEN=" from-env-token-123456 ")).token() == \
+        "from-env-token-123456"
+    assert calls == []
+    # no credentials file, or no HOME to find one: no token
+    assert SatoriClient(runner=runner, env={"PATH": "/bin", "HOME": str(tmp_path / "none")}).token() == ""
+    assert SatoriClient(runner=runner, env={"PATH": "/bin"}).token() == ""

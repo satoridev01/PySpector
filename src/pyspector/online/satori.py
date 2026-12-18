@@ -115,6 +115,44 @@ def _first_json(text: str) -> Any:
 
 Runner = Callable[[List[str], Dict[str, str], float], "subprocess.CompletedProcess[str]"]
 
+#: Where satori-ci keeps the settings of each profile, its token among them (``~/.satori_credentials.yml``).
+CREDENTIALS_FILE = ".satori_credentials.yml"
+
+
+def _credentials(path: Path) -> Dict[str, Any]:
+    """The profiles of the CLI's credentials file (``{profile: {key: value}}``); ``{}`` when it cannot be read."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            data = yaml.safe_load(text)
+        except Exception:  # noqa: BLE001 - an unreadable file holds no token
+            return {}
+        return data if isinstance(data, dict) else {}
+    # without PyYAML: the layout the CLI writes (yaml.safe_dump of {profile: {key: value}})
+    profiles: Dict[str, Any] = {}
+    current: Optional[Dict[str, str]] = None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            name = line.rstrip()
+            current = profiles.setdefault(name[:-1].strip().strip("'\""), {}) if name.endswith(":") else None
+            continue
+        found = re.match(r"^\s+([A-Za-z_][\w-]*):\s*(.*?)\s*$", line)
+        if current is not None and found:
+            value = found.group(2)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            current[found.group(1)] = value
+    return profiles
+
 
 def _run(argv: List[str], env: Dict[str, str], timeout_s: float) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout_s, check=False)
@@ -160,17 +198,22 @@ class SatoriClient:
         return payload
 
     def token(self) -> str:
-        """The account token the CLI holds under the profile (``SATORI_TOKEN`` wins): Satori's REST API (its security
-        callbacks) acts as the same account as the synchronization.  ``""`` when there is none."""
+        """The account token the CLI holds under the profile: Satori's REST API (its security callbacks) acts as the
+        same account as the synchronization.  Read as the CLI reads it: ``SATORI_TOKEN`` wins, else the profile's
+        token in the CLI's credentials file under the ``HOME`` it runs with, else the ``default`` profile's.  ``""``
+        when there is none.  ``satori-v2 config token`` is never run: since satori-ci 2 it sets the token."""
         env = self.environment()
         if (env.get("SATORI_TOKEN") or "").strip():
             return env["SATORI_TOKEN"].strip()
-        done = self.run(["config", "token"], timeout_s=60.0)
-        if done.returncode:
+        if not env.get("HOME"):
             return ""
-        lines = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip() for line in (done.stdout or "").splitlines()]
-        lines = [line for line in lines if line and not line.startswith("Satori CLI ")]
-        return lines[-1] if lines and re.fullmatch(r"[A-Za-z0-9._~+/=-]{16,}", lines[-1]) else ""
+        profiles = _credentials(Path(env["HOME"]) / CREDENTIALS_FILE)
+        for name in dict.fromkeys(((env.get("SATORI_PROFILE") or "").strip() or "default", "default")):
+            settings = profiles.get(name)
+            value = settings.get("token") if isinstance(settings, Mapping) else None
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._~+/=-]{16,}", value.strip()):
+                return value.strip()
+        return ""
 
     def whoami(self) -> str:
         done = self.run(["whoami"], timeout_s=45.0)
