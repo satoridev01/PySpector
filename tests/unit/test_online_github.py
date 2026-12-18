@@ -243,6 +243,23 @@ def test_a_failed_clone_is_classified_by_what_git_printed(stderr, kind):
     assert gh._clone_failure_kind(stderr) == kind
 
 
+def test_a_pinned_fetch_that_broke_off_is_the_networks_failure(tmp_path):
+    """As observed for a large repository on a saturated link: the fetch of the pinned commit broke off three times
+    in the same way, and each time spent one of the repository's attempts as a git failure."""
+    stderr = ("error: RPC failed; curl 92 HTTP/2 stream 3 was not closed cleanly: CANCEL (err 8)\n"
+              "fatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n")
+
+    def runner(cmd, cwd, env, timeout):
+        if "fetch" in cmd:
+            return gh.CommandResult(128, "", stderr)
+        return gh.CommandResult(0, "", "")
+
+    dest = tmp_path / "checkout"
+    with pytest.raises(gh.CloneError) as err:
+        gh.clone_repo("https://github.com/o/r", dest, revision="a" * 40, runner=runner, max_size_kb=None)
+    assert err.value.kind == "network" and "RPC failed" in err.value.detail and not dest.exists()
+
+
 def test_a_repository_without_any_commit_is_empty(tmp_path):
     bare = tmp_path / "empty.git"
     subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)

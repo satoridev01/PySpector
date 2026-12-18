@@ -701,6 +701,9 @@ def clone_repo(url: str, dest: Any, *, revision: Optional[str] = None, timeout: 
                     if args[0] == "fetch" and re.search(r"couldn't find remote ref|not our ref|unadvertised|"
                                                         r"invalid refspec|bad object", err, re.I):
                         kind = "revision_mismatch"
+                    elif args[0] == "fetch":
+                        # a pinned fetch fails as a clone does: one that broke off is the network's failure
+                        kind = _clone_failure_kind(res.stderr)
                     raise CloneError(kind, "git %s failed: %s" % (args[0], err))
         else:
             args = ["clone", "-q", "--depth", "1", "--single-branch", "--no-tags", "--no-recurse-submodules",
