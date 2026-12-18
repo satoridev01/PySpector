@@ -129,6 +129,20 @@ def parenthesize_except_lists(source: str) -> str:
     return "".join(lines)
 
 
+#: Python 3.9's parser names no reason for PEP 758's unparenthesized ``except`` list: it reports its generic error
+#: on the line of the ``except`` (the message above comes from Python 3.10 on).
+GENERIC_SYNTAX_ERROR = "invalid syntax"
+
+
+def _may_be_unparenthesized_except(exc: SyntaxError, source: str) -> bool:
+    if exc.msg == UNPARENTHESIZED_EXCEPT:
+        return True
+    if exc.msg != GENERIC_SYNTAX_ERROR or not exc.lineno:
+        return False
+    lines = source.splitlines()
+    return 0 < exc.lineno <= len(lines) and lines[exc.lineno - 1].lstrip().startswith("except")
+
+
 def parse_source(source: Any, filename: str = "<unknown>", **kwargs: Any) -> ast.Module:
     """:func:`ast.parse`, which also reads a file written for Python 3.14 whose only syntax this interpreter lacks
     is PEP 758's unparenthesized ``except`` list (10318 files of run43-30d's repositories could not be parsed for
@@ -136,7 +150,7 @@ def parse_source(source: Any, filename: str = "<unknown>", **kwargs: Any) -> ast
     try:
         return ast.parse(source, filename=filename, **kwargs)
     except SyntaxError as exc:
-        if not isinstance(source, str) or exc.msg != UNPARENTHESIZED_EXCEPT:
+        if not isinstance(source, str) or not _may_be_unparenthesized_except(exc, source):
             raise
         fixed = parenthesize_except_lists(source)
         if fixed == source:
