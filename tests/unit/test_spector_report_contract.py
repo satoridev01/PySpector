@@ -87,3 +87,24 @@ def test_a_report_synchronized_to_satori_names_its_tool_even_when_it_was_queued_
     assert report["tool"] == {"name": "pyspector", "version": "0.2.2"} and report["findings"] == []
     current = dict(queued, tool={"name": "pyspector", "version": "0.3.0"})
     assert sync_report(current, [], None)["tool"] == {"name": "pyspector", "version": "0.3.0"}
+
+
+def test_the_released_binary_names_its_baked_version_in_the_report(projects, monkeypatch):
+    """The frozen binary has no installed metadata: the version baked at build time must reach tool.version."""
+    import importlib.util
+    from pathlib import Path
+
+    from pyspector import reporting
+    from pyspector.reporting import Reporter
+
+    entry_path = Path(__file__).resolve().parents[2] / "packaging" / "pyspector_cli_entry.py"
+    spec = importlib.util.spec_from_file_location("pyspector_cli_entry_under_test", entry_path)
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    monkeypatch.setattr(reporting, "_PYSPECTOR_VERSION", "dev")
+    monkeypatch.setattr(cli_module, "_get_version", cli_module._get_version)
+    entry.apply_baked_version("9.9.9-test-satori.1")
+    vulnerable, _ = projects
+    report = json.loads(Reporter([], "json", scan_root=vulnerable).generate())
+    assert report["tool"] == {"name": "pyspector", "version": "9.9.9-test-satori.1"}
+    assert cli_module._get_version() == "9.9.9-test-satori.1"

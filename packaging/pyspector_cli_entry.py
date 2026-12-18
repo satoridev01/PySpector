@@ -5,7 +5,8 @@ Invariants:
   re-enters the CLI.
 * ``pyspector --version`` / ``-V`` (the only argument) works without importing the heavy CLI and
   prints ``pyspector <version>``; the version baked at build time (``_build_info.json``) wins over
-  installed-package metadata, which a frozen app usually lacks.
+  installed-package metadata, which a frozen app usually lacks; the banner and the JSON report's ``tool.version``
+  name it too.
 * ``pyspector --self-test`` (the only argument) verifies that the bundle carries what the sandbox,
   verification and report code load at run time (Rust core, rules, schemas, probe runtime, LibCST,
   jsonschema) and prints one JSON object; exit code 1 when any check fails.
@@ -47,6 +48,16 @@ def resolved_version() -> str:
             return "unknown"
     except ImportError:  # pragma: no cover - importlib.metadata exists on 3.8+
         return "unknown"
+
+
+def apply_baked_version(found: str) -> None:
+    """Make the banner and the JSON report name the baked version: both read installed metadata, which a frozen
+    app lacks, and the report's ``tool.version`` must be the release Satori installed."""
+    import pyspector.cli as cli_module
+    import pyspector.reporting as reporting
+
+    cli_module._get_version = lambda: found  # type: ignore[attr-defined]
+    reporting._PYSPECTOR_VERSION = found  # type: ignore[attr-defined]
 
 
 def self_test() -> dict:
@@ -142,9 +153,8 @@ def main(argv: Optional[list] = None) -> int:
     from pyspector.cli import cli
 
     found = baked_version()
-    if found:  # the banner reads installed metadata, which a frozen app lacks
-        cli_module = sys.modules["pyspector.cli"]
-        cli_module._get_version = lambda: found  # type: ignore[attr-defined]
+    if found:
+        apply_baked_version(found)
     cli.main(args=args, prog_name="pyspector", standalone_mode=True)
     return 0
 
