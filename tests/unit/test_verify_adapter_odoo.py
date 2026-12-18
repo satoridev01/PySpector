@@ -125,11 +125,15 @@ def test_the_entry_of_an_addon_creates_its_database_and_serves_it(tmp_path):
     assert serve.startswith("python3 odoo-bin") and "--http-port={port}" in serve and "--db-filter=^pyspector$" in serve
     assert "--http-interface=0.0.0.0" in serve and launch.port == 8069 and launch.health_path == "/web/health"
     assert launch.scratch_dirs == ["/var/lib/odoo"]
+    # the image's own Odoo is hidden: its bundled addons would shadow the tree's
+    assert launch.hidden_dirs == ["/usr/lib/python3/dist-packages/odoo"]
     [db] = launch.services
     assert (db.kind, db.host, db.user, db.password, db.tls) == ("postgres", "db", "odoo", "odoo", False)
     assert db.env["POSTGRES_DB"] == "postgres" and db.image.startswith("postgres:")
+    # the core, the addons of the install, and the Python files of every addon (a new database lists them all, and
+    # addons import each other's modules)
     assert app.copy_paths == ["odoo-bin", "odoo", "addons/mail", "addons/web", "addons/x_rental",
-                              "addons/x_rental_mail", "addons/x_rental_web"]
+                              "addons/x_rental_mail", "addons/x_rental_web", "addons/*.py"]
     assert app.runtime_dependencies and not app.needs_external_database and app.entry == "x_rental"
     assert app.entries["addons/x_rental||x_rental"] == "x_rental"
     # the declared runtime, the services and no inferred dependency
@@ -142,15 +146,21 @@ def test_the_entry_of_an_addon_creates_its_database_and_serves_it(tmp_path):
     assert app.launch.services == [db] and app.services_provided == ["postgres"]
 
 
-def test_the_copy_of_a_tree_takes_only_the_paths_the_app_runs_from(tmp_path):
+def test_the_copy_of_a_tree_takes_the_addons_of_the_install_and_the_python_files_of_the_others(tmp_path):
     root = tree(tmp_path / "src", ADDONS)
+    for name in ("x_rental", "x_unrelated"):
+        (root / "addons" / name / "data").mkdir()
+        (root / "addons" / name / "data" / "records.xml").write_text("<odoo/>\n")
+        (root / "addons" / name / "tools").mkdir()
+        (root / "addons" / name / "tools" / "__init__.py").write_text("x = 1\n")
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="x_rental"))
     manifest = safe_copy_project(root, tmp_path / "copy", include=app.copy_paths)
     assert "odoo-bin" in manifest.files and "odoo/release.py" in manifest.files
-    assert "addons/x_rental/__manifest__.py" in manifest.files
-    assert not any(f.startswith("addons/x_unrelated") for f in manifest.files)
-    assert sorted(p.name for p in (tmp_path / "copy" / "addons").iterdir()) == ["mail", "web", "x_rental",
-                                                                                "x_rental_mail", "x_rental_web"]
+    assert {"addons/x_rental/__manifest__.py", "addons/x_rental/data/records.xml",
+            "addons/x_rental/tools/__init__.py"} <= set(manifest.files)
+    # an addon the install does not need: listed (its manifest) and importable (its modules), its data left out
+    assert sorted(f for f in manifest.files if f.startswith("addons/x_unrelated")) == [
+        "addons/x_unrelated/__init__.py", "addons/x_unrelated/__manifest__.py", "addons/x_unrelated/tools/__init__.py"]
 
 
 def test_the_route_of_a_finding_belongs_to_the_entry_of_its_addon(tmp_path):
@@ -384,3 +394,23 @@ def test_the_reproduction_replays_both_sessions_with_cookie_jars():
     assert "-c user.jar" in commands[3] and '"login":"pyspector-x"' in commands[3]
     assert "-b user.jar" in commands[4] and "res.users/search_count" in commands[4]
     assert reproduction_script("http://app:8069", [], plan).count("curl ") == 4
+
+
+def test_a_hidden_image_directory_is_an_empty_read_only_tmpfs_and_nothing_else_is_hidden():
+    from pyspector.verify.sandbox import docker
+    from pyspector.verify.sandbox.base import LaunchSpec, safe_hidden_dir
+    from pyspector.verify.sandbox.limits import ResourceLimits
+
+    launch = LaunchSpec(command=["python3", "odoo-bin"], hidden_dirs=["/usr/lib/python3/dist-packages/odoo"])
+    launch.validate()
+    args = docker.app_run_args("abcdef123456", "net", "img", launch, {}, ResourceLimits())
+    at = args.index("/usr/lib/python3/dist-packages/odoo:ro,nosuid,nodev,noexec,size=1m,mode=0555")
+    assert args[at - 1] == "--tmpfs"
+    for path in ("/", "/usr", "usr/lib/x", "/app/odoo", "/tmp/x", "/pyspector-out/x", "/usr/../app/x", "/usr/lib x"):
+        with pytest.raises(ValueError):
+            safe_hidden_dir(path)
+        with pytest.raises(ValueError):
+            LaunchSpec(command=["python3"], hidden_dirs=[path]).validate()
+    unsafe = docker.app_run_args("abcdef123456", "net", "img", LaunchSpec(command=["x"], hidden_dirs=["/app/odoo"]),
+                                 {}, ResourceLimits())
+    assert not any(a.startswith("/app/odoo:") for a in unsafe)

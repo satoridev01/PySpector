@@ -178,6 +178,9 @@ class LaunchSpec:
       installs, and the tool it installs them with (``apk`` or ``apt-get``); installed first.
     * ``setup_env``: settings the ``setup_commands`` need besides the app's own ``env`` (see
       :func:`pyspector.verify.services.setup_environment`): what a start remedy set for them.
+    * ``hidden_dirs``: absolute directories of the runtime image the app must not see; Docker covers each with an
+      empty read-only tmpfs (the official Odoo image's own Odoo, which would otherwise shadow the scanned tree's
+      addons), local has no image and ignores them.
     """
 
     command: List[str] = field(default_factory=list)
@@ -202,6 +205,7 @@ class LaunchSpec:
     base_packages: List[str] = field(default_factory=list)     # what the declared image's definition installs
     base_package_tool: str = ""                                # and with which tool (PACKAGE_TOOLS)
     setup_env: Dict[str, str] = field(default_factory=dict)    # settings setup_commands need too (see above)
+    hidden_dirs: List[str] = field(default_factory=list)       # image dirs covered by an empty read-only tmpfs
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -225,6 +229,8 @@ class LaunchSpec:
                 raise ValueError("invalid environment variable %r" % (key,))
         for path in self.scratch_dirs:
             safe_scratch_dir(path)
+        for path in self.hidden_dirs:
+            safe_hidden_dir(path)
         unknown = [p for p in self.system_packages if p not in ALLOWED_SYSTEM_PACKAGES]
         if unknown:
             raise ValueError("system packages outside the allowlist: %s" % ", ".join(map(repr, unknown)))
@@ -239,6 +245,8 @@ class LaunchSpec:
 _SYSTEM_ROOTS = frozenset({"", "app", "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "root",
                            "run", "sbin", "sys", "usr", "var", "oracle", "state", "canary", "pyspector", "tmp"})
 _SCRATCH = re.compile(r"^(?:/[A-Za-z0-9_.@+-]+){1,4}$")
+#: an image directory the app must not see: two to eight plain path components (``/usr/lib/python3/dist-packages/x``)
+_HIDDEN = re.compile(r"^(?:/[A-Za-z0-9_.@+-]+){2,8}$")
 #: System directories whose subdirectories belong to the applications that create them (``/var/lib/<app>``,
 #: ``/var/log/<app>``): an app's own one may be a scratch directory, never the system directory itself.
 _APP_SUBDIR_PARENTS = frozenset({("var", "lib"), ("var", "log")})
@@ -267,6 +275,23 @@ def safe_scratch_dir(path: str) -> str:
     parts = norm.split("/")[1:]
     if parts[0] in _SYSTEM_ROOTS and not (len(parts) >= 3 and tuple(parts[:2]) in _APP_SUBDIR_PARENTS):
         raise ValueError("scratch directory under a system location: %r" % (path,))
+    return norm
+
+
+def safe_hidden_dir(path: str) -> str:
+    """``path`` normalised if it is an absolute directory below the root of the image (``/usr/lib/python3/...``),
+    never the root itself, the app's ``/app`` or the sandbox's own mounts; raises :class:`ValueError` otherwise.  An
+    empty read-only tmpfs over it only takes content away."""
+    import posixpath
+
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise ValueError("hidden directory must be absolute: %r" % (path,))
+    norm = posixpath.normpath(path)
+    if not _HIDDEN.match(norm) or ".." in norm.split("/"):
+        raise ValueError("invalid hidden directory %r" % (path,))
+    top = norm.split("/")[1]
+    if top in ("app", "dev", "proc", "sys", "tmp") or top.startswith("pyspector"):
+        raise ValueError("hidden directory over the app or the sandbox: %r" % (path,))
     return norm
 
 

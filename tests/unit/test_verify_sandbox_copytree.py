@@ -150,3 +150,15 @@ def test_original_tree_untouched(project: Path, tmp_path: Path) -> None:
     safe_copy_project(project, tmp_path / "out", max_mb=5)
     after = sorted(str(p.relative_to(project)) for p in project.rglob("*"))
     assert before == after
+
+
+def test_include_copies_the_paths_and_the_files_a_pattern_matches_and_still_scrubs_them(tmp_path: Path):
+    root = tmp_path / "tree"
+    for rel in ("run.py", "core/a.py", "core/sub/b.txt", "addons/one/__init__.py", "addons/one/data/d.xml",
+                "addons/one/.env", "addons/two/__init__.py", "addons/two/lib/c.py", "addons/two/data/e.xml",
+                "other/x.py"):
+        _w(root, rel)
+    manifest = safe_copy_project(root, tmp_path / "copy", include=["run.py", "core", "addons/one", "addons/*.py"])
+    assert sorted(manifest.files) == ["addons/one/__init__.py", "addons/one/data/d.xml", "addons/two/__init__.py",
+                                      "addons/two/lib/c.py", "core/a.py", "core/sub/b.txt", "run.py"]
+    assert not (tmp_path / "copy" / "other").exists()

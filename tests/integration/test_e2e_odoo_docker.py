@@ -2,11 +2,12 @@
 from the real scanner through the Odoo adapter, the official ``odoo:20.0`` image, the sandbox's PostgreSQL service and
 the probe at the superuser search.
 
-The scanned tree is an Odoo source tree assembled at test time: the core with its ``base`` and ``web`` addons and its
-launcher, extracted from the official image (nothing of Odoo is committed), and an invented addon (``x_rental``,
-``tests/fixtures/apps/odoo``): a lease whose current terms (a many2one that bypasses search access) hold a monthly rent
-only the settings group reads, users reaching their leases through an x2many, and the lease's ``_search`` override that
-rewrites the caller's conditions on the terms with a local callback searching them as superuser.
+The scanned tree is an Odoo source tree assembled at test time from the official image (nothing of Odoo is
+committed): the core and its launcher, the Python files of every addon the image ships, and in full the addons the
+install brings, around an invented addon (``x_rental``, ``tests/fixtures/apps/odoo``): a lease whose current terms (a many2one
+that bypasses search access) hold a monthly rent only the settings group reads, users reaching their leases through an
+x2many, and the lease's ``_search`` override that rewrites the caller's conditions on the terms with a local callback
+searching them as superuser.  The sandbox hides the image's own Odoo: the server runs the tree's code.
 
 The finding is ``verified``: an internal user with nothing but the base user group counts the users whose leases'
 terms have a rent above a threshold just below the canary the administrator stored (positive), above it (zero, the
@@ -56,9 +57,9 @@ def _ready() -> bool:
 pytestmark = pytest.mark.skipif(not _ready(), reason="Docker or the odoo:20.0 / postgres:16-alpine images are missing")
 
 
-def _extract(root: Path, members: list, *exclude: str) -> None:
-    out = subprocess.run(["docker", "run", "--rm", "--entrypoint", "tar", IMAGE, "-C", SITE, "-c"] + list(exclude)
-                         + EXCLUDE + members, capture_output=True, timeout=300, check=True).stdout
+def _untar(root: Path, argv: list) -> None:
+    out = subprocess.run(["docker", "run", "--rm"] + argv, capture_output=True, timeout=300, check=True).stdout
+
     def inside(member: tarfile.TarInfo, path: str):
         try:
             return tarfile.data_filter(member, path)
@@ -69,16 +70,26 @@ def _extract(root: Path, members: list, *exclude: str) -> None:
         archive.extractall(root, filter=inside)
 
 
+def _extract(root: Path, members: list, *exclude: str) -> None:
+    _untar(root, ["--entrypoint", "tar", IMAGE, "-C", SITE, "-c"] + list(exclude) + EXCLUDE + members)
+
+
 def odoo_tree(root: Path) -> Path:
-    """The Odoo core of the official image (``odoo``, its ``base`` and ``web`` addons, ``odoo-bin``) and the invented
-    addon under ``addons``."""
+    """An Odoo source tree from the official image: the core and ``odoo-bin``, the Python files (manifests included) of
+    every addon the image ships (a new database lists them all, and addons import each other's modules), the invented
+    addon under ``addons``, and in full the addons its install brings (the adapter's ``install_set``)."""
+    from pyspector.verify.adapters.odoo import install_set, scan_tree
+
     _extract(root, ["odoo"], "--exclude=odoo/addons/*")
-    _extract(root, ["odoo/addons/base", "odoo/addons/web"])
+    _untar(root, ["--entrypoint", "sh", IMAGE, "-c", "cd %s && find odoo/addons -name '*.py' | tar -c -T -" % SITE])
     launcher = subprocess.run(["docker", "run", "--rm", "--entrypoint", "cat", IMAGE, "/usr/bin/odoo"],
                               capture_output=True, timeout=120, check=True).stdout
     (root / "odoo-bin").write_bytes(launcher)
     (root / "odoo-bin").chmod(0o755)
     shutil.copytree(ADDON, root / "addons" / "x_rental")
+    tree = scan_tree(root)
+    _extract(root, [tree.addons[m].path for m in install_set(tree, "x_rental")
+                    if tree.addons[m].path.startswith("odoo/addons/")])
     return root
 
 

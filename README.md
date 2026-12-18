@@ -927,11 +927,15 @@ searches another model whose domain follows a relational field to this one. PySp
   name the model (its `_name`, else its `_inherit`) and the many2one field the callback compares in `entry.odoo`.
 - *How it runs.* The scanned tree must be an Odoo source tree (`odoo/release.py` and `odoo-bin` at its root). It runs
   on Odoo's official image of the series that `odoo/release.py` declares (`odoo:20.0`), which ships the series'
-  dependencies: nothing is inferred or installed. The tree's own `odoo-bin` runs with its addons paths. The sandbox
-  copies only the core and the addons that the install needs: the addon that holds the finding, its dependencies and
-  the addons that Odoo installs with them. PostgreSQL is a sandbox service that the image reaches as it expects (host
-  `db`, role `odoo`). The container creates a new database with that addon installed (`-i <addon>
-  --stop-after-init`), then serves it. Each addon of the tree is an entry of its own.
+  dependencies: nothing is inferred or installed. The tree's own `odoo-bin` runs with its addons paths, and the
+  image's own Odoo is hidden (an empty read-only directory over it), so the server runs the tree's code: otherwise
+  Odoo would load every addon the image bundles from the image. The sandbox copies the core, the addons that the
+  install needs (the addon that holds the finding, its dependencies and the addons that Odoo installs with them) and
+  the Python files of all the other addons: a new database lists every addon, and addons import each other's modules.
+  PostgreSQL is a sandbox service that the image reaches as it expects (host `db`, role `odoo`). The container creates
+  a new database with that addon installed (`-i <addon> --stop-after-init`), then serves it. Each addon of the tree is
+  an entry of its own. The tree must hold what the install loads: a checkout without `static/src` cannot install an
+  addon whose data loads an image from there, and the sandbox reports the install's error.
 - *How it is proven.* Once the server runs, the database's administrator (the `admin` account that the base module
   creates) reads the running registry. It finds the comodel of the field the callback compares and the comodel's
   stored numeric fields restricted to groups. It creates an internal user with nothing but the base user group, and a

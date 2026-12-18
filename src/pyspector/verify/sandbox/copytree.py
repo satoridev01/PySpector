@@ -16,8 +16,8 @@ Invariants
   never point at host files.
 * The copy is bounded by ``max_mb`` (and ``max_files``); exceeding either raises
   ``StartError('copy-failed')`` and leaves nothing for the caller to clean up except ``dst``.
-* With ``include`` (project-relative paths), only those files and directories are copied (the app runs from them,
-  ``AppModel.copy_paths``); the rules above apply inside them unchanged.
+* With ``include`` (project-relative paths, or patterns of files with ``*``), only those files and directories are
+  copied (the app runs from them, ``AppModel.copy_paths``); the rules above apply inside them unchanged.
 
 Python 3.9 compatible, standard library only.
 """
@@ -116,10 +116,20 @@ def _path_skip_reason(src_root: str, rel_posix: str, is_dir: bool) -> Optional[s
 
 def _included(rel: str, include: Optional[Sequence[str]], is_dir: bool) -> bool:
     """Whether ``rel`` is copied when only ``include`` is: one of those paths, inside one, or (a directory) on the
-    way to one."""
+    way to one.  An entry with ``*`` is a pattern of files (``addons/*.py``, where ``*`` crosses directories): a file
+    it matches is copied, and every directory below its fixed head is on the way to it."""
     if not include:
         return True
     for path in include:
+        if "*" in path:
+            prefix = path.split("*", 1)[0]
+            head = prefix.rsplit("/", 1)[0] if "/" in prefix else ""     # the directories before the wildcard
+            if is_dir:
+                if not head or rel == head or rel.startswith(head + "/") or head.startswith(rel + "/"):
+                    return True
+            elif fnmatch.fnmatchcase(rel, path):
+                return True
+            continue
         if rel == path or rel.startswith(path + "/"):
             return True
         if is_dir and path.startswith(rel + "/"):

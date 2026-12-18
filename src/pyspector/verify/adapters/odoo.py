@@ -8,7 +8,9 @@ tree.  The sandbox runs that tree as Odoo itself runs a source checkout:
 * runtime: Odoo's official image of the series ``odoo/release.py`` declares (``version_info``), which ships the
   series' dependencies (``adapters.environment``: nothing is inferred or installed); the tree's own ``odoo-bin`` runs
   with its addons paths (``addons``, ``odoo/addons``), the core and the addons the install needs copied in (the addon,
-  the addons it depends on and those Odoo installs with them, ``auto_install``);
+  the addons it depends on and those Odoo installs with them, ``auto_install``) with the Python files of every other
+  addon (a new database lists them all, and addons import each other's modules), and the image's own Odoo hidden
+  (``IMAGE_ODOO``): the server runs the tree's code only;
 * database: the PostgreSQL service of the sandbox (``verify.services``), as the official image connects to it (host
   ``db``, role ``odoo``);
 * start: a new database with the addon that holds the finding installed (``-i <addon> --stop-after-init``), then the
@@ -59,6 +61,10 @@ PORT = 8069
 DATA_DIR = "/var/lib/odoo"
 #: The directories of a source tree that hold addons, in the order the server is given them.
 ADDONS_DIRS = ("addons", "odoo/addons")
+#: Where the official image installs its own Odoo (as the Debian package does).  The sandbox hides it: where ``odoo``
+#: and ``odoo.addons`` are namespace packages, ``odoo.addons`` would resolve every addon the image bundles to the
+#: image's copy ahead of the scanned tree's addons paths, and the server would run the image's code, not the tree's.
+IMAGE_ODOO = "/usr/lib/python3/dist-packages/odoo"
 MANIFEST = "__manifest__.py"
 _TIMEOUT_S = 60.0
 #: Field types a canary number can be stored in.
@@ -246,7 +252,8 @@ def launch_for(tree: OdooTree, addon: str) -> LaunchSpec:
     service = declared_service("postgres", [DB_HOST], {"POSTGRES_USER": DB_USER, "POSTGRES_PASSWORD": DB_PASSWORD,
                                                         "POSTGRES_DB": "postgres"}, tls=False)
     return LaunchSpec(command=["sh", "-c", script], env={"PYTHONUNBUFFERED": "1"}, workdir=".", port=PORT,
-                      health_path="/web/health", health_timeout_s=600, scratch_dirs=[DATA_DIR], services=[service])
+                      health_path="/web/health", health_timeout_s=600, scratch_dirs=[DATA_DIR], services=[service],
+                      hidden_dirs=[IMAGE_ODOO])
 
 
 class OdooAdapter(FrameworkAdapter):
@@ -273,11 +280,16 @@ class OdooAdapter(FrameworkAdapter):
         if addon not in tree.addons:
             raise ValueError("no addon %r in the tree" % addon)
         modules = install_set(tree, addon)
-        copy_paths = ["odoo-bin", "odoo"] + [tree.addons[m].path for m in modules
-                                             if not tree.addons[m].path.startswith("odoo/")]
+        installed = [tree.addons[m].path for m in modules if not tree.addons[m].path.startswith("odoo/")]
+        # a new database lists every addon of the addons paths (base's own data refers to the categories their
+        # manifests declare), and installed addons import modules of others: the Python files (manifests included)
+        # of every addon are copied too
+        modules_of_all = ["%s/*.py" % base for base in tree.addons_dirs if not base.startswith("odoo/")]
+        copy_paths = ["odoo-bin", "odoo"] + installed + modules_of_all
         notes = ["odoo: the series %s; the database gets %s and the %d addons installed with it" % (
                      tree.series, addon, len(modules) - 1),
-                 "odoo: the sandbox copies the core and those addons (%d paths)" % len(copy_paths)]
+                 "odoo: the sandbox copies the core, those addons, and the Python files of the %d others" % (
+                     len(tree.addons) - len(modules))]
         entries = {C.root_id((info.path, "", info.name)): info.name for info in tree.addons.values()}
         return AppModel(framework=self.name, project_root=str(root), app_dir=".", routes=[],
                         launch=launch_for(tree, addon), health_path="/web/health",

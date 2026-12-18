@@ -43,6 +43,7 @@ from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import (
     CANARY_DIR_ENV,
     mountable,
+    safe_hidden_dir,
     safe_scratch_dir,
     HttpResult,
     LaunchSpec,
@@ -279,6 +280,12 @@ def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env:
     for path in launch.scratch_dirs:
         try:
             args += _tmpfs(safe_scratch_dir(path), 64, owned=True, mode="0777")
+        except ValueError:
+            continue
+    for path in getattr(launch, "hidden_dirs", None) or []:
+        # an empty read-only tmpfs: what the image holds there is gone for the app, nothing is added
+        try:
+            args += ["--tmpfs", "%s:ro,nosuid,nodev,noexec,size=1m,mode=0555" % safe_hidden_dir(path)]
         except ValueError:
             continue
     args += [
