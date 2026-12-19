@@ -424,6 +424,30 @@ def test_a_published_command_names_target_host_and_callback_host_in_every_quotin
     assert _argv(bare)[-1] == "http://victim.example:8000/x"
 
 
+def test_a_quote_in_a_comment_of_a_published_script_leaves_the_target_host_expanded():
+    """The Odoo reproduction opens with ``# ... the database's administrator ...``: the apostrophe of a comment quotes
+    nothing, so every URL after it still expands ``TARGET_HOST``."""
+    import os
+    import subprocess
+
+    from pyspector.verify.adapters.odoo import call_kw, login, reproduction_script
+    from pyspector.verify.models import ExploitPlan, OracleSpec, SinkTarget
+
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="orm-injection", verifier="orm", framework="odoo",
+                       sink=SinkTarget(sink_id="s", file="x.py", line=1, call="_search"),
+                       request=call_kw("res.users", "search_count", [[]]), oracle=OracleSpec(kind="k"),
+                       setup=[login("db", "admin", "admin"), login("db", "user", "secret")])
+    script = reproduction_script("http://app:8069", [], plan)
+    assert "database's" in script
+    public = P.public_command(script, "http://app:8069", [])
+    assert "app:8069" not in public
+    done = subprocess.run(["bash", "-c", public.replace("curl ", "printf '%s\\n' ")], capture_output=True, text=True,
+                          env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TARGET_HOST": "victim.example"})
+    assert done.returncode == 0, done.stderr
+    urls = [line for line in done.stdout.splitlines() if line.startswith("http")]
+    assert len(urls) == 3 and all(u.startswith("http://victim.example:8069/web/") for u in urls)
+
+
 def test_published_text_replaces_every_spelling_of_the_private_oracle():
     text = ("Location 'http://oracle:9000/r/pysT' points at the oracle host oracle:9000; the form field `u` carries "
             "`http%3A%2F%2Foracle%3A9000%2Fcb%2FpysT`; the app at http://app:8000/x")

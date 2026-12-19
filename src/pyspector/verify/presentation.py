@@ -606,6 +606,16 @@ def _shell_replace(command: str, old: str, expanded: str) -> Tuple[str, int]:
     count = i = 0
     while i < len(command):
         ch = command[i]
+        if ch == "#" and not single and not double and (i == 0 or command[i - 1] in " \t\n;"):
+            # a comment runs to the end of its line, and a quote in it opens nothing (``# the database's
+            # administrator ...`` of an Odoo reproduction left every later URL single-quoted and never expanded)
+            end = command.find("\n", i)
+            end = len(command) if end == -1 else end
+            comment = command[i:end]
+            count += comment.count(old)
+            out.append(comment.replace(old, expanded))
+            i = end
+            continue
         if ch == "'" and not double:
             single = not single
             opened = len(out) if single else -1
