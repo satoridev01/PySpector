@@ -289,3 +289,129 @@ def test_a_bearer_route_is_called_from_the_attackers_session_with_a_browsers_nav
     assert {k: spec.headers[k] for k in ("Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User")} == {
         "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "same-origin",
         "Sec-Fetch-User": "?1"}
+
+
+def test_a_url_variable_never_carries_a_value_that_starts_with_a_slash(tmp_path):
+    """Odoo's routing merges the slashes of a path and redirects (``GET /_next//etc/passwd`` answered 308 in the
+    sandbox): an absolute path cannot reach a ``<path:...>`` variable, a traversal can."""
+    import pytest
+
+    root = repository(tmp_path)
+    (root / "example_addon" / "controllers" / "main.py").write_text(textwrap.dedent("""
+        from odoo import http
+
+
+        class ExampleController(http.Controller):
+
+            @http.route(["/example/static/<path:path>"], type="http", auth="public", methods=["GET"])
+            def static(self, path, **kwargs):
+                return open("/srv/example/" + path).read()
+    """).lstrip("\n"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    found = descriptor("ExampleController.static", "/example/static/<path:path>", "http-path", "path",
+                       methods=["GET"])
+    route = ADAPTER.resolve_route(app, found)
+    assert ADAPTER.variants(app, route, found) == ["path"]
+    with pytest.raises(ValueError):
+        ADAPTER.build_request(app, route, found, "/etc/passwd", "path")
+    spec = ADAPTER.build_request(app, route, found, "../../../../etc/passwd", "path")
+    assert spec.method == "GET" and spec.path.startswith("/example/static/") and "etc" in spec.path
+
+
+def test_the_route_of_a_finding_in_another_addon_than_the_served_one_is_found_in_its_addon(tmp_path):
+    """The app serves one addon of the repository; a finding of another one resolves to that addon's route (the
+    engine then starts its entry), and the file of an addon of the root is that addon's."""
+    root = repository(tmp_path)
+    controllers = root / "example_extra" / "controllers"
+    controllers.mkdir()
+    (root / "example_extra" / "__init__.py").write_text("from . import controllers\n")
+    (controllers / "__init__.py").write_text("from . import extra\n")
+    (controllers / "extra.py").write_text(textwrap.dedent("""
+        from odoo import http
+
+
+        class ExtraController(http.Controller):
+
+            @http.route('/example/extra', type='http', auth='public')
+            def extra(self, value=None):
+                return value
+    """).lstrip("\n"))
+    tree = scan_tree(root)
+    assert tree.addon_of("example_extra/controllers/extra.py").name == "example_extra"
+    assert tree.addon_of("./example_addon/controllers/main.py").name == "example_addon"
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    found = descriptor("ExtraController.extra", "/example/extra", "http-query", "value")
+    found.entry.route.location = Location(file="example_extra/controllers/extra.py", line=6)
+    route = ADAPTER.resolve_route(app, found)
+    assert route is not None and route.path == "/example/extra"
+    assert route.extras["root_app"] == "example_extra" and route.extras["served"] is False
+
+
+def test_a_flow_from_the_handler_into_a_model_method_resolves_to_the_handlers_route(tmp_path):
+    """The report's entry names the route handler (``route.handler``) and, for a flow that goes on into a model method,
+    that method and its file (``handler_qualname``, ``location``): the route is the handler's, in the file of the
+    trace's step that runs it."""
+    app = served(tmp_path, entry="example_extra")
+    found = descriptor("ExampleController.run", "/example/run", "http-form", "cmd", methods=["POST"])
+    model = "example_addon/models/job.py"
+    found.entry.route.handler = "ExampleController.run"
+    found.entry.route.handler_qualname = "ExampleJob._run"
+    found.entry.route.location = Location(file=model, line=20)
+    found.trace = [TraceStep(kind="source", location=Location(file="example_addon/controllers/main.py", line=10),
+                             function="ExampleController.run"),
+                   TraceStep(kind="call", location=Location(file=model, line=22), function="ExampleJob._run")]
+    route = ADAPTER.resolve_route(app, found)
+    assert route is not None and route.path == "/example/run" and route.extras["root_app"] == "example_addon"
+
+
+def test_route_paths_named_by_constants_are_evaluated_as_the_controllers_write_them(tmp_path):
+    """The forms of the online run: class attributes listed by the decorator, a constant imported from a module of the
+    package plus a literal, an f-string of a module constant, ``%`` with one constant, an attribute of a module of
+    the package; a path nothing resolves statically is left out."""
+    root = repository(tmp_path)
+    addon = root / "example_addon"
+    (addon / "const.py").write_text("ISSUER_PATH = '/example/oauth'\n")
+    (addon / "controllers" / "domain.py").write_text("PATH = '/.well-known/example-domain'\n")
+    (addon / "controllers" / "paths.py").write_text(textwrap.dedent("""
+        from odoo import http
+
+        from ..const import ISSUER_PATH
+        from . import domain
+
+        SHOP_PATH = '/example/shop'
+        METADATA_PATH = '/example/metadata'
+
+
+        class PathsController(http.Controller):
+            _success_url = '/example/pay/success'
+            _cancel_url = '/example/pay/cancel'
+
+            @http.route([_success_url, _cancel_url], type='http', auth='public')
+            def done(self, **kw):
+                return ""
+
+            @http.route(ISSUER_PATH + '/register', type='http', auth='public', methods=['POST'], csrf=False)
+            def register(self, **kw):
+                return ""
+
+            @http.route(f'{SHOP_PATH}/category/<int:category_id>', type='http', auth='public')
+            def category(self, category_id, **kw):
+                return ""
+
+            @http.route([METADATA_PATH, '%s/mcp' % METADATA_PATH], type='http', auth='none')
+            def metadata(self, **kw):
+                return ""
+
+            @http.route([domain.PATH, f'{domain.PATH}.txt'], type='http', auth='public')
+            def apple(self, **kw):
+                return ""
+
+            @http.route(UNKNOWN_PATH, type='http', auth='public')
+            def unknown(self, **kw):
+                return ""
+    """).lstrip("\n"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    paths = sorted(r.path for r in app.routes if r.handler_qualname.startswith("PathsController."))
+    assert paths == ["/.well-known/example-domain", "/.well-known/example-domain.txt", "/example/metadata",
+                     "/example/metadata/mcp", "/example/oauth/register", "/example/pay/cancel",
+                     "/example/pay/success", "/example/shop/category/<int:category_id>"]

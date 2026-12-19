@@ -180,13 +180,15 @@ class OdooTree:
     kind: str = "source"
 
     def addon_of(self, rel_file: str) -> Optional[Addon]:
-        """The addon a project-relative file belongs to (the addons directory entry that holds it)."""
+        """The addon a project-relative file belongs to (the addons directory entry that holds it; a repository of
+        addons keeps them at its root, the addons directory ``.``)."""
         norm = posixpath.normpath(rel_file.replace("\\", "/")).lstrip("./")
         for base in self.addons_dirs:
-            if norm.startswith(base + "/"):
-                name = norm[len(base) + 1:].split("/", 1)[0]
+            prefix = "" if base == "." else base + "/"
+            if norm.startswith(prefix):
+                name = norm[len(prefix):].split("/", 1)[0]
                 addon = self.addons.get(name)
-                if addon is not None and addon.path == base + "/" + name:
+                if addon is not None and addon.path == prefix + name:
                     return addon
         return None
 
@@ -349,54 +351,120 @@ def _text(node: Optional[ast.expr]) -> Optional[str]:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _assigned_text(tree: ast.Module, name: str) -> Optional[str]:
-    """The string a module assigns to ``name`` at its top level: a literal, or a conditional between two JSON-RPC route
-    types (``'jsonrpc' if ODOO_VERSION >= 19 else 'json'``), which is a JSON-RPC route either way."""
-    for node in tree.body:
-        if not (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)):
-            continue
-        value = node.value
-        if isinstance(value, ast.IfExp):
-            branches = {_text(value.body), _text(value.orelse)}
-            return "jsonrpc" if branches <= set(JSONRPC_TYPES) else None
-        return _text(value)
+class _Scope:
+    """Where the names of a route decorator are looked up: the body of its class (a decorator runs in the class
+    namespace), its module, then the modules of its own package it imports from (relative imports)."""
+
+    def __init__(self, tree: ast.Module, path: Path, cls: Optional[ast.ClassDef] = None) -> None:
+        self.tree, self.path, self.cls = tree, path, cls
+
+    def module(self, level: int, dotted: str) -> Optional["_Scope"]:
+        base = self.path.parent
+        for _ in range(max(level, 1) - 1):
+            base = base.parent
+        target = base.joinpath(*dotted.split(".")) if dotted else base
+        for candidate in (target.with_suffix(".py"), target / "__init__.py"):
+            if candidate.is_file():
+                tree = C.parse_python(candidate)
+                if tree is not None:
+                    return _Scope(tree, candidate)
+        return None
+
+
+def _assigned(body: Sequence[ast.stmt], name: str) -> Optional[ast.expr]:
+    found = None
+    for node in body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            found = node.value
+    return found
+
+
+def _lookup(scope: _Scope, name: str, depth: int) -> Optional[Tuple[ast.expr, _Scope]]:
+    """The expression ``name`` is bound to where the decorator is evaluated, and the scope that expression's own names
+    are looked up in."""
+    if depth > 4:
+        return None
+    if scope.cls is not None:
+        value = _assigned(scope.cls.body, name)
+        if value is not None:
+            return value, _Scope(scope.tree, scope.path)
+    value = _assigned(scope.tree.body, name)
+    if value is not None:
+        return value, _Scope(scope.tree, scope.path)
+    for node in scope.tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level:
+            for alias in node.names:
+                if (alias.asname or alias.name) == name:
+                    other = scope.module(node.level, node.module or "")
+                    return _lookup(other, alias.name, depth + 1) if other is not None else None
     return None
 
 
-def _route_type(node: Optional[ast.expr], tree: ast.Module, path: Path) -> str:
-    """A route decorator's ``type``: a literal, else a name the module assigns or imports from a module of its own
-    package (``from .common import JSONRPC``, ``from ..utils.compat import JSON_ROUTE_TYPE``); ``http`` when unset."""
+def _resolved_text(node: Optional[ast.expr], scope: _Scope, depth: int = 0) -> Optional[str]:
+    """The string a route decorator's argument evaluates to, from the forms the controllers of an online run's addon
+    repositories write: a literal, a name of the class body, of the module or imported from a module of the package
+    (``ISSUER_PATH``), a module of the package's attribute (``domain.PATH`` after ``from . import domain``), ``+``,
+    ``%`` with one value, and an f-string of those."""
+    if node is None or depth > 6:
+        return None
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.Name):
+        found = _lookup(scope, node.id, depth)
+        return _resolved_text(found[0], found[1], depth + 1) if found is not None else None
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        for imported in scope.tree.body:
+            if isinstance(imported, ast.ImportFrom) and imported.level and any(
+                    (a.asname or a.name) == node.value.id for a in imported.names):
+                original = next(a.name for a in imported.names if (a.asname or a.name) == node.value.id)
+                module = scope.module(imported.level, ".".join(p for p in (imported.module, original) if p))
+                found = _lookup(module, node.attr, depth) if module is not None else None
+                return _resolved_text(found[0], found[1], depth + 1) if found is not None else None
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _resolved_text(node.left, scope, depth + 1), _resolved_text(node.right, scope, depth + 1)
+        return left + right if left is not None and right is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        left, right = _resolved_text(node.left, scope, depth + 1), _resolved_text(node.right, scope, depth + 1)
+        try:
+            return left % right if left is not None and right is not None else None
+        except (TypeError, ValueError):
+            return None
+    if isinstance(node, ast.JoinedStr):
+        parts: List[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue) and value.conversion == -1 and value.format_spec is None:
+                text = _resolved_text(value.value, scope, depth + 1)
+                if text is None:
+                    return None
+                parts.append(text)
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
+def _route_type(node: Optional[ast.expr], scope: _Scope) -> str:
+    """A route decorator's ``type`` (``http`` when unset or unknown); a name bound to a choice between the two JSON-RPC
+    spellings by the Odoo version (``'jsonrpc' if ODOO_VERSION >= 19 else 'json'``) is a JSON-RPC route either way."""
     if node is None:
         return "http"
-    text = _text(node)
-    if text is not None or not isinstance(node, ast.Name):
-        return text or "http"
-    found = _assigned_text(tree, node.id)
-    if found is not None:
-        return found
-    for imported in tree.body:
-        if not (isinstance(imported, ast.ImportFrom) and imported.level and imported.module
-                and any((a.asname or a.name) == node.id for a in imported.names)):
-            continue
-        original = next(a.name for a in imported.names if (a.asname or a.name) == node.id)
-        base = path.parent
-        for _ in range(imported.level - 1):
-            base = base.parent
-        module = base.joinpath(*imported.module.split("."))
-        for candidate in (module.with_suffix(".py"), module / "__init__.py"):
-            other = C.parse_python(candidate) if candidate.is_file() else None
-            if other is not None:
-                return _assigned_text(other, original) or "http"
-    return "http"
+    if isinstance(node, ast.Name):
+        found = _lookup(scope, node.id, 0)
+        if found is not None and isinstance(found[0], ast.IfExp):
+            branches = {_resolved_text(found[0].body, found[1]), _resolved_text(found[0].orelse, found[1])}
+            return "jsonrpc" if branches <= set(JSONRPC_TYPES) else "http"
+    return _resolved_text(node, scope) or "http"
 
 
-def _route_paths(call: ast.Call) -> List[str]:
-    """The paths a route decorator lists: its first argument, a string or a list of strings."""
+def _route_paths(call: ast.Call, scope: _Scope) -> List[str]:
+    """The paths a route decorator lists: its first argument, a string or a list of strings (see
+    :func:`_resolved_text`); one that cannot be evaluated statically is left out."""
     first = call.args[0] if call.args else None
-    if isinstance(first, (ast.List, ast.Tuple)):
-        return [p for p in (_text(e) for e in first.elts) if p]
-    path = _text(first)
-    return [path] if path else []
+    items = first.elts if isinstance(first, (ast.List, ast.Tuple)) else [first] if first is not None else []
+    return [p for p in (_resolved_text(e, scope) for e in items) if p and p.startswith("/")]
 
 
 def _kwarg_reads(fn: ast.AST, kwarg: str) -> List[Tuple[str, bool]]:
@@ -479,8 +547,9 @@ def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[Rou
                 call = next((d for d in fn.decorator_list if is_route_decorator(imports, d)), None)
                 if call is None:
                     continue
-                kind = _route_type(_keyword(call, "type"), tree, path)
-                for template in _route_paths(call):
+                scope = _Scope(tree, path, cls)
+                kind = _route_type(_keyword(call, "type"), scope)
+                for template in _route_paths(call, scope):
                     out.append(_controller_route(template, call, fn, cls, rel, addon, served, kind))
     return out
 
@@ -636,33 +705,48 @@ class OdooAdapter(FrameworkAdapter):
         return route
 
     def _resolve_controller(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
-        """The route of the finding's handler (its file and qualified name), a path the finding's entry names first;
-        a handler of an addon the app does not serve is listed as that addon's (the engine starts its entry)."""
-        entry = descriptor.entry
-        handler = entry.route.handler_qualname or entry.route.handler if entry.route is not None else None
-        location = entry.route.location if entry.route is not None else None
-        file = location.file if location is not None else (
-            descriptor.source.location.file if descriptor.source is not None and descriptor.source.location else None)
-        if not handler or not file:
+        """The route of the finding's handler, a path the finding's entry names first.  The handler is the entry's
+        route handler (``route.handler``), in the file of the trace's step that runs it; a finding whose flow goes
+        on into another function (a model method the handler calls, also of another addon) names that function in
+        ``route.handler_qualname`` and ``route.location``, tried next.  A handler of an addon the app does not serve
+        is listed as that addon's (the engine starts its entry)."""
+        context = descriptor.entry.route
+        if context is None:
             return None
-        wanted = entry.route.path if entry.route is not None else None
+        steps = [(t.function, t.location.file) for t in descriptor.trace or []
+                 if t.function and t.location is not None and t.location.file]
+        candidates: List[Tuple[str, str]] = []
+        for name in dict.fromkeys(n for n in (context.handler, context.handler_qualname) if n):
+            candidates.extend((name, file) for function, file in steps[:1] + steps[1:] if function == name)
+        if context.handler_qualname and context.location is not None and context.location.file:
+            candidates.append((context.handler_qualname, context.location.file))
+        candidates = list(dict.fromkeys(candidates))
+        if not candidates:
+            return None
 
         def pick(routes: Sequence[RouteSpec]) -> Optional[RouteSpec]:
-            mine = [r for r in routes if r.handler_qualname == handler and C.paths_match(r.file, file)]
-            return next((r for r in mine if r.path == wanted), mine[0] if mine else None)
+            for name, file in candidates:
+                mine = [r for r in routes if r.handler_qualname == name and C.paths_match(r.file, file)]
+                if mine:
+                    return next((r for r in mine if r.path == context.path), mine[0])
+            return None
 
         found = pick(app.routes)
         if found is not None:
             return found
         tree = scan_tree(Path(app.project_root))
-        addon = tree.addon_of(file) if tree is not None else None
-        if addon is None:
+        if tree is None:
             return None
-        served = (app.entry or default_entry(tree)) == addon.name
-        found = pick(controller_routes(Path(app.project_root), addon, served=served))
-        if found is not None:
-            app.routes.append(found)
-        return found
+        for _name, file in candidates:
+            addon = tree.addon_of(file)
+            if addon is None:
+                continue
+            served = (app.entry or default_entry(tree)) == addon.name
+            found = pick(controller_routes(Path(app.project_root), addon, served=served))
+            if found is not None:
+                app.routes.append(found)
+                return found
+        return None
 
     def variants(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[str]:
         kind = route.extras.get("odoo_route_type")
@@ -699,6 +783,10 @@ class OdooAdapter(FrameworkAdapter):
 
     @staticmethod
     def _controller_request(route: RouteSpec, descriptor: FindingDescriptor, value: str, variant: str) -> RequestSpec:
+        if variant == "path" and str(value).startswith("/"):
+            # Odoo's werkzeug routing merges the slashes of a path and redirects there (``GET /x//etc/passwd`` -> 308
+            # ``/x/etc/passwd``): a URL variable never receives a value that starts with one
+            raise ValueError("a URL variable cannot carry a value that starts with '/': the slashes are merged")
         source = descriptor.source
         tainted = (source.name if source is not None and source.name else None) or next(
             (p.name for p in route.params if p.location != "path"), "value")
