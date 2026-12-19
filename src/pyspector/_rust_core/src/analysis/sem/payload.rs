@@ -121,6 +121,11 @@ pub fn framework_json(entry: Option<&EntryInfo>) -> Value {
     if let (Some(o), Some(m)) = (&e.odoo, out.as_object_mut()) {
         m.insert("odoo".into(), json!({"model": o.model, "field": o.field, "method": o.method}));
     }
+    // an Odoo controller route: how it is called, as its decorator declares
+    if let (Some(r), Some(m)) = (&e.odoo_route, out.as_object_mut()) {
+        m.insert("odoo_route".into(), json!({"type": r.kind, "auth": r.auth, "csrf": r.csrf, "paths": r.paths,
+                                              "kwarg": r.kwarg}));
+    }
     out
 }
 
@@ -241,12 +246,16 @@ fn resolve_source(sem: &SemIndex, chain: &Chain, sink_arg: Option<&str>) -> (Val
         // the arguments object of the low-level MCP server's `call_tool` handler: the argument that is read
         let mcp_arguments = kind == Some("mcp")
             && entry.as_ref().and_then(|e| e.mcp.as_ref()).map_or(false, |m| m.api == "lowlevel");
+        // the `**kw` of an Odoo controller route: the request parameter that is read
+        let odoo_kwarg = param.is_some()
+            && entry.as_ref().and_then(|e| e.odoo_route.as_ref()).map_or(false, |r| r.kwarg.as_deref() == param.as_deref());
         // a pydantic/JSON body model or the data of a Socket.IO event: the attacker controls the *field* that
         // reaches the sink; the `**kwargs` of a Django view: the URL keyword that is read
         if kind == Some("http-json")
             || kind == Some("socket-event")
             || (kind == Some("http-path") && param.as_deref() == Some("kwargs"))
             || mcp_arguments
+            || odoo_kwarg
         {
             if let Some(p) = &param {
                 let mut member: Option<String> = None;

@@ -401,12 +401,38 @@ class OdooContext:
 
 
 @dataclass
+class OdooRouteContext:
+    """The Odoo controller route a finding's handler serves (``@http.route``), as its decorator declares it."""
+
+    route_type: str = "http"              # ``type``: "http" (query and form parameters) or "jsonrpc" (a call's params)
+    auth: str = "user"                    # ``auth``: "user" (a signed-in user), "public", "none" or "bearer"
+    csrf: Optional[bool] = None           # ``csrf=False``: a POST needs no CSRF token; None when unset
+    paths: List[str] = field(default_factory=list)
+    kwarg: Optional[str] = None           # the handler's ``**kw``, which holds the parameters it does not name
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["OdooRouteContext"]:
+        if not isinstance(data, dict) or not (data.get("route_type") or data.get("type")):
+            return None
+        csrf = data.get("csrf")
+        paths = data.get("paths")
+        return cls(route_type=str(data.get("route_type") or data.get("type")), auth=str(data.get("auth") or "user"),
+                   csrf=csrf if isinstance(csrf, bool) else None,
+                   paths=[str(p) for p in paths if isinstance(p, str)] if isinstance(paths, list) else [],
+                   kwarg=_opt_str(data.get("kwarg")))
+
+
+@dataclass
 class EntryContext:
     framework: Optional[str] = None       # "flask" | "fastapi" | "django" | "aiohttp" | "mcp" | "odoo" | other | None
     route: Optional[RouteContext] = None
     authentication: AuthContext = field(default_factory=AuthContext)
     mcp: Optional[McpContext] = None      # the MCP tool, when the entry is one (framework "mcp")
     odoo: Optional[OdooContext] = None    # the Odoo model method, when the entry is one (framework "odoo")
+    odoo_route: Optional[OdooRouteContext] = None   # the Odoo controller route, when the entry is one
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -420,6 +446,7 @@ class EntryContext:
             authentication=AuthContext.from_dict(data.get("authentication")),
             mcp=McpContext.from_dict(data.get("mcp")),
             odoo=OdooContext.from_dict(data.get("odoo")),
+            odoo_route=OdooRouteContext.from_dict(data.get("odoo_route")),
         )
 
 

@@ -313,6 +313,7 @@ pub fn analyze_program_for_taint(
             !extract_cli_tainted_params(func_node).is_empty()
                 || !mcp_tool_params(global_ctx.sem, file_path, content, func_node).is_empty()
                 || !odoo_search_params(global_ctx.sem, file_path, content, func_node).is_empty()
+                || !odoo_route_params(global_ctx.sem, file_path, content, func_node).is_empty()
                 || global_ctx.call_site_taints.get(func_name).map_or(false, |s| has_rule_origin(s))
                 || global_ctx.call_site_taints.get(func_id).map_or(false, |s| has_rule_origin(s))
                 || files_with_rule_class_attr.contains(file_path)
@@ -460,6 +461,7 @@ pub fn analyze_program_for_taint(
                 let content = call_graph.file_contents.get(file_path).map(|c| c.as_str());
                 if !mcp_tool_params(global_ctx.sem, file_path, content, func_node).is_empty()
                     || !odoo_search_params(global_ctx.sem, file_path, content, func_node).is_empty()
+                    || !odoo_route_params(global_ctx.sem, file_path, content, func_node).is_empty()
                 {
                     return Some((func_id, false));
                 }
@@ -606,6 +608,12 @@ fn analyze_function_taint(
     let mut entry_params = extract_cli_tainted_params(func_node);
     // ... and the parameters of an MCP tool: the client that calls the tool chooses them
     for param in mcp_tool_params(global_ctx.sem, file_path, Some(content), func_node) {
+        if !entry_params.http.contains(&param) {
+            entry_params.http.push(param);
+        }
+    }
+    // ... and the parameters of an Odoo controller route: the request chooses them
+    for param in odoo_route_params(global_ctx.sem, file_path, Some(content), func_node) {
         if !entry_params.http.contains(&param) {
             entry_params.http.push(param);
         }
@@ -2851,6 +2859,29 @@ fn odoo_search_params(sem: &SemIndex<'_>, file_path: &str, content: Option<&str>
     };
     let entry = sem.entry_info(file, func);
     if entry.framework == Some("odoo") {
+        entry.seed_params.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The parameters of an Odoo controller route (`@http.route`, see `sem::odoo`): the request chooses their values.
+/// Empty for every other function; a module that never mentions odoo is not looked at.
+fn odoo_route_params(sem: &SemIndex<'_>, file_path: &str, content: Option<&str>, func_node: &AstNode) -> Vec<String> {
+    let decorated = func_node.children.get("decorator_list").map_or(false, |d| !d.is_empty());
+    if !decorated || !content.map_or(false, |c| c.contains("odoo")) {
+        return Vec::new();
+    }
+    let file = match sem.file_idx(file_path) {
+        Some(f) => f,
+        None => return Vec::new(),
+    };
+    let func = match sem.index(file).func_by_ptr(func_node as *const AstNode as usize) {
+        Some((fi, _)) => fi,
+        None => return Vec::new(),
+    };
+    let entry = sem.entry_info(file, func);
+    if entry.framework == Some("odoo") && entry.odoo_route.is_some() {
         entry.seed_params.clone()
     } else {
         Vec::new()

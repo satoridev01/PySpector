@@ -43,6 +43,7 @@ from pyspector.findings.model import (
     Location,
     McpContext,
     OdooContext,
+    OdooRouteContext,
     RouteContext,
     SinkInfo,
     SourceInfo,
@@ -349,7 +350,8 @@ def _parse_entry(sem: Dict[str, Any], file: str, fn: Dict[str, Any]) -> EntryCon
                         mcp=McpContext.from_dict({key: mcp[key] for key in ("server", "name", "tool", "api")
                                                   if isinstance(mcp.get(key), str)}),
                         odoo=OdooContext.from_dict({key: odoo[key] for key in ("model", "field", "method")
-                                                    if isinstance(odoo.get(key), str)}))
+                                                    if isinstance(odoo.get(key), str)}),
+                        odoo_route=OdooRouteContext.from_dict(_as_dict(fw.get("odoo_route"))))
 
 
 def _parse_inputs(sem: Dict[str, Any], source: Optional[SourceInfo]) -> Tuple[List[InputSpec], Optional[str]]:

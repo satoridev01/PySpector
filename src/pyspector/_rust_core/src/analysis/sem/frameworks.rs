@@ -98,6 +98,24 @@ pub struct EntryInfo {
     pub socket: Option<SocketEvent>,
     /// The Odoo model method a search domain arrives in (`framework == "odoo"`, see `sem::odoo`).
     pub odoo: Option<OdooInfo>,
+    /// The Odoo controller route the method serves (`@http.route`, `framework == "odoo"`, see `sem::odoo`).
+    pub odoo_route: Option<OdooRoute>,
+}
+
+/// How an Odoo controller route is called: what its decorator declares.
+#[derive(Debug, Clone)]
+pub struct OdooRoute {
+    /// The decorator's `type` as written: `http` (the default: the handler's arguments are the request's query and
+    /// form parameters) or `jsonrpc` (`json` before Odoo 19: a JSON-RPC call, the arguments are its `params`).
+    pub kind: String,
+    /// The decorator's `auth`: `user` (the default: a signed-in user), `public`, `none` or `bearer`.
+    pub auth: String,
+    /// The decorator's `csrf` when it is a literal (`csrf=False`: a POST needs no CSRF token); `None` when unset.
+    pub csrf: Option<bool>,
+    /// Every path the decorator lists.
+    pub paths: Vec<String>,
+    /// The handler's `**kwargs` parameter (`**kw`): it holds every parameter the request sends.
+    pub kwarg: Option<String>,
 }
 
 /// The Odoo model method whose domain parameter is a caller's search domain.
@@ -1850,6 +1868,13 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     // ---- the `_search` override of an Odoo model: its domain is the caller's (`sem::odoo`) ----------------------
     if let Some(odoo) = super::odoo::search_entry(sem, file_idx, func) {
         return odoo;
+    }
+
+    // ---- an Odoo controller route (`@http.route`): its arguments are the request's (`sem::odoo`) -----------------
+    if has_decorators {
+        if let Some(route) = super::odoo::route_entry(sem, file_idx, func) {
+            return route;
+        }
     }
 
     // ---- Socket.IO event handlers ------------------------------------------------------------------

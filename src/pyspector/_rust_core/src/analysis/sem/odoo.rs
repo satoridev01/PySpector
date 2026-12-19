@@ -12,11 +12,18 @@
 //! The entry also names the model (its `_name`, else the model it extends through `_inherit`) and, when the override
 //! rewrites the domain with a local callback passed to `map_conditions` that compares the condition's `field_expr`
 //! with a literal (`if cond.field_expr != 'current_terms_id': return cond`), that field.
+//!
+//! A controller method decorated with Odoo's `route` (`@http.route(...)` after `from odoo import http`, `@route(...)`
+//! after `from odoo.http import route`) is an HTTP entry: Odoo calls it with the request's parameters as its
+//! arguments, the query and form parameters of an `http` route (the default `type`) or the `params` of a JSON-RPC
+//! call to a `jsonrpc` route, and its `**kw` collects those the handler does not name.  The entry keeps what the
+//! decorator declares (paths, `type`, `auth`, `methods`, `csrf`).
 
 use std::collections::HashMap;
 
-use super::astutil::{child, children, const_str, fstr, function_params, walk};
-use super::frameworks::{AuthInfo, EntryInfo, InputInfo, OdooInfo, ParamInfo};
+use super::astutil::{child, children, const_str, dotted_name, fstr, function_params, keyword, param_default, str_list, walk};
+use super::frameworks::{path_params, AuthInfo, EntryInfo, InputInfo, OdooInfo, OdooRoute, ParamInfo, RouteInfo};
+use super::sources::location_of_kind;
 use super::index::{ClassInfo, FuncInfo, SemIndex};
 use crate::ast_parser::AstNode;
 
@@ -193,6 +200,162 @@ pub fn search_entry(sem: &SemIndex, file_idx: usize, func: &FuncInfo) -> Option<
     info.inputs.push(InputInfo { name: DOMAIN_PARAM.to_string(), location: "json", required: Some(true), default: None });
     info.seed_params.push(DOMAIN_PARAM.to_string());
     info.odoo = Some(OdooInfo { model, field: callback_field(func.node), method: SEARCH_METHOD });
+    Some(info)
+}
+
+/// Odoo's route decorator, as a module's imports name it.
+pub const ROUTE_DECORATOR: &str = "odoo.http.route";
+
+/// Is `dec` a call of Odoo's route decorator (`http.route(...)` with `http` imported from `odoo`, `route(...)` imported
+/// from `odoo.http`, `odoo.http.route(...)` after `import odoo`)?
+pub fn is_route_call(imports: &HashMap<String, String>, dec: &AstNode) -> bool {
+    if dec.node_type != "Call" {
+        return false;
+    }
+    let name = match child(dec, "func").and_then(dotted_name) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (head, tail) = match name.split_once('.') {
+        Some((h, t)) => (h, Some(t)),
+        None => (name.as_str(), None),
+    };
+    match (imports.get(head), tail) {
+        (Some(module), Some(t)) => format!("{}.{}", module, t) == ROUTE_DECORATOR,
+        (Some(module), None) => module == ROUTE_DECORATOR,
+        _ => false,
+    }
+}
+
+/// The paths a route decorator lists: its first argument, a string or a list of strings.
+fn route_paths(call: &AstNode) -> Vec<String> {
+    match children(call, "args").first() {
+        Some(a) if matches!(a.node_type.as_str(), "List" | "Tuple") => {
+            children(a, "elts").iter().filter_map(const_str).map(|s| s.to_string()).collect()
+        }
+        Some(a) => const_str(a).map(|s| vec![s.to_string()]).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+fn const_bool(node: &AstNode) -> Option<bool> {
+    if node.node_type != "Constant" {
+        return None;
+    }
+    node.fields.get("value").and_then(|v| v.as_ref()).and_then(|v| v.as_bool())
+}
+
+/// The keys a handler reads off its `**kw` parameter: `kw.get('x')` / `kw.pop('x')` (optional) and `kw['x']`
+/// (required), first read first.
+fn kwarg_reads(func: &AstNode, kwarg: &str) -> Vec<(String, bool)> {
+    let mut reads: Vec<(isize, isize, String, bool)> = Vec::new();
+    walk(func, &mut |n| {
+        let is_kwarg = |v: Option<&AstNode>| v.map_or(false, |v| v.node_type == "Name" && fstr(v, "id") == Some(kwarg));
+        match n.node_type.as_str() {
+            "Call" => {
+                if let Some(f) = child(n, "func").filter(|f| f.node_type == "Attribute") {
+                    if matches!(fstr(f, "attr"), Some("get") | Some("pop")) && is_kwarg(child(f, "value")) {
+                        if let Some(key) = children(n, "args").first().and_then(const_str) {
+                            reads.push((n.lineno, n.col_offset, key.to_string(), false));
+                        }
+                    }
+                }
+            }
+            "Subscript" => {
+                if is_kwarg(child(n, "value")) {
+                    if let Some(key) = child(n, "slice").and_then(const_str) {
+                        reads.push((n.lineno, n.col_offset, key.to_string(), true));
+                    }
+                }
+            }
+            _ => {}
+        }
+        // nested definitions have their own parameters
+        std::ptr::eq(n, func) || !matches!(n.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef" | "Lambda")
+    });
+    reads.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (_, _, key, required) in reads {
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some(existing) => existing.1 |= required,
+            None => out.push((key, required)),
+        }
+    }
+    out
+}
+
+/// The entry of an Odoo controller route: a method of a class decorated with Odoo's route decorator (see the module
+/// documentation).  Every parameter but `self` is the request's: a URL variable of the path (`<int:order_id>`), else
+/// a query or form parameter of an `http` route (a query one when the route takes GET, the default, else a form one)
+/// or a parameter of a `jsonrpc` call.
+pub fn route_entry(sem: &SemIndex, file_idx: usize, func: &FuncInfo) -> Option<EntryInfo> {
+    if func.class.is_none() || func.parent.is_some() {
+        return None;
+    }
+    let file = sem.index(file_idx);
+    let facts = file.facts();
+    let dec = children(func.node, "decorator_list").iter().find(|d| is_route_call(&facts.imports, d))?;
+    let paths = route_paths(dec);
+    let kind = keyword(dec, "type").and_then(const_str).unwrap_or("http").to_string();
+    let auth = keyword(dec, "auth").and_then(const_str).unwrap_or("user").to_string();
+    let methods: Vec<String> = keyword(dec, "methods").map(str_list).unwrap_or_default()
+        .into_iter().map(|m| m.to_uppercase()).collect();
+    let csrf = keyword(dec, "csrf").and_then(const_bool);
+    let mut url_vars: Vec<String> = Vec::new();
+    for p in &paths {
+        for v in path_params(p) {
+            if !url_vars.contains(&v) {
+                url_vars.push(v);
+            }
+        }
+    }
+    let takes_get = methods.is_empty() || methods.iter().any(|m| m == "GET");
+    // `json` is the spelling of a JSON-RPC route before Odoo 19 named it `jsonrpc`
+    let input_kind: &'static str = if kind == "jsonrpc" || kind == "json" {
+        "http-json"
+    } else if takes_get {
+        "http-query"
+    } else {
+        "http-form"
+    };
+    let args = child(func.node, "args");
+    let vararg = args.and_then(|a| child(a, "vararg")).and_then(|v| fstr(v, "arg"));
+    let kwarg = args.and_then(|a| child(a, "kwarg")).and_then(|v| fstr(v, "arg"));
+
+    let mut info = EntryInfo::default();
+    info.framework = Some("odoo");
+    let text = super::spans::bounded(file.text(dec));
+    info.evidence.push(format!("decorator @{}", text));
+    info.evidence.push(format!("Odoo controller route (type={:?}, auth={:?})", kind, auth));
+    info.is_entry = true;
+    info.strong = true;
+    let signed_in = matches!(auth.as_str(), "user" | "bearer");
+    info.auth = AuthInfo {
+        required: Some(signed_in),
+        mechanisms: if signed_in { vec!["odoo-session".to_string()] } else { Vec::new() },
+        evidence: vec![format!("auth={:?}", auth)],
+    };
+    for (i, (name, _arg)) in function_params(func.node).into_iter().enumerate() {
+        if (i == 0 && matches!(name, "self" | "cls")) || Some(name) == vararg {
+            continue;
+        }
+        let param_kind = if url_vars.iter().any(|v| v == name) { "http-path" } else { input_kind };
+        if Some(name) == kwarg {
+            info.params.insert(name.to_string(), ParamInfo { kind: param_kind, required: Some(false), default: None, wire_name: None });
+            for (key, required) in kwarg_reads(func.node, name) {
+                info.inputs.push(InputInfo { name: key, location: location_of_kind(input_kind), required: Some(required), default: None });
+            }
+        } else {
+            let default = param_default(func.node, name).map(|d| super::spans::bounded(file.text(d).trim()));
+            let required = Some(default.is_none());
+            info.params.insert(name.to_string(), ParamInfo { kind: param_kind, required, default: default.clone(), wire_name: None });
+            info.inputs.push(InputInfo { name: name.to_string(), location: location_of_kind(param_kind), required, default });
+        }
+        info.seed_params.push(name.to_string());
+    }
+    info.route = Some(RouteInfo { path: paths.first().cloned(), methods, decorator: Some(text), handler: func.qualname.clone() });
+    info.route_paths = paths.clone();
+    info.odoo_route = Some(OdooRoute { kind, auth, csrf, paths, kwarg: kwarg.map(|k| k.to_string()) });
     Some(info)
 }
 

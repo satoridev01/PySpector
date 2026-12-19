@@ -118,7 +118,7 @@ fn http_location(component: &str) -> Option<&'static str> {
     match component {
         "args" | "GET" | "query" | "query_params" | "query_string" => Some("http-query"),
         "form" | "POST" | "post" => Some("http-form"),
-        "json" | "get_json" => Some("http-json"),
+        "json" | "get_json" | "get_json_data" => Some("http-json"),
         "data" | "body" | "get_data" | "read" | "text" | "stream" | "raw_post_data" | "content" => Some("http-body"),
         "headers" | "META" | "header" | "environ" => Some("http-header"),
         "cookies" | "COOKIES" | "get_signed_cookie" => Some("http-cookie"),
