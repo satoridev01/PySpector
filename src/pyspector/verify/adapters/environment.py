@@ -20,6 +20,8 @@ Declarations, in the order they are used (the first usable one is *the* runtime;
 An Odoo source tree (``odoo/release.py`` and ``odoo-bin``) declares its series in its release file
 (``version_info``): its runtime is Odoo's official image of that series (``odoo:20.0``), which ships the series'
 dependencies, after the application's own container definition and instead of any Python image (``odoo-release``).
+A repository of Odoo addons declares it in its manifests' ``version`` (``19.0.1.2.2``): the official image of that
+series serves them (``odoo-manifest``).
 
 A *range* (``requires-python`` / ``python_requires`` / poetry's ``python``) never chooses: with no pin the single
 :data:`~pyspector.verify.sandbox.image.DEFAULT_PYTHON` image is used, unless the range excludes it - then the
@@ -51,8 +53,8 @@ from pyspector.verify.sandbox.image import DEFAULT_PYTHON
 #: Oldest interpreter the injected probe runtime supports (``verify/instrument/_probe_runtime.py``).
 PROBE_MIN_PYTHON = (3, 8)
 
-CONTAINER, VERSION_FILE, CI, ENCLOSING, RANGE, DEFAULT, ODOO_RELEASE = (
-    "container", "version-file", "ci", "enclosing-container", "range", "default", "odoo-release")
+CONTAINER, VERSION_FILE, CI, ENCLOSING, RANGE, DEFAULT, ODOO_RELEASE, ODOO_MANIFEST = (
+    "container", "version-file", "ci", "enclosing-container", "range", "default", "odoo-release", "odoo-manifest")
 #: The repository of Odoo's official images (one tag per series).
 ODOO_IMAGE = "odoo"
 
@@ -635,11 +637,20 @@ def odoo_series(root: Path) -> Optional[Tuple[str, int]]:
 
 
 def _odoo_declaration(root: Path, app_dir: str) -> Optional[Declaration]:
-    """The official Odoo image of the series the tree at ``app_dir`` declares (``odoo-release``)."""
+    """The official Odoo image of the series the tree at ``app_dir`` declares (``odoo-release``), or the one the
+    manifests of a repository of addons declare (``odoo-manifest``: the version of its first installable addon that
+    declares it, all of them declaring the same)."""
     base = C.safe_join(root, app_dir) or root
     found = odoo_series(base)
     if found is None:
-        return None
+        from pyspector.verify.adapters.odoo import MANIFEST, scan_tree
+
+        tree = scan_tree(base)
+        if tree is None or tree.kind != "addons" or not tree.series:
+            return None
+        addon = next(a for _n, a in sorted(tree.addons.items()) if a.installable and a.series == tree.series)
+        return Declaration(ODOO_MANIFEST, "%s:%s" % (ODOO_IMAGE, tree.series),
+                           "%s:%d" % (_rel(base / addon.path / MANIFEST, root), addon.version_line or 1))
     series, line = found
     return Declaration(ODOO_RELEASE, "%s:%s" % (ODOO_IMAGE, series), "%s:%d" % (_rel(base / "odoo" / "release.py", root),
                                                                            line))

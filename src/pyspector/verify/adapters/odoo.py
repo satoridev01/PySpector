@@ -18,6 +18,16 @@ tree.  The sandbox runs that tree as Odoo itself runs a source checkout:
 
 Each addon is an entry of the tree (``Detection.entry``): findings of one addon share one sandbox.
 
+A repository of addons (no Odoo source tree: directories at its root that hold an addon each, ``__manifest__.py`` and
+``__init__.py``) runs on the official image's own Odoo (``odoo``) with the repository as an addons path beside the
+image's addons: the series is the one its manifests' ``version`` declares (``19.0.1.2.2`` -> ``19.0``, Odoo's own
+convention: a version of four or five numbers starts with its series), the database gets the addon that holds the
+finding installed with what it depends on (the image's addons and the repository's), and nothing of the image is
+hidden.  Its controller routes (``@http.route``) are served as Odoo serves them: an ``http`` route takes its
+arguments from the query and the form, a ``jsonrpc`` route from the ``params`` of a JSON-RPC call; a route whose
+``auth`` needs a signed-in user (``user``, ``bearer``) is called by an internal user with nothing but the base user
+group, whom the database's administrator creates.
+
 Once the server runs (``align_running``), the database's administrator (the ``admin`` account the base module creates
 with a new database) prepares what the Odoo flavour of the orm verifier proves an access-control bypass with, all read
 from the running registry (``ir.model.fields``): the comodel of the many2one field the override's callback compares,
@@ -48,7 +58,8 @@ from pyspector.verify.adapters.base import AppModel, DbInfo, Detection, Framewor
 from pyspector.verify.models import ExploitPlan, RequestSpec
 from pyspector.verify.sandbox.base import LaunchSpec
 
-__all__ = ["ADAPTER", "ADMIN", "DATABASE", "OdooAdapter", "OdooRpcError", "OdooTree", "call_kw", "install_set",
+__all__ = ["ADAPTER", "ADMIN", "DATABASE", "OdooAdapter", "OdooRpcError", "OdooTree", "call_kw",
+           "controller_reproduction", "controller_routes", "default_entry", "install_set", "is_route_decorator",
            "login", "rpc_answer", "scan_tree"]
 
 #: The database the sandbox creates, and the account the base module creates with it.
@@ -61,6 +72,18 @@ PORT = 8069
 DATA_DIR = "/var/lib/odoo"
 #: The directories of a source tree that hold addons, in the order the server is given them.
 ADDONS_DIRS = ("addons", "odoo/addons")
+#: The server command of the official image (its Debian package's ``/usr/bin/odoo``), which serves a repository of
+#: addons.
+IMAGE_SERVER = "odoo"
+#: A manifest ``version`` that declares its series: four or five numbers, the series first (``19.0.1.2.2``,
+#: ``19.0.3.2``); a shorter one (``1.0``) is the module's own version, which Odoo prefixes with the server's series.
+SERIES_VERSION = re.compile(r"^(\d+\.\d+)\.\d+\.\d+(?:\.\d+)?$")
+#: The decorator of an Odoo controller route, as a module's imports name it.
+ROUTE_DECORATOR = "odoo.http.route"
+#: Route ``auth`` values that need a signed-in user (``bearer`` falls back to the session without an API key).
+SIGNED_IN_AUTH = ("user", "bearer")
+#: Route ``type`` values of a JSON-RPC route: Odoo 19's spelling and the one before it.
+JSONRPC_TYPES = ("jsonrpc", "json")
 #: Where the official image installs its own Odoo (as the Debian package does).  The sandbox hides it: where ``odoo``
 #: and ``odoo.addons`` are namespace packages, ``odoo.addons`` would resolve every addon the image bundles to the
 #: image's copy ahead of the scanned tree's addons paths, and the server would run the image's code, not the tree's.
@@ -138,6 +161,8 @@ class Addon:
     depends: List[str] = field(default_factory=list)
     auto_install: Any = False                   # False | True | [dependencies that trigger it]
     installable: bool = True
+    series: Optional[str] = None                # the series its manifest's ``version`` declares (an addons repository)
+    version_line: Optional[int] = None          # the line of that ``version`` in the manifest
 
 
 @dataclass
@@ -146,6 +171,9 @@ class OdooTree:
     series: Optional[str] = None
     addons_dirs: List[str] = field(default_factory=list)
     addons: Dict[str, Addon] = field(default_factory=dict)
+    #: ``source``: Odoo's own source tree (``odoo-bin``, the core and its addons); ``addons``: a repository of addons
+    #: the official image's Odoo serves
+    kind: str = "source"
 
     def addon_of(self, rel_file: str) -> Optional[Addon]:
         """The addon a project-relative file belongs to (the addons directory entry that holds it)."""
@@ -170,14 +198,62 @@ def _manifest(path: Path) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def _version_series(manifest: Path) -> Tuple[Optional[str], Optional[int]]:
+    """``(series, line)`` the ``version`` of a manifest declares (:data:`SERIES_VERSION`), else ``(None, None)``."""
+    text = C.read_text(manifest)
+    try:
+        tree = ast.parse(text or "")
+    except (SyntaxError, ValueError):
+        return None, None
+    body = tree.body[0].value if tree.body and isinstance(tree.body[0], ast.Expr) else None
+    if not isinstance(body, ast.Dict):
+        return None, None
+    for key, value in zip(body.keys, body.values):
+        if isinstance(key, ast.Constant) and key.value == "version" and isinstance(value, ast.Constant) \
+                and isinstance(value.value, str):
+            found = SERIES_VERSION.match(value.value.strip())
+            return (found.group(1), value.lineno) if found else (None, None)
+    return None, None
+
+
+def _scan_addons(root: Path) -> Optional[OdooTree]:
+    """The repository of addons at ``root`` (see the module documentation), or ``None`` when it holds none."""
+    tree = OdooTree(root=root, kind="addons")
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        manifest = child / MANIFEST
+        if child.name.startswith(".") or not child.is_dir() or not manifest.is_file() \
+                or not (child / "__init__.py").is_file():
+            continue
+        data = _manifest(manifest)
+        if data is None:
+            continue
+        series, line = _version_series(manifest)
+        auto = data.get("auto_install", False)
+        tree.addons[child.name] = Addon(
+            name=child.name, path=child.name, depends=[str(d) for d in data.get("depends") or [] if isinstance(d, str)],
+            auto_install=[str(d) for d in auto] if isinstance(auto, (list, tuple)) else bool(auto),
+            installable=bool(data.get("installable", True)), series=series, version_line=line)
+    if not tree.addons:
+        return None
+    tree.addons_dirs = ["."]
+    declared = {a.series for a in tree.addons.values() if a.installable and a.series}
+    tree.series = declared.pop() if len(declared) == 1 else None
+    return tree
+
+
 def scan_tree(root: Path) -> Optional[OdooTree]:
-    """The Odoo source tree at ``root`` (``None`` when it is none): the series it declares and its addons."""
+    """The Odoo source tree, else the repository of addons, at ``root`` (``None`` when it is neither): the series it
+    declares and its addons."""
     from pyspector.verify.adapters.environment import odoo_series
 
     root = Path(root).resolve()
     declared = odoo_series(root)
     if declared is None:
-        return None
+        return _scan_addons(root)
     tree = OdooTree(root=root, series=declared[0])
     for base in ADDONS_DIRS:
         directory = root / base
@@ -232,6 +308,180 @@ def install_set(tree: OdooTree, addon: str) -> List[str]:
 
 
 # --------------------------------------------------------------------------------------------
+# controller routes (a repository of addons)
+# --------------------------------------------------------------------------------------------
+
+def _module_imports(tree: ast.Module) -> Dict[str, str]:
+    """Local name -> what it names (``http`` -> ``odoo.http`` after ``from odoo import http``)."""
+    found: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                found[alias.asname or alias.name] = "%s.%s" % (node.module, alias.name)
+    return found
+
+
+def is_route_decorator(imports: Dict[str, str], decorator: ast.expr) -> bool:
+    """Is ``decorator`` a call of Odoo's route decorator as the module imports it (``http.route(...)`` after ``from
+    odoo import http``, ``route(...)`` after ``from odoo.http import route``)?"""
+    if not isinstance(decorator, ast.Call):
+        return False
+    name = C.dotted_name(decorator.func)
+    if not name:
+        return False
+    head, _, tail = name.partition(".")
+    module = imports.get(head)
+    return module is not None and ("%s.%s" % (module, tail) if tail else module) == ROUTE_DECORATOR
+
+
+def _keyword(call: ast.Call, name: str) -> Optional[ast.expr]:
+    return next((k.value for k in call.keywords if k.arg == name), None)
+
+
+def _text(node: Optional[ast.expr]) -> Optional[str]:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _assigned_text(tree: ast.Module, name: str) -> Optional[str]:
+    """The string a module assigns to ``name`` at its top level: a literal, or a conditional between two JSON-RPC route
+    types (``'jsonrpc' if ODOO_VERSION >= 19 else 'json'``), which is a JSON-RPC route either way."""
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)):
+            continue
+        value = node.value
+        if isinstance(value, ast.IfExp):
+            branches = {_text(value.body), _text(value.orelse)}
+            return "jsonrpc" if branches <= set(JSONRPC_TYPES) else None
+        return _text(value)
+    return None
+
+
+def _route_type(node: Optional[ast.expr], tree: ast.Module, path: Path) -> str:
+    """A route decorator's ``type``: a literal, else a name the module assigns or imports from a module of its own
+    package (``from .common import JSONRPC``, ``from ..utils.compat import JSON_ROUTE_TYPE``); ``http`` when unset."""
+    if node is None:
+        return "http"
+    text = _text(node)
+    if text is not None or not isinstance(node, ast.Name):
+        return text or "http"
+    found = _assigned_text(tree, node.id)
+    if found is not None:
+        return found
+    for imported in tree.body:
+        if not (isinstance(imported, ast.ImportFrom) and imported.level and imported.module
+                and any((a.asname or a.name) == node.id for a in imported.names)):
+            continue
+        original = next(a.name for a in imported.names if (a.asname or a.name) == node.id)
+        base = path.parent
+        for _ in range(imported.level - 1):
+            base = base.parent
+        module = base.joinpath(*imported.module.split("."))
+        for candidate in (module.with_suffix(".py"), module / "__init__.py"):
+            other = C.parse_python(candidate) if candidate.is_file() else None
+            if other is not None:
+                return _assigned_text(other, original) or "http"
+    return "http"
+
+
+def _route_paths(call: ast.Call) -> List[str]:
+    """The paths a route decorator lists: its first argument, a string or a list of strings."""
+    first = call.args[0] if call.args else None
+    if isinstance(first, (ast.List, ast.Tuple)):
+        return [p for p in (_text(e) for e in first.elts) if p]
+    path = _text(first)
+    return [path] if path else []
+
+
+def _kwarg_reads(fn: ast.AST, kwarg: str) -> List[Tuple[str, bool]]:
+    """The keys a handler reads off its ``**kw``: ``kw.get('x')``/``kw.pop('x')`` (optional), ``kw['x']`` (required)."""
+    reads: List[Tuple[int, int, str, bool]] = []
+
+    def visit(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) \
+                    and child.func.attr in ("get", "pop") and isinstance(child.func.value, ast.Name) \
+                    and child.func.value.id == kwarg and child.args and _text(child.args[0]):
+                reads.append((child.lineno, child.col_offset, str(_text(child.args[0])), False))
+            elif isinstance(child, ast.Subscript) and isinstance(child.value, ast.Name) and child.value.id == kwarg:
+                key = _text(C.subscript_slice(child))
+                if key:
+                    reads.append((child.lineno, child.col_offset, key, True))
+            visit(child)
+
+    visit(fn)
+    out: Dict[str, bool] = {}
+    for _line, _col, key, required in sorted(reads):
+        out[key] = out.get(key, False) or required
+    return list(out.items())
+
+
+def _controller_route(template: str, call: ast.Call, fn: Any, cls: ast.ClassDef, rel: str, addon: Addon,
+                      served: bool, kind: str = "http") -> RouteSpec:
+    kind = "jsonrpc" if kind in JSONRPC_TYPES else kind
+    auth = _text(_keyword(call, "auth")) or "user"
+    methods_node = _keyword(call, "methods")
+    methods = [str(m.value).upper() for m in getattr(methods_node, "elts", [])
+               if isinstance(m, ast.Constant) and isinstance(m.value, str)]
+    csrf_node = _keyword(call, "csrf")
+    csrf = csrf_node.value if isinstance(csrf_node, ast.Constant) and isinstance(csrf_node.value, bool) else None
+    url_vars = {p.name: p.converter for p in C.parse_path_params(template, "flask")}
+    takes_get = not methods or "GET" in methods
+    location = "json" if kind == "jsonrpc" else ("query" if takes_get else "form")
+    args = fn.args
+    positional = list(args.posonlyargs) + list(args.args)
+    defaults = dict(zip([a.arg for a in positional][len(positional) - len(args.defaults):], args.defaults))
+    defaults.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None})
+    params: List[InputSpec] = []
+    for arg in positional[1:] + list(args.kwonlyargs):
+        default = defaults.get(arg.arg)
+        params.append(InputSpec(name=arg.arg, location="path" if arg.arg in url_vars else location,
+                                required=default is None,
+                                default=ast.unparse(default) if default is not None else None))
+    kwarg = args.kwarg.arg if args.kwarg is not None else None
+    if kwarg:
+        for key, required in _kwarg_reads(fn, kwarg):
+            if not any(p.name == key for p in params):
+                params.append(InputSpec(name=key, location=location, required=required))
+    return RouteSpec(
+        path=template, methods=methods or ["GET", "POST"], handler=fn.name, handler_qualname="%s.%s" % (cls.name, fn.name),
+        file=rel, line=fn.lineno, end_line=getattr(fn, "end_lineno", None), params=params,
+        body_kind="json" if kind == "jsonrpc" else ("form" if not takes_get else "none"),
+        auth_required=auth in SIGNED_IN_AUTH,
+        extras={"odoo_route_type": kind, "odoo_auth": auth, "odoo_csrf": csrf, "odoo_kwarg": kwarg,
+                "odoo_addon": addon.name, "served": served, "path_converters": dict(url_vars),
+                "root_file": addon.path, "root_scope": "", "root_app": addon.name})
+
+
+def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[RouteSpec]:
+    """The routes the controllers of ``addon`` declare (one per path of each decorator), handlers in file order."""
+    out: List[RouteSpec] = []
+    for path in C.iter_python_files(Path(root) / addon.path):
+        tree = C.parse_python(path)
+        if tree is None:
+            continue
+        imports = _module_imports(tree)
+        rel = C.rel_posix(path, Path(root))
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for fn in cls.body:
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                call = next((d for d in fn.decorator_list if is_route_decorator(imports, d)), None)
+                if call is None:
+                    continue
+                kind = _route_type(_keyword(call, "type"), tree, path)
+                for template in _route_paths(call):
+                    out.append(_controller_route(template, call, fn, cls, rel, addon, served, kind))
+    return out
+
+
+# --------------------------------------------------------------------------------------------
 # the adapter
 # --------------------------------------------------------------------------------------------
 
@@ -241,25 +491,35 @@ def _server_options(tree: OdooTree) -> List[str]:
 
 
 def launch_for(tree: OdooTree, addon: str) -> LaunchSpec:
-    """Create the database with ``addon`` installed, then serve it (the tree's own ``odoo-bin``)."""
+    """Create the database with ``addon`` installed, then serve it: the tree's own ``odoo-bin`` with the image's Odoo
+    hidden, or for a repository of addons the image's own Odoo."""
     from pyspector.verify.services import declared_service
 
     options = _server_options(tree)
-    init = ["python3", "odoo-bin"] + options + ["-d", DATABASE, "-i", addon, "--stop-after-init"]
-    serve = ["python3", "odoo-bin"] + options + ["-d", DATABASE, "--db-filter=^%s$" % DATABASE,
-                                                 "--http-interface=0.0.0.0", "--http-port=%s" % C.PORT_TOKEN,
-                                                 "--max-cron-threads=0"]
+    server = [IMAGE_SERVER] if tree.kind == "addons" else ["python3", "odoo-bin"]
+    init = server + options + ["-d", DATABASE, "-i", addon, "--stop-after-init"]
+    serve = server + options + ["-d", DATABASE, "--db-filter=^%s$" % DATABASE, "--http-interface=0.0.0.0",
+                                "--http-port=%s" % C.PORT_TOKEN, "--max-cron-threads=0"]
     script = "%s && exec %s" % (" ".join(shlex.quote(a) for a in init), " ".join(shlex.quote(a) for a in serve))
     # the official image connects without TLS: no certificate image is built for its database
     service = declared_service("postgres", [DB_HOST], {"POSTGRES_USER": DB_USER, "POSTGRES_PASSWORD": DB_PASSWORD,
                                                         "POSTGRES_DB": "postgres"}, tls=False)
     return LaunchSpec(command=["sh", "-c", script], env={"PYTHONUNBUFFERED": "1"}, workdir=".", port=PORT,
                       health_path="/web/health", health_timeout_s=600, scratch_dirs=[DATA_DIR], services=[service],
-                      hidden_dirs=[IMAGE_ODOO])
+                      hidden_dirs=[] if tree.kind == "addons" else [IMAGE_ODOO])
+
+
+def default_entry(tree: OdooTree) -> str:
+    """The addon a database gets when no finding chose one: ``base`` in a source tree, else the repository's first
+    installable addon."""
+    if tree.kind != "addons":
+        return "base"
+    return next((name for name, info in sorted(tree.addons.items()) if info.installable), sorted(tree.addons)[0])
 
 
 class OdooAdapter(FrameworkAdapter):
-    """An Odoo source tree: one entry per addon, served by the official image of the series the tree declares."""
+    """An Odoo source tree or a repository of addons: one entry per addon, served by the official image of the series
+    the tree declares."""
 
     name = "odoo"
 
@@ -268,9 +528,13 @@ class OdooAdapter(FrameworkAdapter):
         tree = scan_tree(Path(project_root))
         if tree is None or not tree.addons:
             return None
-        return Detection(adapter=self.name, confidence=0.9, app_dir=".",
-                         evidence=["Odoo %s source tree (odoo/release.py, odoo-bin) with %d addons in %s" % (
-                             tree.series, len(tree.addons), ", ".join(tree.addons_dirs))])
+        if tree.kind == "addons":
+            evidence = "a repository of %d Odoo addons (%s), series %s" % (
+                len(tree.addons), MANIFEST, tree.series or "not declared by their manifests' version")
+        else:
+            evidence = "Odoo %s source tree (odoo/release.py, odoo-bin) with %d addons in %s" % (
+                tree.series, len(tree.addons), ", ".join(tree.addons_dirs))
+        return Detection(adapter=self.name, confidence=0.9, app_dir=".", evidence=[evidence])
 
     # -- discovery -----------------------------------------------------------------------------
     def discover(self, project_root: Path, detection: Detection) -> AppModel:
@@ -278,9 +542,11 @@ class OdooAdapter(FrameworkAdapter):
         tree = scan_tree(root)
         if tree is None:
             raise ValueError("not an Odoo source tree")
-        addon = getattr(detection, "entry", None) or "base"
+        addon = getattr(detection, "entry", None) or default_entry(tree)
         if addon not in tree.addons:
             raise ValueError("no addon %r in the tree" % addon)
+        if tree.kind == "addons":
+            return self._discover_addons(root, tree, addon, detection)
         modules = install_set(tree, addon)
         installed = [tree.addons[m].path for m in modules if not tree.addons[m].path.startswith("odoo/")]
         # a new database lists every addon of the addons paths (base's own data refers to the categories their
@@ -306,10 +572,40 @@ class OdooAdapter(FrameworkAdapter):
                         entry=getattr(detection, "entry", None), entries=entries, copy_paths=copy_paths,
                         copy_exclude=catalogs, runtime_dependencies=True)
 
+    def _discover_addons(self, root: Path, tree: OdooTree, addon: str, detection: Detection) -> AppModel:
+        """A repository of addons on the official image of its series: the whole repository is an addons path, the
+        database gets ``addon`` and what it depends on, and its controllers' routes are listed."""
+        info = tree.addons[addon]
+        modules = install_set(tree, addon)
+        catalogs = ["%s/%s" % (a.path, name) for a in tree.addons.values() for name in CATALOG_DIRS
+                    if (root / a.path / name).is_dir()]
+        routes = controller_routes(root, info, served=True)
+        notes = ["odoo: a repository of %d addons served by the official image's Odoo of the series %s; the database "
+                 "gets %s and the %d addons of the repository installed with it (the image's own addons as they "
+                 "depend on them)" % (len(tree.addons), tree.series or "?", addon, len(modules) - 1),
+                 "odoo: %d route(s) of the controllers of %s" % (len(routes), addon)]
+        unlaunchable: Optional[str] = None
+        if not info.installable:
+            unlaunchable = "odoo: the manifest of %s declares it not installable" % addon
+        elif tree.series is None:
+            unlaunchable = ("odoo: the installable addons' manifests declare no single Odoo series in their version "
+                            "(%s)" % ", ".join(sorted({a.series or "none" for a in tree.addons.values()
+                                                        if a.installable})))
+        entries = {C.root_id((a.path, "", a.name)): a.name for a in tree.addons.values()}
+        return AppModel(framework=self.name, project_root=str(root), app_dir=".", routes=routes,
+                        launch=launch_for(tree, addon), health_path="/web/health",
+                        databases=[DbInfo(kind="postgres", detail="the official Odoo image's database", external=True)],
+                        services_provided=["postgres"], python_version=None, entrypoint=IMAGE_SERVER, notes=notes,
+                        unlaunchable=unlaunchable, entry=getattr(detection, "entry", None), entries=entries,
+                        copy_exclude=catalogs, runtime_dependencies=True)
+
     # -- routes ----------------------------------------------------------------------------------
     def resolve_route(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
-        """The model the finding's search override belongs to, searched over JSON-RPC by a signed-in user; the route
-        is served by the entry of the addon that holds the finding."""
+        """The model the finding's search override belongs to, searched over JSON-RPC by a signed-in user, or the
+        controller route whose handler reads the finding's input; the route is served by the entry of the addon that
+        holds the finding."""
+        if descriptor.entry is not None and descriptor.entry.odoo_route is not None:
+            return self._resolve_controller(app, descriptor)
         odoo = descriptor.entry.odoo if descriptor.entry is not None else None
         if odoo is None or not odoo.model:
             return None
@@ -330,17 +626,63 @@ class OdooAdapter(FrameworkAdapter):
             file=(source.file if source is not None else file), line=source.line if source is not None else None,
             params=[InputSpec(name="domain", location="json", required=True)], body_kind="json", auth_required=True,
             extras={"odoo_model": odoo.model, "odoo_field": odoo.field, "odoo_method": odoo.method,
-                    "odoo_addon": addon.name, "served": (app.entry or "base") == addon.name,
+                    "odoo_addon": addon.name, "served": (app.entry or default_entry(tree)) == addon.name,
                     "root_file": addon.path, "root_scope": "", "root_app": addon.name})
         app.routes.append(route)
         return route
 
+    def _resolve_controller(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
+        """The route of the finding's handler (its file and qualified name), a path the finding's entry names first;
+        a handler of an addon the app does not serve is listed as that addon's (the engine starts its entry)."""
+        entry = descriptor.entry
+        handler = entry.route.handler_qualname or entry.route.handler if entry.route is not None else None
+        location = entry.route.location if entry.route is not None else None
+        file = location.file if location is not None else (
+            descriptor.source.location.file if descriptor.source is not None and descriptor.source.location else None)
+        if not handler or not file:
+            return None
+        wanted = entry.route.path if entry.route is not None else None
+
+        def pick(routes: Sequence[RouteSpec]) -> Optional[RouteSpec]:
+            mine = [r for r in routes if r.handler_qualname == handler and C.paths_match(r.file, file)]
+            return next((r for r in mine if r.path == wanted), mine[0] if mine else None)
+
+        found = pick(app.routes)
+        if found is not None:
+            return found
+        tree = scan_tree(Path(app.project_root))
+        addon = tree.addon_of(file) if tree is not None else None
+        if addon is None:
+            return None
+        served = (app.entry or default_entry(tree)) == addon.name
+        found = pick(controller_routes(Path(app.project_root), addon, served=served))
+        if found is not None:
+            app.routes.append(found)
+        return found
+
     def variants(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[str]:
-        return ["json"]
+        kind = route.extras.get("odoo_route_type")
+        if kind is None:
+            return ["json"]                       # a model's search over JSON-RPC
+        source = descriptor.source
+        source_kind = source.kind if source is not None else None
+        if source_kind == "http-path":
+            return ["path"]
+        if kind == "jsonrpc" or source_kind == "http-json":
+            return ["json"]
+        if source_kind == "http-body":
+            # the raw body, or a JSON one when the handler reads a key of it (``json.loads(...)["x"]``)
+            return ["body", "json"] if source is not None and source.name else ["body"]
+        methods = route.methods or []
+        found = (["query"] if "GET" in methods else []) + (["form"] if "POST" in methods else [])
+        return found or ["query"]
 
     def build_request(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor,
                       value: str, variant: str) -> RequestSpec:
-        """A search of the route's model with ``value`` as its domain (a JSON list of conditions)."""
+        """A search of the route's model with ``value`` as its domain (a JSON list of conditions), or a call of a
+        controller route with ``value`` in its tainted input (a JSON-RPC call's ``params`` for a ``jsonrpc`` route)."""
+        if route.extras.get("odoo_route_type") is not None:
+            return self._controller_request(route, descriptor, value, variant)
         if variant != "json":
             raise ValueError("an Odoo model method takes its arguments as JSON-RPC parameters, not %r" % (variant,))
         try:
@@ -351,7 +693,49 @@ class OdooAdapter(FrameworkAdapter):
             raise ValueError("an Odoo search domain is a JSON list of conditions")
         return call_kw(str(route.extras.get("odoo_model")), "search_count", [domain])
 
+    @staticmethod
+    def _controller_request(route: RouteSpec, descriptor: FindingDescriptor, value: str, variant: str) -> RequestSpec:
+        source = descriptor.source
+        tainted = (source.name if source is not None and source.name else None) or next(
+            (p.name for p in route.params if p.location != "path"), "value")
+        if route.extras.get("odoo_route_type") != "jsonrpc":
+            return C.assemble_request(route, tainted_name=tainted, variant=variant, value=value, path_syntax="flask")
+        if variant not in ("json", "path"):
+            raise ValueError("a jsonrpc route takes its arguments as a JSON-RPC call's params, not %r" % (variant,))
+        converters = route.extras.get("path_converters") or {}
+        path_values = {p.name: C.benign_value(p.name, p.type_hint, converters.get(p.name)) for p in route.params
+                       if p.location == "path" and p.name != tainted}
+        params: Dict[str, Any] = {}
+        for p in route.params:
+            if p.location != "path" and p.name != tainted and p.required:
+                params[p.name] = C.benign_json_value(p.name, p.type_hint)
+        if variant == "path":
+            path_values[tainted] = value
+        else:
+            params[tainted] = value
+        spec = rpc(C.substitute_path_params(route.path, path_values, "flask"), params)
+        spec.encoding = variant
+        spec.route = C.route_pattern(route.path, "flask")
+        return spec
+
+    def setup_requests(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[RequestSpec]:
+        """A controller route that needs a signed-in user is called by the attacker the running database got
+        (``align_running``): the administrator signs in and creates that account (again, on a fresh database: a
+        replay's), then the attacker signs in."""
+        attacker = route.extras.get("odoo_attacker")
+        if route.extras.get("odoo_route_type") is None or route.extras.get("odoo_auth") not in SIGNED_IN_AUTH \
+                or not isinstance(attacker, dict):
+            return []
+        steps = [login(DATABASE, *ADMIN)]
+        steps.extend(RequestSpec.from_dict(r) for r in attacker.get("prepared") or [] if isinstance(r, dict))
+        steps.append(login(DATABASE, str(attacker["login"]), str(attacker["password"])))
+        return steps
+
     def plan_facts(self, app: AppModel, route: RouteSpec) -> Dict[str, str]:
+        if route.extras.get("odoo_route_type") is not None:
+            return {"odoo_addon": str(route.extras.get("odoo_addon") or ""),
+                    "odoo_route_type": str(route.extras.get("odoo_route_type")),
+                    "odoo_auth": str(route.extras.get("odoo_auth") or "")}
         return {"odoo_model": str(route.extras.get("odoo_model") or ""),
                 "odoo_field": str(route.extras.get("odoo_field") or ""),
                 "odoo_addon": str(route.extras.get("odoo_addon") or "")}
@@ -359,14 +743,33 @@ class OdooAdapter(FrameworkAdapter):
     # -- the running server ------------------------------------------------------------------------
     def align_running(self, app: AppModel, running: Any) -> int:
         """Prepare, as the database's administrator, what the search of each served route is proven with (see the
-        module documentation): ``route.extras["odoo_seed"]``, or ``route.extras["odoo_unseeded"]`` with the reason."""
+        module documentation): ``route.extras["odoo_seed"]``, or ``route.extras["odoo_unseeded"]`` with the reason;
+        the attacker that calls each served controller route needing a signed-in user (``route.extras
+        ["odoo_attacker"]``: its credentials and the administrator's call that created it); and for a repository of
+        addons, whether the database got the entry's addon installed (a note)."""
         routes = [r for r in app.routes if r.extras.get("odoo_model") and r.extras.get("served") is not False]
-        if not routes:
+        signed_in = [r for r in app.routes if r.extras.get("odoo_route_type") is not None
+                     and r.extras.get("odoo_auth") in SIGNED_IN_AUTH and r.extras.get("served") is not False]
+        tree = scan_tree(Path(app.project_root))
+        addons = tree is not None and tree.kind == "addons"
+        if not (routes or signed_in or addons):
             return 0
         admin = _Client(running)
         admin.login(*ADMIN)
+        if addons:
+            _note_install(admin, app, app.entry or default_entry(tree))
+        if not (routes or signed_in):
+            return 0
         attacker = _attacker(admin, running)
         created = list(admin.sent)
+        for route in signed_in:
+            route.extras["odoo_attacker"] = {"login": attacker["login"], "password": attacker["password"],
+                                             "prepared": [r.to_dict() for r in created]}
+        if signed_in:
+            app.notes.append("odoo: %d route(s) that need a signed-in user are called by %s, an internal user with "
+                             "nothing but the base user group" % (len(signed_in), attacker["login"]))
+        if not routes:
+            return len(signed_in)
         prepared = 0
         for route in routes:
             admin.sent = list(created)
@@ -407,7 +810,10 @@ class OdooAdapter(FrameworkAdapter):
     # -- reproduction ---------------------------------------------------------------------------------
     def reproduction(self, app: AppModel, plan: ExploitPlan, base_url: str) -> Optional[List[str]]:
         """The JSON-RPC calls of a verified plan as ``curl`` with the session cookies (an administrator's, then the
-        attacker's): what the sandbox prepared once, the plan's own setup, the exploit and its controls."""
+        attacker's): what the sandbox prepared once, the plan's own setup, the exploit and its controls; for a
+        controller route, the attacker's account and sign-in, then the exploit and its controls as they were sent."""
+        if plan.shape.get("odoo_route_type"):
+            return [controller_reproduction(base_url, plan)]
         prepared = [RequestSpec.from_dict(r) for r in plan.oracle.params.get("prepared") or [] if isinstance(r, dict)]
         return [reproduction_script(base_url, prepared, plan)]
 
@@ -462,6 +868,19 @@ class _Client:
 
 def _fields(client: _Client, domain: List[Any], names: Sequence[str], order: str = "id") -> List[Dict[str, Any]]:
     return client.call("ir.model.fields", "search_read", [domain], {"fields": list(names), "order": order}) or []
+
+
+def _note_install(admin: _Client, app: AppModel, addon: str) -> None:
+    """Record whether the database got ``addon`` installed (a dependency the image and the repository lack, or a
+    Python package the image lacks, leaves it uninstalled: then none of its routes and models is served)."""
+    try:
+        found = admin.call("ir.module.module", "search_read", [[["name", "=", addon]]], {"fields": ["state"]})
+    except OdooRpcError as exc:
+        app.notes.append("odoo: the state of %s could not be read: %s" % (addon, exc))
+        return
+    state = str(found[0].get("state")) if found else "unknown to the database"
+    app.notes.append("odoo: %s is %s" % (addon, state) if state == "installed" else
+                     "odoo: %s is not installed (%s): its routes and models are not served" % (addon, state))
 
 
 def _attacker(admin: _Client, running: Any) -> Dict[str, Any]:
@@ -609,6 +1028,38 @@ def _curl(base_url: str, spec: RequestSpec, jar: str, save: bool = False) -> str
     body = json.dumps(spec.json, separators=(",", ":"))
     return "curl -sS %s %s %s -H 'Content-Type: application/json' --data-raw %s" % (
         "-c" if save else "-b", _shq(jar), _shq(base_url.rstrip("/") + spec.path), _shq(body))
+
+
+def _curl_any(base_url: str, spec: RequestSpec, jar: Optional[str]) -> str:
+    """``spec`` as ``curl`` (any method and body) with the cookies of ``jar`` instead of the sandbox's own."""
+    bare = RequestSpec.from_dict(spec.to_dict())
+    bare.cookies = {}
+    command = bare.curl(base_url)
+    return command.replace("curl ", "curl -b %s " % _shq(jar), 1) if jar else command
+
+
+def controller_reproduction(base_url: str, plan: ExploitPlan) -> str:
+    """A shell script that replays a verified plan on a controller route with ``curl``: when the route needs a
+    signed-in user, the database's administrator creates the attacker's account and the attacker signs in (cookie
+    jars admin.jar and user.jar); then the exploit and its controls as they were sent."""
+    lines: List[str] = []
+    logins = [s for s in plan.setup if s.path == "/web/session/authenticate"]
+    jar: Optional[str] = None
+    if len(logins) >= 2:
+        lines.append("# the database's administrator creates an internal user with nothing but the base user group, "
+                     "who signs in")
+        lines.append(_curl(base_url, logins[0], "admin.jar", save=True))
+        for spec in plan.setup:
+            if spec.path != "/web/session/authenticate":
+                lines.append(_curl(base_url, spec, "admin.jar"))
+        lines.append(_curl(base_url, logins[-1], "user.jar", save=True))
+        jar = "user.jar"
+    lines.append("# the exploit")
+    lines.append(_curl_any(base_url, plan.request, jar))
+    for control in plan.controls:
+        lines.append("# control %s" % control.name)
+        lines.append(_curl_any(base_url, control.request, jar))
+    return "\n".join(lines)
 
 
 def reproduction_script(base_url: str, prepared: Sequence[RequestSpec], plan: ExploitPlan) -> str:

@@ -1,0 +1,265 @@
+"""The Odoo adapter on a repository of addons (no Odoo source tree): the series its manifests' ``version`` declares and
+the official image it names, the launch on the image's own Odoo, the routes its controllers declare, the route of a
+finding's handler, the requests of ``http`` and ``jsonrpc`` routes, the attacker a signed-in route is called by, and
+the reproduction (no sandbox, no Odoo needed).  The repository and its addons are invented; the forms of the
+manifests and the routes are those of the addon repositories of an online run."""
+from __future__ import annotations
+
+import json
+import textwrap
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from pyspector.findings.model import (EntryContext, FindingDescriptor, Location, OdooRouteContext, RouteContext,
+                                      SinkInfo, SourceInfo, TraceStep)
+from pyspector.verify.adapters.base import Detection
+from pyspector.verify.adapters.environment import declared_environment
+from pyspector.verify.adapters.odoo import ADAPTER, controller_reproduction, login, scan_tree
+from pyspector.verify.models import ControlSpec, ExploitPlan, OracleSpec, RequestSpec, SinkTarget
+from tests.unit.test_verify_adapter_odoo import FakeOdoo, answer
+
+CONTROLLER = """
+    import subprocess
+
+    from odoo import http
+    from odoo.http import request
+
+
+    class ExampleController(http.Controller):
+
+        @http.route('/example/run', type='http', auth='public', methods=['POST'], csrf=False)
+        def run(self, **kw):
+            subprocess.call(kw.get('cmd'), shell=True)
+            return "ok"
+
+        @http.route(['/example/read', '/example/read/<int:item_id>'], type='jsonrpc', auth='user')
+        def read(self, path=None, item_id=None, **kwargs):
+            return open(path).read()
+
+        @http.route('/example/raw', type='http', auth='none', methods=['POST'], csrf=False)
+        def raw(self):
+            data = request.get_json_data()
+            subprocess.call(data['cmd'], shell=True)
+            return "ok"
+"""
+
+
+def repository(tmp_path: Path, versions: Optional[Dict[str, str]] = None) -> Path:
+    """Two addons at the root of the repository: ``example_addon`` (with the controller) and ``example_extra``, which
+    depends on it."""
+    versions = versions or {"example_addon": "19.0.1.0.0", "example_extra": "19.0.3.2"}
+    depends = {"example_addon": ["web"], "example_extra": ["example_addon", "mail"]}
+    for name, version in versions.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "__init__.py").write_text("from . import controllers\n" if name == "example_addon" else "")
+        (tmp_path / name / "__manifest__.py").write_text(
+            "{\n    'name': %r,\n    'version': %r,\n    'depends': %r,\n}\n" % (name, version, depends[name]))
+    controllers = tmp_path / "example_addon" / "controllers"
+    controllers.mkdir()
+    (controllers / "__init__.py").write_text("from . import main\n")
+    (controllers / "main.py").write_text(textwrap.dedent(CONTROLLER).lstrip("\n"))
+    (tmp_path / "README.md").write_text("addons\n")
+    return tmp_path
+
+
+def served(tmp_path: Path, entry: Optional[str] = "example_addon"):
+    root = repository(tmp_path)
+    return ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry=entry))
+
+
+def descriptor(handler: str, path: str, kind: str, name: str, route_type: str = "http", auth: str = "public",
+               methods: Optional[List[str]] = None) -> FindingDescriptor:
+    file = "example_addon/controllers/main.py"
+    return FindingDescriptor(
+        finding_id="pys1-0dd00dd00dd00dd1", fingerprint="f", rule_id="PY102", family="command-injection",
+        sink_family="subprocess", classification="causal", verifier="command", file_path=file, line_number=10,
+        sink=SinkInfo(call="subprocess.call", location=Location(file=file, line=10)),
+        source=SourceInfo(expression=name, kind=kind, name=name, location=Location(file=file, line=9)),
+        trace=[TraceStep(kind="source", location=Location(file=file, line=9), function=handler)],
+        entry=EntryContext(framework="odoo",
+                           route=RouteContext(path=path, methods=methods or [], handler=handler.split(".")[-1],
+                                              handler_qualname=handler, location=Location(file=file, line=9)),
+                           odoo_route=OdooRouteContext(route_type=route_type, auth=auth, paths=[path])))
+
+
+def test_a_repository_of_addons_is_detected_with_the_series_its_manifests_declare(tmp_path):
+    root = repository(tmp_path)
+    tree = scan_tree(root)
+    assert tree is not None and tree.kind == "addons" and tree.addons_dirs == ["."]
+    assert sorted(tree.addons) == ["example_addon", "example_extra"]
+    # five numbers (the series, then the module's own three) and four (two of the module's): both start with it
+    assert {name: info.series for name, info in tree.addons.items()} == {"example_addon": "19.0", "example_extra": "19.0"}
+    assert tree.series == "19.0"
+    found = ADAPTER.detect(root)
+    assert found is not None and "a repository of 2 Odoo addons" in found.evidence[0] and "19.0" in found.evidence[0]
+
+
+def test_the_official_image_of_the_series_its_manifests_declare_is_the_runtime(tmp_path):
+    root = repository(tmp_path)
+    runtime = declared_environment(root, ".").runtime
+    assert runtime.image == "odoo:19.0"
+    assert runtime.declared.kind == "odoo-manifest" and runtime.declared.source == "example_addon/__manifest__.py:3"
+
+
+def test_a_module_version_without_its_series_declares_none_and_nothing_can_start(tmp_path):
+    root = repository(tmp_path, {"example_addon": "1.0", "example_extra": "2.0.0"})
+    tree = scan_tree(root)
+    assert tree.series is None and all(info.series is None for info in tree.addons.values())
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
+    assert app.unlaunchable and "no single Odoo series" in app.unlaunchable
+
+
+def test_the_images_own_odoo_serves_the_whole_repository_with_nothing_hidden(tmp_path):
+    app = served(tmp_path)
+    script = app.launch.command[-1]
+    init, serve = script.split(" && exec ")
+    assert init.startswith("odoo --addons-path=. ") and "-d pyspector -i example_addon --stop-after-init" in init
+    assert serve.startswith("odoo --addons-path=. ") and "--db-filter=" in serve
+    assert app.launch.hidden_dirs == [] and app.copy_paths == [] and app.runtime_dependencies
+    assert app.unlaunchable is None
+
+
+def test_the_routes_of_the_controllers_take_what_their_decorators_declare(tmp_path):
+    app = served(tmp_path)
+    routes = {r.path: r for r in app.routes}
+    assert sorted(routes) == ["/example/raw", "/example/read", "/example/read/<int:item_id>", "/example/run"]
+    run = routes["/example/run"]
+    assert (run.methods, run.body_kind, run.auth_required, run.handler_qualname) == (
+        ["POST"], "form", False, "ExampleController.run")
+    assert [(p.name, p.location, p.required) for p in run.params] == [("cmd", "form", False)]
+    assert run.extras["odoo_csrf"] is False and run.extras["odoo_kwarg"] == "kw"
+    read = routes["/example/read/<int:item_id>"]
+    assert (read.extras["odoo_route_type"], read.extras["odoo_auth"], read.auth_required) == ("jsonrpc", "user", True)
+    assert [(p.name, p.location) for p in read.params] == [("path", "json"), ("item_id", "path")]
+
+
+def test_the_route_of_a_finding_is_the_one_its_handler_serves(tmp_path):
+    app = served(tmp_path)
+    route = ADAPTER.resolve_route(app, descriptor("ExampleController.run", "/example/run", "http-form", "cmd"))
+    assert route is not None and route.path == "/example/run"
+    route = ADAPTER.resolve_route(app, descriptor("ExampleController.read", "/example/read", "http-json", "path",
+                                                  route_type="jsonrpc", auth="user"))
+    assert route is not None and route.path == "/example/read"
+
+
+def test_an_http_route_takes_the_value_in_its_form_and_a_jsonrpc_route_in_its_params(tmp_path):
+    app = served(tmp_path)
+    run = descriptor("ExampleController.run", "/example/run", "http-form", "cmd", methods=["POST"])
+    route = ADAPTER.resolve_route(app, run)
+    assert ADAPTER.variants(app, route, run) == ["form"]
+    spec = ADAPTER.build_request(app, route, run, "id", "form")
+    assert (spec.method, spec.path, spec.form) == ("POST", "/example/run", {"cmd": ["id"]})
+    read = descriptor("ExampleController.read", "/example/read", "http-json", "path", route_type="jsonrpc", auth="user")
+    route = ADAPTER.resolve_route(app, read)
+    assert ADAPTER.variants(app, route, read) == ["json"]
+    spec = ADAPTER.build_request(app, route, read, "/etc/passwd", "json")
+    assert (spec.method, spec.path) == ("POST", "/example/read")
+    assert spec.json == {"jsonrpc": "2.0", "method": "call", "params": {"path": "/etc/passwd"}, "id": 1}
+    raw = descriptor("ExampleController.raw", "/example/raw", "http-json", "cmd", auth="none", methods=["POST"])
+    route = ADAPTER.resolve_route(app, raw)
+    assert ADAPTER.variants(app, route, raw) == ["json"]
+    spec = ADAPTER.build_request(app, route, raw, "id", "json")
+    assert (spec.method, spec.json) == ("POST", {"cmd": "id"})
+
+
+class FakeAddons(FakeOdoo):
+    """The fake JSON-RPC server, with the module registry of a database that got the addon installed."""
+
+    def call(self, uid: Optional[int], model: str, method: str, args: List[Any], kwargs: Dict[str, Any]) -> Any:
+        if model == "ir.module.module" and method == "search_read":
+            return [{"state": "installed"}] if args[0][0][2] == "example_addon" else []
+        return super().call(uid, model, method, args, kwargs)
+
+
+class Running:
+    def __init__(self, server: FakeOdoo) -> None:
+        self.server = server
+
+    def request(self, spec: RequestSpec) -> Any:
+        return self.server.request(spec)
+
+
+def test_a_signed_in_route_is_called_by_the_attacker_the_administrator_creates(tmp_path):
+    app = served(tmp_path)
+    server = FakeAddons()
+    assert ADAPTER.align_running(app, Running(server)) == 2          # the two paths of the user route
+    assert "odoo: example_addon is installed" in app.notes
+    read = next(r for r in app.routes if r.path == "/example/read")
+    steps = ADAPTER.setup_requests(app, read, descriptor("ExampleController.read", "/example/read", "http-json",
+                                                         "path", route_type="jsonrpc", auth="user"))
+    assert [s.path for s in steps] == ["/web/session/authenticate", "/web/dataset/call_kw/res.users/create",
+                                       "/web/session/authenticate"]
+    assert steps[0].json["params"]["login"] == "admin"
+    created = steps[1].json["params"]["args"][0]
+    assert created["login"] == steps[2].json["params"]["login"] and created["group_ids"] == [[6, 0, [1]]]
+    # a public route needs no account
+    run = next(r for r in app.routes if r.path == "/example/run")
+    assert ADAPTER.setup_requests(app, run, descriptor("ExampleController.run", "/example/run", "http-form",
+                                                       "cmd")) == []
+
+
+def test_a_controller_plan_is_reproduced_with_the_attackers_session_and_its_requests_as_sent():
+    request = RequestSpec(method="POST", path="/example/read", headers={"Content-Type": "application/json"},
+                          json={"jsonrpc": "2.0", "method": "call", "params": {"path": "/etc/passwd"}, "id": 1},
+                          cookies={"session_id": "sandbox-session"})
+    control = RequestSpec(method="POST", path="/example/read", json={"jsonrpc": "2.0", "method": "call",
+                                                                     "params": {"path": "benign"}, "id": 1})
+    plan = ExploitPlan(
+        plan_id="p", finding_id="f", family="path-traversal", verifier="path", framework="odoo",
+        sink=SinkTarget(sink_id="s", file="example_addon/controllers/main.py", line=16, call="open"),
+        request=request, oracle=OracleSpec(kind="canary-file"),
+        controls=[ControlSpec(name="negative", kind="negative", request=control)],
+        setup=[login("pyspector", "admin", "admin"), RequestSpec.from_dict({
+            "method": "POST", "path": "/web/dataset/call_kw/res.users/create", "json": {"params": {}}}),
+            login("pyspector", "pyspector-x", "secret")],
+        shape={"odoo_route_type": "jsonrpc"})
+    [script] = ADAPTER.reproduction(None, plan, "http://app:8069")
+    commands = [line for line in script.splitlines() if line.startswith("curl")]
+    assert len(commands) == 5
+    assert "-c admin.jar" in commands[0] and "-b admin.jar" in commands[1] and "-c user.jar" in commands[2]
+    assert commands[3].startswith("curl -b user.jar ") and "/example/read" in commands[3]
+    assert "sandbox-session" not in script
+    public = ExploitPlan(plan_id="q", finding_id="f", family="command-injection", verifier="command",
+                         framework="odoo", sink=plan.sink, request=RequestSpec(method="POST", path="/example/run",
+                                                                               form={"cmd": ["id"]}),
+                         oracle=OracleSpec(kind="canary-file"), shape={"odoo_route_type": "http"})
+    lines = [line for line in controller_reproduction("http://app:8069", public).splitlines()
+             if line.startswith("curl")]
+    assert len(lines) == 1 and "-b " not in lines[0] and "cmd=id" in lines[0]
+
+
+def test_a_route_type_named_by_a_constant_of_its_package_is_read_from_it(tmp_path):
+    """The forms of the online run: ``type=JSONRPC`` imported from a sibling module that assigns ``'jsonrpc'``,
+    ``type=JSON_ROUTE_TYPE`` imported from a module of the parent package that chooses between ``'jsonrpc'`` and
+    ``'json'`` by the Odoo version (a JSON-RPC route either way), and the literal ``'json'`` of Odoo before 19."""
+    root = repository(tmp_path)
+    controllers = root / "example_addon" / "controllers"
+    (controllers / "common.py").write_text("JSONRPC = 'jsonrpc'\n")
+    (root / "example_addon" / "utils").mkdir()
+    (root / "example_addon" / "utils" / "__init__.py").write_text("")
+    (root / "example_addon" / "utils" / "compat.py").write_text(
+        "ODOO_VERSION = 19\nJSON_ROUTE_TYPE = 'jsonrpc' if ODOO_VERSION >= 19 else 'json'\n")
+    (controllers / "more.py").write_text(textwrap.dedent("""
+        from odoo import http
+
+        from .common import JSONRPC
+        from ..utils.compat import JSON_ROUTE_TYPE
+
+
+        class MoreController(http.Controller):
+
+            @http.route('/example/one', type=JSONRPC, auth='user')
+            def one(self, value=None):
+                return value
+
+            @http.route('/example/two', type=JSON_ROUTE_TYPE, auth='user')
+            def two(self, value=None):
+                return value
+
+            @http.route('/example/three', type='json', auth='user')
+            def three(self, value=None):
+                return value
+    """).lstrip("\n"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    kinds = {r.path: (r.extras["odoo_route_type"], r.body_kind) for r in app.routes if r.path.startswith("/example/")}
+    assert kinds["/example/one"] == kinds["/example/two"] == kinds["/example/three"] == ("jsonrpc", "json")
