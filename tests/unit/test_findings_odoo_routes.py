@@ -156,3 +156,50 @@ def test_the_json_type_of_odoo_before_19_is_a_json_rpc_route():
     """)) if d.source is not None and d.source.name == "path"]
     assert found and found[0].source.kind == "http-json"
     assert found[0].entry.odoo_route.route_type == "json"
+
+
+def redos(controller: str) -> List[FindingDescriptor]:
+    return [d for d in scan(addon(controller)) if d.rule_id == "REDOS001"]
+
+
+def test_an_orm_search_of_a_route_value_is_no_regular_expression():
+    """The ``search`` of an Odoo recordset takes a domain, not a subject to match: 427 of the 641 REDOS001 findings of
+    the addon repositories of an online run were such searches (``Order.search([...])``,
+    ``request.env['x'].sudo().search(...)``)."""
+    assert redos("""
+        from odoo import http
+        from odoo.http import request
+
+
+        class ExampleController(http.Controller):
+
+            @http.route('/example/order', type='http', auth='public')
+            def order(self, ref=None, **kw):
+                Order = request.env['sale.order'].sudo()
+                found = Order.search([("name", "=", ref)], limit=1)
+                again = request.env['sale.order'].sudo().search([("client_order_ref", "=", kw.get('client'))])
+                return str(found | again)
+    """) == []
+
+
+def test_a_compiled_pattern_of_the_module_the_class_or_the_function_is_still_a_sink():
+    found = redos("""
+        import re
+
+        from odoo import http
+
+        TOKEN = re.compile(r"^(a+)+$")
+
+
+        class ExampleController(http.Controller):
+            _code = re.compile(r"^(b+)+$")
+
+            @http.route('/example/check', type='http', auth='public')
+            def check(self, token=None, code=None, text=None, **kw):
+                local = re.compile(r"^(c+)+$")
+                first = TOKEN.match(token)
+                second = self._code.fullmatch(code)
+                third = local.search(text)
+                return str((first, second, third))
+    """)
+    assert sorted(d.source.name for d in found) == ["code", "text", "token"]

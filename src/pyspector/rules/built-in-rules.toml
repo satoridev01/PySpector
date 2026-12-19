@@ -383,6 +383,7 @@ description = "Request data matched by a compiled pattern's .match() that may ba
 function_call = "match"
 vulnerable_parameter_index = 0
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_REDOS010"
@@ -391,6 +392,7 @@ description = "Request data matched by a compiled pattern's .search() that may b
 function_call = "search"
 vulnerable_parameter_index = 0
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_REDOS011"
@@ -399,6 +401,7 @@ description = "Request data matched by a compiled pattern's .fullmatch() that ma
 function_call = "fullmatch"
 vulnerable_parameter_index = 0
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_REDOS012"
@@ -407,6 +410,7 @@ description = "Request data matched by a compiled pattern's .findall() that may 
 function_call = "findall"
 vulnerable_parameter_index = 0
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_REDOS013"
@@ -415,6 +419,7 @@ description = "Request data matched by a compiled pattern's .finditer() that may
 function_call = "finditer"
 vulnerable_parameter_index = 0
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_REDOS014"
@@ -423,6 +428,7 @@ description = "Request data matched by a compiled pattern's .sub() that may back
 function_call = "sub"
 vulnerable_parameter_index = 1
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_REDOS015"
@@ -431,6 +437,7 @@ description = "Request data matched by a compiled pattern's .subn() that may bac
 function_call = "subn"
 vulnerable_parameter_index = 1
 is_method = true
+pattern_receiver = true
 
 [[taint_sink]]
 id = "SK_NOSQL001"

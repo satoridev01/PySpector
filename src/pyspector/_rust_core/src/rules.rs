@@ -192,6 +192,11 @@ pub struct TaintSinkRule {
     /// environment: `self.env['x'].sudo()._search(domain)`); the same method on any other receiver does not.
     #[serde(default)]
     pub sudo_receiver: bool,
+    /// Only a method called on a compiled regular expression triggers the sink: a `re.compile(...)` call itself, or
+    /// a name the function, its class or its module binds to one (`EMAIL.match(value)` after `EMAIL =
+    /// re.compile(...)`). The same method of anything else does not (an Odoo recordset's `search(domain)`).
+    #[serde(default)]
+    pub pattern_receiver: bool,
 }
 
 fn default_triggers_on() -> String { "all".to_string() }

@@ -1989,6 +1989,9 @@ fn check_sink_and_report(
         if !matches || !receiver_allowed(sink, call_node) {
             continue;
         }
+        if sink.pattern_receiver && !receiver_is_compiled_pattern(call_node, cx) {
+            continue;
+        }
         // an open redirect needs the target's scheme and host: a target built for one of the app's own endpoints, or
         // that starts with one of its paths, stays on the app's origin whatever the request adds (62% of run43-30d's
         // OPEN_REDIRECT001 findings of a day were redirect(url_for(...)) or redirect(f"/login/?next={...}"))
@@ -2950,6 +2953,125 @@ fn receiver_calls_sudo(call: &AstNode) -> bool {
         };
     }
     false
+}
+
+/// Is `node` a call of `re.compile` / `regex.compile` as the module imports it (`re.compile(...)` after `import re`,
+/// `compile(...)` after `from re import compile`)?
+fn is_compile_call(node: &AstNode, imports: &HashMap<String, String>) -> bool {
+    if node.node_type != "Call" {
+        return false;
+    }
+    let func = match node.children.get("func").and_then(|v| v.get(0)) {
+        Some(f) => f,
+        None => return false,
+    };
+    let name = match super::sem::astutil::dotted_name(func) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (head, tail) = match name.split_once('.') {
+        Some((h, t)) => (h.to_string(), Some(t.to_string())),
+        None => (name.clone(), None),
+    };
+    let full = match (imports.get(&head), tail) {
+        (Some(m), Some(t)) => format!("{}.{}", m, t),
+        (Some(m), None) => m.clone(),
+        (None, _) => return false,
+    };
+    full == "re.compile" || full == "regex.compile"
+}
+
+/// Does one of `body`'s statements (not those of nested definitions) bind `target` - a name, or `self.<attr>` /
+/// `cls.<attr>` - to a compiled regular expression?
+fn binds_compiled(body: &AstNode, target: &str, imports: &HashMap<String, String>) -> bool {
+    let mut found = false;
+    super::sem::astutil::walk(body, &mut |n| {
+        if found {
+            return false;
+        }
+        if matches!(n.node_type.as_str(), "Assign" | "AnnAssign") {
+            let value = n.children.get("value").and_then(|v| v.get(0));
+            if value.map_or(false, |v| is_compile_call(v, imports)) {
+                let targets: Vec<&AstNode> = match n.node_type.as_str() {
+                    "Assign" => n.children.get("targets").map(|t| t.iter().collect()).unwrap_or_default(),
+                    _ => n.children.get("target").map(|t| t.iter().collect()).unwrap_or_default(),
+                };
+                if targets.iter().any(|t| super::sem::astutil::dotted_name(t).as_deref() == Some(target)) {
+                    found = true;
+                }
+            }
+        }
+        std::ptr::eq(n, body) || !matches!(n.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef" | "Lambda")
+    });
+    found
+}
+
+/// Is the receiver of the method `call` a compiled regular expression (`TaintSinkRule::pattern_receiver`): a
+/// `re.compile(...)` call, a name the function or its module binds to one, or an attribute (`self._re`, `cls._re`,
+/// `Klass._re`) its class body or one of the class's methods binds to one?
+fn receiver_is_compiled_pattern(call: &AstNode, cx: &FlowCx) -> bool {
+    let receiver = match call
+        .children
+        .get("func")
+        .and_then(|v| v.get(0))
+        .filter(|f| f.node_type == "Attribute")
+        .and_then(|f| f.children.get("value"))
+        .and_then(|v| v.get(0))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    let env = cx.env;
+    if env.file == u32::MAX {
+        return false;
+    }
+    let file = env.sem.index(env.file as usize);
+    let imports = &file.facts().imports;
+    if is_compile_call(receiver, imports) {
+        return true;
+    }
+    let func = file.func_by_ptr(env.func_ptr).map(|(_, f)| f);
+    match receiver.node_type.as_str() {
+        "Name" => {
+            let name = match receiver.fields.get("id").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
+                Some(n) => n,
+                None => return false,
+            };
+            if func.map_or(false, |f| binds_compiled(f.node, name, imports)) {
+                return true;
+            }
+            // the module's own statements (its functions and classes have their own names)
+            file.file.ast.as_ref().map_or(false, |module| {
+                module.children.get("body").map_or(false, |body| {
+                    body.iter().any(|stmt| {
+                        !matches!(stmt.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef")
+                            && binds_compiled(stmt, name, imports)
+                    })
+                })
+            })
+        }
+        "Attribute" => {
+            let attr = match receiver.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
+                Some(a) => a,
+                None => return false,
+            };
+            let class = match func.and_then(|f| f.class) {
+                Some(c) => &file.classes[c],
+                None => return false,
+            };
+            let in_body = class.node.children.get("body").map_or(false, |body| {
+                body.iter().any(|stmt| {
+                    !matches!(stmt.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef")
+                        && binds_compiled(stmt, attr, imports)
+                })
+            });
+            in_body
+                || file.funcs.iter().filter(|f| f.class.map_or(false, |c| std::ptr::eq(file.classes[c].node, class.node)))
+                    .any(|f| binds_compiled(f.node, &format!("self.{}", attr), imports)
+                        || binds_compiled(f.node, &format!("cls.{}", attr), imports))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `sink` may fire on `call` at all, beyond its name: a sink that needs a `.sudo()` receiver
