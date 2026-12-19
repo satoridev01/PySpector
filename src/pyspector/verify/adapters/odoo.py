@@ -84,6 +84,10 @@ ROUTE_DECORATOR = "odoo.http.route"
 SIGNED_IN_AUTH = ("user", "bearer")
 #: Route ``type`` values of a JSON-RPC route: Odoo 19's spelling and the one before it.
 JSONRPC_TYPES = ("jsonrpc", "json")
+#: What a ``bearer`` route takes instead of an API key from a signed-in user's session: the headers a browser sends
+#: on a navigation of its own (``ir.http._auth_method_bearer``'s ``check_sec_headers``).
+BEARER_SESSION_HEADERS = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "same-origin",
+                          "Sec-Fetch-User": "?1"}
 #: Where the official image installs its own Odoo (as the Debian package does).  The sandbox hides it: where ``odoo``
 #: and ``odoo.addons`` are namespace packages, ``odoo.addons`` would resolve every addon the image bundles to the
 #: image's copy ahead of the scanned tree's addons paths, and the server would run the image's code, not the tree's.
@@ -698,8 +702,12 @@ class OdooAdapter(FrameworkAdapter):
         source = descriptor.source
         tainted = (source.name if source is not None and source.name else None) or next(
             (p.name for p in route.params if p.location != "path"), "value")
+        bearer = route.extras.get("odoo_auth") == "bearer"
         if route.extras.get("odoo_route_type") != "jsonrpc":
-            return C.assemble_request(route, tainted_name=tainted, variant=variant, value=value, path_syntax="flask")
+            spec = C.assemble_request(route, tainted_name=tainted, variant=variant, value=value, path_syntax="flask")
+            if bearer:
+                spec.headers.update(BEARER_SESSION_HEADERS)
+            return spec
         if variant not in ("json", "path"):
             raise ValueError("a jsonrpc route takes its arguments as a JSON-RPC call's params, not %r" % (variant,))
         converters = route.extras.get("path_converters") or {}
@@ -716,6 +724,8 @@ class OdooAdapter(FrameworkAdapter):
         spec = rpc(C.substitute_path_params(route.path, path_values, "flask"), params)
         spec.encoding = variant
         spec.route = C.route_pattern(route.path, "flask")
+        if bearer:
+            spec.headers.update(BEARER_SESSION_HEADERS)
         return spec
 
     def setup_requests(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[RequestSpec]:

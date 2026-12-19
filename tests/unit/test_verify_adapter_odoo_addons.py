@@ -263,3 +263,29 @@ def test_a_route_type_named_by_a_constant_of_its_package_is_read_from_it(tmp_pat
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
     kinds = {r.path: (r.extras["odoo_route_type"], r.body_kind) for r in app.routes if r.path.startswith("/example/")}
     assert kinds["/example/one"] == kinds["/example/two"] == kinds["/example/three"] == ("jsonrpc", "json")
+
+
+def test_a_bearer_route_is_called_from_the_attackers_session_with_a_browsers_navigation_headers(tmp_path):
+    """Without an API key, Odoo's ``bearer`` auth takes a signed-in session only with the headers a browser sends on
+    its own navigation (``check_sec_headers`` of the official image's ``ir.http``)."""
+    root = repository(tmp_path)
+    (root / "example_addon" / "controllers" / "main.py").write_text(textwrap.dedent("""
+        from odoo import http
+
+
+        class ExampleController(http.Controller):
+
+            @http.route('/example/api/read', type='http', auth='bearer', methods=['GET'])
+            def read(self, path=None):
+                return open(path).read()
+    """).lstrip("\n"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    found = descriptor("ExampleController.read", "/example/api/read", "http-query", "path", auth="bearer",
+                       methods=["GET"])
+    route = ADAPTER.resolve_route(app, found)
+    assert route.auth_required and ADAPTER.variants(app, route, found) == ["query"]
+    spec = ADAPTER.build_request(app, route, found, "/etc/passwd", "query")
+    assert spec.query == {"path": ["/etc/passwd"]}
+    assert {k: spec.headers[k] for k in ("Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User")} == {
+        "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-User": "?1"}
