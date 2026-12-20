@@ -106,7 +106,22 @@ def test_a_module_version_without_its_series_declares_none_and_nothing_can_start
     tree = scan_tree(root)
     assert tree.series is None and all(info.series is None for info in tree.addons.values())
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
-    assert app.unlaunchable and "no single Odoo series" in app.unlaunchable
+    assert app.unlaunchable and "declares no Odoo series" in app.unlaunchable
+
+
+def test_the_addons_of_one_branch_run_on_the_series_each_one_declares(tmp_path):
+    """An online run's repository: five addons of one branch declare 19.0 and three 20.0. The sandbox of a finding
+    runs on the series of its own addon."""
+    from pyspector.verify.adapters.environment import apply_declared_environment
+
+    root = repository(tmp_path, {"example_addon": "19.0.1.0.0", "example_extra": "20.0.1.0.0"})
+    assert scan_tree(root).series is None
+    for entry, image in (("example_addon", "odoo:19.0"), ("example_extra", "odoo:20.0")):
+        app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry=entry))
+        assert app.unlaunchable is None
+        apply_declared_environment(app, root)
+        assert app.launch.base_image == image
+        assert declared_environment(root, ".", entry=entry).runtime.image == image
 
 
 def test_the_images_own_odoo_serves_the_whole_repository_with_nothing_hidden(tmp_path):

@@ -683,7 +683,7 @@ class OdooAdapter(FrameworkAdapter):
         packages = list(dict.fromkeys(p for m in modules for p in tree.addons[m].python))
         notes = ["odoo: a repository of %d addons served by the official image's Odoo of the series %s; the database "
                  "gets %s and the %d addons of the repository installed with it (the image's own addons as they "
-                 "depend on them)" % (len(tree.addons), tree.series or "?", addon, len(modules) - 1),
+                 "depend on them)" % (len(tree.addons), info.series or tree.series or "?", addon, len(modules) - 1),
                  "odoo: the sandbox copies those addons and the Python files of the %d others" % (
                      len(tree.addons) - len(modules)),
                  "odoo: %d route(s) of the controllers of %s" % (len(routes), addon)]
@@ -693,10 +693,10 @@ class OdooAdapter(FrameworkAdapter):
         unlaunchable: Optional[str] = None
         if not info.installable:
             unlaunchable = "odoo: the manifest of %s declares it not installable" % addon
-        elif tree.series is None:
-            unlaunchable = ("odoo: the installable addons' manifests declare no single Odoo series in their version "
-                            "(%s)" % ", ".join(sorted({a.series or "none" for a in tree.addons.values()
-                                                        if a.installable})))
+        elif info.series is None and tree.series is None:
+            unlaunchable = ("odoo: the manifest of %s declares no Odoo series in its version, and the installable "
+                            "addons declare no single one (%s)" % (addon, ", ".join(sorted(
+                                {a.series or "none" for a in tree.addons.values() if a.installable}))))
         entries = {C.root_id((a.path, "", a.name)): a.name for a in tree.addons.values()}
         launch = launch_for(tree, addon)
         # each one alone, and one that does not install (a name that is no distribution) leaves the others: Odoo then

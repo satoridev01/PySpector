@@ -636,20 +636,26 @@ def odoo_series(root: Path) -> Optional[Tuple[str, int]]:
     return None
 
 
-def _odoo_declaration(root: Path, app_dir: str) -> Optional[Declaration]:
+def _odoo_declaration(root: Path, app_dir: str, entry: Optional[str] = None) -> Optional[Declaration]:
     """The official Odoo image of the series the tree at ``app_dir`` declares (``odoo-release``), or the one the
-    manifests of a repository of addons declare (``odoo-manifest``: the version of its first installable addon that
-    declares it, all of them declaring the same)."""
+    manifests of a repository of addons declare (``odoo-manifest``): the entry addon's own (the addons of one branch
+    may declare different series), else the one all its installable addons declare."""
     base = C.safe_join(root, app_dir) or root
     found = odoo_series(base)
     if found is None:
-        from pyspector.verify.adapters.odoo import MANIFEST, scan_tree
+        from pyspector.verify.adapters.odoo import MANIFEST, default_entry, scan_tree
 
         tree = scan_tree(base)
-        if tree is None or tree.kind != "addons" or not tree.series:
+        if tree is None or tree.kind != "addons":
             return None
-        addon = next(a for _n, a in sorted(tree.addons.items()) if a.installable and a.series == tree.series)
-        return Declaration(ODOO_MANIFEST, "%s:%s" % (ODOO_IMAGE, tree.series),
+        own = tree.addons.get(entry or default_entry(tree))
+        if own is not None and own.series:
+            addon = own
+        elif tree.series:
+            addon = next(a for _n, a in sorted(tree.addons.items()) if a.installable and a.series == tree.series)
+        else:
+            return None
+        return Declaration(ODOO_MANIFEST, "%s:%s" % (ODOO_IMAGE, addon.series),
                            "%s:%d" % (_rel(base / addon.path / MANIFEST, root), addon.version_line or 1))
     series, line = found
     return Declaration(ODOO_RELEASE, "%s:%s" % (ODOO_IMAGE, series), "%s:%d" % (_rel(base / "odoo" / "release.py", root),
@@ -759,8 +765,8 @@ def _expand_matrix(spec: Any, matrix: Any) -> List[str]:
 # resolution
 # --------------------------------------------------------------------------------------------
 
-def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[C.DependencyInfo] = None
-                         ) -> DeclaredEnvironment:
+def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[C.DependencyInfo] = None,
+                         entry: Optional[str] = None) -> DeclaredEnvironment:
     """Every runtime ``app_dir`` declares, in the order described in the module docstring."""
     root = Path(project_root).resolve()
     app_dir = app_dir or "."
@@ -796,7 +802,7 @@ def declared_environment(project_root: Path, app_dir: str = ".", deps: Optional[
             environment.env = dict(container_env)
             environment.volumes = list(volumes)
             environment.env_source = declaration.source
-    odoo = _odoo_declaration(root, app_dir)
+    odoo = _odoo_declaration(root, app_dir, entry)
     if odoo is not None:
         # an Odoo tree runs on the official image of the series it declares, which ships that series' dependencies:
         # no Python image can host its server, so none follows it
@@ -844,7 +850,8 @@ def apply_declared_environment(app: Any, project_root: Path) -> Optional[Declare
     The ``ENV`` of the runtime's own container definition fills variables the launch does not set (the
     environment the project's image runs with); a secret-looking name is never copied."""
     try:
-        environment = declared_environment(Path(project_root), getattr(app, "app_dir", ".") or ".")
+        entry = getattr(app, "entry", None) if getattr(app, "framework", None) == "odoo" else None
+        environment = declared_environment(Path(project_root), getattr(app, "app_dir", ".") or ".", entry=entry)
     except Exception as exc:  # noqa: BLE001 - reading declarations must never block verification
         notes = getattr(app, "notes", None)
         if isinstance(notes, list):
