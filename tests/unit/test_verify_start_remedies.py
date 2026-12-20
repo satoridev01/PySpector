@@ -182,6 +182,20 @@ def test_an_app_that_needs_its_own_package_metadata_gets_the_project_installed(t
     assert remedy(launch, detail, root=bare) is None                       # nothing to install
 
 
+def test_a_missing_dependency_the_launch_installs_itself_is_not_the_project(tmp_path: Path):
+    """An Odoo addon repository of an online run: Odoo looked up the metadata of a package its manifest declares, which
+    the launch installs; the repository's ``pyproject.toml`` configures tools and installing it failed the build."""
+    (tmp_path / "pyproject.toml").write_text("[tool.ruff]\nline-length = 120\n")
+    launch = LaunchSpec(command=["sh", "-c", "odoo"], install_commands=[[
+        "sh", "-c", "/usr/bin/python3 -m pip install --break-system-packages --ignore-installed mcp-types || "
+        "echo 'not installed: mcp-types'"]])
+    detail = ("odoo.exceptions.UserError: Unable to install module \"plm_mcp\" because an external dependency is not "
+              "met: mcp-types\nimportlib.metadata.PackageNotFoundError: No package metadata was found for mcp-types")
+    assert remedy(launch, detail, root=tmp_path) is None
+    own = "importlib.metadata.PackageNotFoundError: No package metadata was found for conductor-cli"
+    assert remedy(launch, own, root=tmp_path)[1] == "install-project"
+
+
 def test_a_setting_the_build_time_setup_refused_to_load_without_reaches_the_setup_too():
     # the build-time migrate of Django projects of an online run: their settings refuse to load without these
     observed = {

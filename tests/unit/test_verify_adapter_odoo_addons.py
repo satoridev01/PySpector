@@ -468,5 +468,6 @@ def test_the_python_packages_the_install_declares_are_installed_for_the_images_o
         "'depends'", "'external_dependencies': {'python': ['mcp-types', 'qrcode']},\n    'depends'"))
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_extra"))
     commands = [" ".join(c) for c in app.launch.install_commands]
-    assert len(commands) == 2 and all("/usr/bin/python3 -m pip install --break-system-packages" in c for c in commands)
+    assert len(commands) == 2 and all("/usr/bin/python3 -m pip install --break-system-packages --ignore-installed"
+                                      in c for c in commands)
     assert "mcp-types" in commands[0] and "qrcode" in commands[1]

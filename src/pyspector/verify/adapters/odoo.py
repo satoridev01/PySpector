@@ -701,8 +701,11 @@ class OdooAdapter(FrameworkAdapter):
         launch = launch_for(tree, addon)
         # each one alone, and one that does not install (a name that is no distribution) leaves the others: Odoo then
         # names the one it lacks
-        launch.install_commands = [["sh", "-c", "%s -m pip install --break-system-packages %s || echo 'not "
-                                    "installed: %s'" % (IMAGE_PYTHON, shlex.quote(p), p)] for p in packages]
+        # --ignore-installed: pip cannot uninstall a dependency the distribution installed (``Cannot uninstall
+        # typing_extensions 4.10.0, RECORD file not found``) and gave up on the whole install; the newer one goes to
+        # /usr/local, ahead on the interpreter's path, and the distribution's stays
+        launch.install_commands = [["sh", "-c", "%s -m pip install --break-system-packages --ignore-installed %s || "
+                                    "echo 'not installed: %s'" % (IMAGE_PYTHON, shlex.quote(p), p)] for p in packages]
         return AppModel(framework=self.name, project_root=str(root), app_dir=".", routes=routes,
                         launch=launch, health_path="/web/health",
                         databases=[DbInfo(kind="postgres", detail="the official Odoo image's database", external=True)],

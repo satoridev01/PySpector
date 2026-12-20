@@ -134,6 +134,8 @@ _INDEX_HICCUP = re.compile(
 
 
 _NOT_INSTALLED = re.compile(r"PackageNotFoundError: No package metadata was found for|No module named '[\w.]+\._?version'")
+#: The distribution a metadata lookup did not find.
+_MISSING_METADATA = re.compile(r"PackageNotFoundError: No package metadata was found for ([A-Za-z0-9][A-Za-z0-9._-]*)")
 _SECRET_NAME = re.compile(r"\b([A-Z][A-Z0-9_]{1,60}(?:SECRET|_KEY|TOKEN|SALT|PASSWORD)[A-Z0-9_]{0,30})\b")
 _SECRET_REFUSAL = re.compile(r"weak|insecure|default|not set|must be set|missing|required|KeyError|is empty|too short|"
                              r"no puede estar vacia|falta o usa el valor por defecto", re.I)
@@ -144,6 +146,19 @@ _FINAL_EXCEPTION = re.compile(r"^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?:Error|Exception)\
 _PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg")
 #: Settings a remedy never invents a value for (credentials of real services are not ours to make up).
 _NOT_OURS = re.compile(r"AWS|GITHUB|STRIPE|SLACK|TWILIO|SENDGRID|OPENAI|ANTHROPIC|GOOGLE|AZURE|GCP|API_KEY")
+
+
+def _dist_key(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _installs_what_is_missing(launch: LaunchSpec, text: str) -> bool:
+    """Is every distribution a metadata lookup did not find one ``launch`` installs itself (a dependency an Odoo
+    addon's manifest declares, ``external dependency is not met: mcp-types``)?  Then the project's own metadata is not
+    what is missing, and installing the project (whose ``pyproject.toml`` may configure tools only) does not help."""
+    missing = {_dist_key(m) for m in _MISSING_METADATA.findall(text)}
+    named = {_dist_key(t) for argv in launch.install_commands for t in re.split(r"[\s'\"]+", " ".join(argv)) if t}
+    return bool(missing) and missing <= named
 
 
 def _project_dir(launch: LaunchSpec, root: Optional[Path]) -> Optional[str]:
@@ -1470,7 +1485,7 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         new = replace(launch, system_packages=list(launch.system_packages) + [
             p for p in BUILD_TOOLS if p not in launch.system_packages])
         return new, "build-tools", "deps: a dependency compiles from source; installed %s" % ", ".join(BUILD_TOOLS)
-    if _NOT_INSTALLED.search(text):
+    if _NOT_INSTALLED.search(text) and not _installs_what_is_missing(launch, text):
         project = _project_dir(launch, root)
         command = ["env", "SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0", "pip", "install", "--no-deps",
                    "/app" if project in (None, ".") else "/app/" + str(project)]
