@@ -227,3 +227,29 @@ def test_deleting_a_record_is_no_file_deletion_and_deleting_a_path_still_is():
                 return ""
     """)) if d.rule_id == "PATH813"]
     assert [(d.source.name, "TRASH / name" in d.code) for d in found] == [("name", True)]
+
+
+def test_a_query_composed_with_odoos_sql_is_no_injection_and_a_formatted_one_still_is():
+    """Odoo's ``SQL`` passes its arguments as parameters (a nested ``SQL`` is composed, ``SQL.identifier`` quotes):
+    13 SQL injection findings of an online run's addon repositories executed such queries
+    (``self.env.cr.execute(SQL("... WHERE %s", SQL(" AND ").join(conditions)))``)."""
+    found = [d for d in scan(addon("""
+        from odoo import http
+        from odoo.http import request
+        from odoo.tools import SQL
+
+
+        class ExampleController(http.Controller):
+
+            @http.route('/example/report', type='http', auth='user')
+            def report(self, name=None, table=None, **kw):
+                conditions = [SQL("p.name = %s", name)]
+                request.env.cr.execute(SQL("SELECT id FROM res_partner p WHERE %s", SQL(" AND ").join(conditions)))
+                request.env.cr.execute(SQL("SELECT id FROM %s", SQL.identifier(table)))
+                request.env.cr.execute("SELECT id FROM res_partner WHERE name = '%s'" % name)
+                request.env.cr.execute(SQL(f"SELECT id FROM res_partner WHERE name = '{name}'"))
+                return ""
+    """)) if d.rule_id == "PY101"]
+    lines = sorted(d.code.strip() for d in found)
+    assert len(lines) == 2
+    assert "% name" in lines[0] and lines[1].startswith("request.env.cr.execute(SQL(f")

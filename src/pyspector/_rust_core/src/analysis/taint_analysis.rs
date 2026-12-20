@@ -1995,6 +1995,9 @@ fn check_sink_and_report(
         if sink.path_receiver && !receiver_is_path(call_node, cx) {
             continue;
         }
+        if sink.triggers_on == "sql_injectable" && argument_is_odoo_sql(call_node, sink, cx) {
+            continue;
+        }
         // an open redirect needs the target's scheme and host: a target built for one of the app's own endpoints, or
         // that starts with one of its paths, stays on the app's origin whatever the request adds (62% of run43-30d's
         // OPEN_REDIRECT001 findings of a day were redirect(url_for(...)) or redirect(f"/login/?next={...}"))
@@ -3206,6 +3209,51 @@ fn receiver_is_path(call: &AstNode, cx: &FlowCx) -> bool {
             })
         })
     })
+}
+
+/// Odoo's query builder, as a module's imports name it (`from odoo.tools import SQL`).
+const ODOO_SQL: [&str; 2] = ["odoo.tools.SQL", "odoo.tools.sql.SQL"];
+
+/// Is `node` a query composed with Odoo's `SQL`: `SQL("... WHERE id = %s", value)` with a literal template (its other
+/// arguments are passed as parameters, or composed when they are `SQL` themselves), `SQL.identifier(name)` (a quoted
+/// identifier), or `SQL(" AND ").join(parts)`? None of its arguments reaches the query as text.
+fn is_odoo_sql(node: &AstNode, imports: &HashMap<String, String>) -> bool {
+    if node.node_type != "Call" {
+        return false;
+    }
+    let func = match node.children.get("func").and_then(|v| v.get(0)) {
+        Some(f) => f,
+        None => return false,
+    };
+    if func.node_type == "Attribute"
+        && func.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) == Some("join")
+    {
+        return func.children.get("value").and_then(|v| v.get(0)).map_or(false, |v| is_odoo_sql(v, imports));
+    }
+    let full = match super::sem::astutil::dotted_name(func).and_then(|n| resolves_to(&n, imports)) {
+        Some(f) => f,
+        None => return false,
+    };
+    if ODOO_SQL.iter().any(|q| full == format!("{}.identifier", q)) {
+        return true;
+    }
+    ODOO_SQL.contains(&full.as_str())
+        && node.children.get("args").and_then(|a| a.first())
+            .map_or(false, |t| super::sem::astutil::const_str(t).is_some())
+}
+
+/// Is the argument a SQL sink executes (`cr.execute(query)`) a query composed with Odoo's `SQL` (see
+/// [`is_odoo_sql`])? 13 SQL injection findings of an online run's addon repositories were such queries.
+fn argument_is_odoo_sql(call: &AstNode, sink: &TaintSinkRule, cx: &FlowCx) -> bool {
+    let env = cx.env;
+    if env.file == u32::MAX {
+        return false;
+    }
+    let arg = match call.children.get("args").and_then(|a| a.get(sink.vulnerable_parameter_index)) {
+        Some(a) => a,
+        None => return false,
+    };
+    is_odoo_sql(arg, &env.sem.index(env.file as usize).facts().imports)
 }
 
 /// Whether `sink` may fire on `call` at all, beyond its name: a sink that needs a `.sudo()` receiver
