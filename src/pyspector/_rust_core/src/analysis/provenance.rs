@@ -436,20 +436,17 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         })
     }
 
+    /// The best chain a function one of `calls` can run returns (`sem::calls`).
     fn return_chain_for_calls(&self, calls: &[&AstNode], g: &GlobalTaintContext) -> Option<Chain> {
         let mut best: Option<Chain> = None;
         for c in calls {
-            let name = get_full_call_name(c);
-            if name.is_empty() {
-                continue;
+            let mut returned: Option<Chain> = None;
+            for callee in g.calls.targets(self.env.file, c) {
+                returned = best_of(returned, g.gprov.returns.get(callee).cloned());
             }
-            let suffix = format!("::{}", name);
-            let mut keys: Vec<&String> = g.gprov.returns.keys().filter(|k| k.ends_with(&suffix)).collect();
-            keys.sort();
-            if let Some(k) = keys.first() {
-                if let Some(ret) = g.gprov.returns.get(*k) {
-                    best = best_of(best, Some(ret.push(self.step(StepKind::CallArg, c, &format!("tainted value returned by `{}`", name)))));
-                }
+            if let Some(ret) = returned {
+                let name = get_full_call_name(c);
+                best = best_of(best, Some(ret.push(self.step(StepKind::CallArg, c, &format!("tainted value returned by `{}`", name)))));
             }
         }
         best

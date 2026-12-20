@@ -1,12 +1,24 @@
+use crate::analysis::sem::SemIndex;
 use crate::ast_parser::{AstNode, PythonFile};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-#[derive(Debug, Default)]
+/// A function the taint engine analyses.
+pub struct FuncEntry {
+    /// `<file>::<qualname>`, with `#<n>` appended to the n-th definition of a qualname its file repeats
+    /// (`if ...: def f(): ... else: def f(): ...`, a property and its setter).
+    pub id: String,
+    /// Index of its file in the scanned files (the `SemIndex` file index).
+    pub file: usize,
+    /// Index into the file's `FileIndex::funcs`.
+    pub func: usize,
+}
+
+#[derive(Default)]
 pub struct CallGraph<'a> {
-    /// Maps function ID (file::function_name) to its AST node
+    /// Maps function ID (see `FuncEntry::id`) to its AST node
     pub functions: HashMap<String, &'a AstNode>,
-    /// Maps function ID to set of functions it calls
-    pub graph: HashMap<String, HashSet<String>>,
+    /// Every function, by file then source position.
+    pub entries: Vec<FuncEntry>,
     /// Maps file path to file content for line extraction
     pub file_contents: HashMap<String, String>,
 }
@@ -56,142 +68,38 @@ fn is_test_file(file_path: &str) -> bool {
         || lower.contains("/pydoc_data/") || lower.contains("\\pydoc_data\\")
 }
 
-// Builds a call graph from all parsed Python files.
+/// The functions of the scanned files the taint engine analyses, each under its own id.
 ///
 /// `root` is the scan root: test/docs/example detection only looks at the path BELOW it, so a
 /// project cloned under e.g. `/work/testing/proj` or `runs/testuser__repo` keeps its taint findings.
-pub fn build_call_graph<'a>(py_files: &'a [PythonFile], root: &str) -> CallGraph<'a> {
-    let production_files: Vec<&PythonFile> = py_files
-        .iter()
-        .filter(|f| !is_test_file(crate::rules::below_root(&f.file_path, root)))
+/// Which functions a call runs is `analysis::sem::calls`' to say.
+pub fn build_call_graph<'a>(py_files: &'a [PythonFile], root: &str, sem: &SemIndex<'a>) -> CallGraph<'a> {
+    let production: Vec<usize> = (0..py_files.len())
+        .filter(|&i| !is_test_file(crate::rules::below_root(&py_files[i].file_path, root)))
         .collect();
 
     vprintln!("[*] Building call graph from {}/{} files (test files excluded from taint analysis)",
-             production_files.len(), py_files.len());
+             production.len(), py_files.len());
 
     let mut call_graph = CallGraph::default();
-    let mut all_funcs = HashMap::new();
-
-    // First pass: find all function definitions.
-    // Removed per-file and per-function println — 18k+ print syscalls dominated runtime.
-    for file in &production_files {
-        if let Some(ast) = &file.ast {
-            let mut funcs_in_file = Vec::new();
-            find_functions(ast, &mut funcs_in_file);
-
-            for func_node in funcs_in_file {
-                if let Some(func_name) = get_name_from_node(func_node) {
-                    let func_id = format!("{}::{}", file.file_path, func_name);
-                    all_funcs.insert(func_id, func_node);
-                }
+    for &i in &production {
+        let file = &py_files[i];
+        if file.ast.is_some() {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for (j, f) in sem.index(i).funcs.iter().enumerate() {
+                let n = seen.entry(f.qualname.as_str()).or_insert(0);
+                *n += 1;
+                let id = if *n == 1 {
+                    format!("{}::{}", file.file_path, f.qualname)
+                } else {
+                    format!("{}::{}#{}", file.file_path, f.qualname, n)
+                };
+                call_graph.functions.insert(id.clone(), f.node);
+                call_graph.entries.push(FuncEntry { id, file: i, func: j });
             }
         }
         call_graph.file_contents.insert(file.file_path.clone(), file.content.clone());
     }
-
-    call_graph.functions = all_funcs;
     vprintln!("[+] Found {} total functions", call_graph.functions.len());
-
-    // Build a name index: bare_function_name → [func_id, ...] for O(1) call resolution.
-    // Without this index, Pass 2 is O(functions × call_sites × functions) — O(n²).
-    // With the index it's O(functions × call_sites) — O(n).
-    let mut name_index: HashMap<String, Vec<String>> = HashMap::new();
-    for func_id in call_graph.functions.keys() {
-        // Extract bare name after "::" (may include class prefix like "ClassName.method")
-        if let Some(bare) = func_id.rsplit("::").next() {
-            name_index.entry(bare.to_string()).or_default().push(func_id.clone());
-            // Also index just the method suffix for "ClassName.method" → "method"
-            if let Some(method) = bare.rsplit('.').next() {
-                if method != bare {
-                    name_index.entry(method.to_string()).or_default().push(func_id.clone());
-                }
-            }
-        }
-    }
-
-    // Second pass: resolve call sites using the O(1) index.
-    for (func_id, func_node) in &call_graph.functions {
-        let mut calls = HashSet::new();
-        let mut call_sites = Vec::new();
-        find_call_sites(func_node, &mut call_sites);
-
-        for call_node in call_sites {
-            let callee_name = get_full_call_name(call_node);
-            if callee_name.is_empty() { continue; }
-
-            // Direct lookup: exact callee name
-            if let Some(targets) = name_index.get(&callee_name) {
-                calls.extend(targets.iter().cloned());
-            }
-            // Method suffix lookup: "obj.method" → "method"
-            if let Some(method) = callee_name.rsplit('.').next() {
-                if method != callee_name {
-                    if let Some(targets) = name_index.get(method) {
-                        calls.extend(targets.iter().cloned());
-                    }
-                }
-            }
-        }
-        call_graph.graph.insert(func_id.clone(), calls);
-    }
-
     call_graph
-}
-
-// --- Helper functions ---
-
-fn find_functions<'a>(node: &'a AstNode, functions: &mut Vec<&'a AstNode>) {
-    if node.node_type == "FunctionDef" || node.node_type == "AsyncFunctionDef" {
-        functions.push(node);
-    }
-    for child_list in node.children.values() {
-        for child in child_list {
-            find_functions(child, functions);
-        }
-    }
-}
-
-fn find_call_sites<'a>(node: &'a AstNode, sites: &mut Vec<&'a AstNode>) {
-    if node.node_type == "Call" {
-        sites.push(node);
-    }
-    for child_list in node.children.values() {
-        for child in child_list {
-            find_call_sites(child, sites);
-        }
-    }
-}
-
-fn get_name_from_node(node: &AstNode) -> Option<String> {
-    // For FunctionDef/AsyncFunctionDef nodes, the function name is in 'name' field
-    // For Name nodes, the identifier is in 'id' field
-    node.fields.get("name")
-        .or_else(|| node.fields.get("id"))
-        .and_then(|v| v.as_ref())
-        .and_then(|v| v.as_str().map(String::from))
-}
-
-fn get_full_call_name(call_node: &AstNode) -> String {
-    if let Some(func) = call_node.children.get("func").and_then(|v| v.get(0)) {
-        if func.node_type == "Name" {
-            return get_name_from_node(func).unwrap_or_default();
-        } else if func.node_type == "Attribute" {
-            let mut parts = Vec::new();
-            let mut current = func;
-            while current.node_type == "Attribute" {
-                if let Some(attr) = current.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
-                    parts.push(attr.to_string());
-                }
-                if let Some(next_node) = current.children.get("value").and_then(|v| v.get(0)) {
-                    current = next_node;
-                } else { break; }
-            }
-            if let Some(base) = get_name_from_node(current) {
-                parts.push(base);
-            }
-            parts.reverse();
-            return parts.join(".");
-        }
-    }
-    String::new()
 }

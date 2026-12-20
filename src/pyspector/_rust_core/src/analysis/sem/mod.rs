@@ -5,6 +5,7 @@
 //!
 //! * `spans`      - byte-accurate source text from AST positions
 //! * `astutil`    - small deterministic AST helpers
+//! * `calls`      - the project functions a call can run (the links the taint engine follows)
 //! * `index`      - lazy per-file function/class index (qualnames) and the project `SemIndex`
 //! * `trace`      - taint provenance chains (side map beside the taint state)
 //! * `sources`    - classification of taint sources into `SOURCE_KINDS`
@@ -16,6 +17,7 @@
 //! * `payload`    - rendering of `Issue.semantic_json`
 
 pub mod astutil;
+pub mod calls;
 pub mod flow;
 pub mod frameworks;
 pub mod index;

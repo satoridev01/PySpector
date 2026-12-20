@@ -23,7 +23,7 @@ mod ast_analysis;
 mod config_analysis;
 mod enrich;
 mod provenance;
-mod sem;
+pub(crate) mod sem;
 mod taint_analysis;
 
 pub struct AnalysisContext<'a> {
@@ -114,18 +114,19 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
 
     // Build the call graph and run taint analysis
     let t_callgraph = std::time::Instant::now();
-    let call_graph = call_graph_builder::build_call_graph(context.py_files, &context.root_path);
-    vprintln!("[*] Call graph build: {:.2}s", t_callgraph.elapsed().as_secs_f64());
-    // Lazily built descriptive index (functions, qualnames, framework/route facts). Used only to
-    // enrich findings; building it is deferred until the first finding needs it.
+    // Lazily built structural index (functions, qualnames, framework/route facts): it names the functions and
+    // resolves the calls the taint engine links, and describes findings.
     let sem = sem::SemIndex::new(context.py_files);
+    let call_graph = call_graph_builder::build_call_graph(context.py_files, &context.root_path, &sem);
+    let calls = sem::calls::CallResolver::build(&sem, &call_graph.entries, &context.root_path);
+    vprintln!("[*] Call graph build: {:.2}s", t_callgraph.elapsed().as_secs_f64());
     // Lines of the AST/pattern findings found so far: the taint pass observes (without influencing)
     // whether the calls on those lines receive tainted arguments.
     let mut probe_lines: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
     for i in &issues {
         probe_lines.entry(i.file_path.clone()).or_default().insert(i.line_number);
     }
-    let (taint_issues, probes) = taint_analysis::analyze_program_for_taint(&call_graph, &context.ruleset, &sem, &probe_lines);
+    let (taint_issues, probes) = taint_analysis::analyze_program_for_taint(&call_graph, &calls, &context.ruleset, &sem, &probe_lines);
     vprintln!("[+] Found {} issues from taint analysis", taint_issues.len());
     issues.extend(taint_issues);
     

@@ -146,7 +146,13 @@ pip install pyspector
 PySpector v0.1.5 represents a shift from partially-static pattern matching, to a full graph-based analysis engine:
 
 1. **AST Parsing:** Python source is converted into a structured JSON AST, for semantic analysis.
-2. **Call Graph Construction:** PySpector builds a project-wide map of function definitions, and call sites to enable cross-file analysis.
+2. **Call Graph Construction:** PySpector builds a project-wide map of function definitions, and call sites to enable cross-file analysis. Each call is linked only to the functions it can run:
+   - `f(...)`: the `f` its scope defines, or the one its module imports from the project (module aliases, star imports and re-exports included).
+   - A method: as the class of its receiver resolves it, together with the overrides in that class's subclasses. The receiver can be `self`, `super()`, a local or a class attribute bound to `C(...)`, or what a function of the project returns.
+   - On Odoo, a method of records: those of the model its receiver names (`env['model']`, also through `sudo()`, `browse(...)`, `search(...)`, ...). That means every class that extends the model, the models it inherits (`_inherit`), the models that inherit it under another name, and `base`.
+   - A builtin, a library call, or a method of an object whose class the code does not name links to nothing.
+
+   Two functions that only share a name never exchange taint, request data passed inline (`helper(request.args.get("x"))`) reaches the helper, and repeated scans of the same code give the same findings.
 3. **CFG Generation:** Each function is decomposed into a Control Flow Graph (CFG), allowing the engine to understand the order of operations and conditional Python logic.
 4. **Fixed-Point Taint Propagation:** Using a Worklist Algorithm, the engine propagates "taint" from defined **Sources** to **Sinks**, while respecting **Sanitizers** that clean the data along the way.
 
