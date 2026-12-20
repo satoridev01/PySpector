@@ -32,6 +32,9 @@ OUTCOMES = (
 
 #: The value a Socket.IO event carries in a data argument of its handler other than the one under test.
 SOCKETIO_FILLER = "pyspector"
+#: the path segments ``curl`` squashes out of a URL unless told not to (``--path-as-is``): a request whose path walks
+#: out of its route with ``../`` would reach another route
+DOT_SEGMENTS = (".", "..")
 
 #: Oracle kinds that can never be causal proof on their own.
 WEAK_ORACLE_KINDS = ("http-status", "status-code", "error-response", "response-time")
@@ -130,6 +133,8 @@ class RequestSpec:
             pairs = [(k, v) for k, vals in self.query.items() for v in vals]
             url += "?" + urlencode(pairs)
         parts = ["curl", "-sS", "-i", "-X", self.method]
+        if any(segment in DOT_SEGMENTS for segment in self.path.split("/")):
+            parts.append("--path-as-is")
         if self.follow_redirects:
             parts.append("-L")
         headers = dict(self.headers)

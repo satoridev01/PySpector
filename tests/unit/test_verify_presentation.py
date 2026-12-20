@@ -424,6 +424,42 @@ def test_a_published_command_names_target_host_and_callback_host_in_every_quotin
     assert _argv(bare)[-1] == "http://victim.example:8000/x"
 
 
+def test_a_request_whose_path_walks_out_of_its_route_reaches_the_route_with_curl():
+    """``curl`` squashes ``/../`` out of a URL unless told not to: ``GET /_next/../../etc/passwd`` must not become
+    ``GET /etc/passwd``.  The command is run with the real ``curl`` against a server that records the request line."""
+    import http.server
+    import shutil
+    import subprocess
+    import threading
+
+    if shutil.which("curl") is None:
+        pytest.skip("curl is not installed")
+    lines = []
+
+    class Recorder(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - the handler's own name
+            lines.append(self.requestline)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Recorder)
+    thread = threading.Thread(target=server.handle_request)
+    thread.start()
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+    try:
+        walked = RequestSpec(path="/_next/../../etc/passwd").curl(base)
+        done = subprocess.run(["bash", "-c", walked], capture_output=True, text=True, timeout=30)
+        thread.join(30)
+    finally:
+        server.server_close()
+    assert done.returncode == 0, done.stderr
+    assert lines == ["GET /_next/../../etc/passwd HTTP/1.1"]
+    assert "--path-as-is" not in RequestSpec(path="/_next/readme.txt").curl(base)
+
+
 def test_a_quote_in_a_comment_of_a_published_script_leaves_the_target_host_expanded():
     """The Odoo reproduction opens with ``# ... the database's administrator ...``: the apostrophe of a comment quotes
     nothing, so every URL after it still expands ``TARGET_HOST``."""
