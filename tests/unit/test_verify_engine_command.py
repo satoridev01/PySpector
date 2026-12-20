@@ -290,6 +290,24 @@ def test_a_finding_its_verifier_refuses_from_the_source_never_builds_or_starts_t
     assert result.reason == "no exploit plan could be built; the statement binds the request values"
 
 
+def test_a_finding_its_verifier_refuses_says_why_even_when_no_route_reaches_it(tmp_path, monkeypatch):
+    """No plan can exist for it whatever route reaches it: that is its reason, not that no route was found."""
+    root = write_project(tmp_path)
+    descriptor = make_descriptor("/run", line_of(SERVER_SOURCE, "VULNERABLE"), "pys1-" + "e" * 16)
+    real = engine_module.verifier_for(descriptor)
+
+    class Refusing(type(real)):
+        def static_refusal(self, d, project_root):
+            return "the pattern cannot backtrack catastrophically"
+
+    monkeypatch.setattr(engine_module, "verifier_for", lambda d: Refusing())
+    result = make_engine(root, {}).verify([descriptor])[descriptor.finding_id]
+    assert result.outcome == "skipped"
+    assert result.reason == "no exploit plan could be built; the pattern cannot backtrack catastrophically"
+    monkeypatch.setattr(engine_module, "verifier_for", lambda d: real)
+    assert make_engine(root, {}).verify([descriptor])[descriptor.finding_id].reason == "no-route"
+
+
 # --------------------------------------------------------------------------------------------
 # fresh canaries: a stale marker created before the run must not verify
 # --------------------------------------------------------------------------------------------
