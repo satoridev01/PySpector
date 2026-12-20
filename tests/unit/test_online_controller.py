@@ -1134,3 +1134,27 @@ def test_a_review_a_job_deferred_is_retried_later_in_the_pass_and_its_finding_fi
     assert summary.delivery["peer_review_retries"] == {"deferred": 1, "approved": 1, "reviewed": 0, "failed": 0,
                                                        "gave_up": 0, "obsolete": 0, "pending": 0}
     assert summary.delivery["satori"]["synced"] == 1 and summary.delivery["satori"]["pending"] == 0
+
+
+def test_a_housekeeping_call_that_hangs_never_lets_the_leases_expire(plain, monkeypatch):
+    """The image sweep hung on a busy Docker daemon in an online run (from the 600 s mark until past 1046 s, while
+    two Odoo sandboxes built and ran): the leases expired and both repositories started again over the attempts in
+    progress, whose work directories the new attempts replaced.  The leases have a heartbeat of their own."""
+    from pyspector.online import controller as module
+
+    release = threading.Event()
+    monkeypatch.setattr(module, "IMAGE_SWEEP_S", 0.0)
+    monkeypatch.setattr(module, "sweep_old_images", lambda *a, **k: release.wait(10.0) and [])
+    monkeypatch.setattr(module, "buildkit_cache_usage", lambda *a, **k: None)
+    repos = make_repos(plain, 1)
+    job = Job(delay=1.5)
+    c = controller(options(plain, repos, lease_ttl_s=0.3, concurrency=2, repo_attempts=3), job, governor=True,
+                   docker_probe=lambda: False)
+    c.poll_s = 0.05
+    try:
+        summary = c.run()
+    finally:
+        release.set()
+    assert len(job.calls) == 1 and job.max_running == 1
+    assert summary.metrics.repos_processed == 1
+    assert [r.status for r in queue_rows(plain).values()] == ["done"]

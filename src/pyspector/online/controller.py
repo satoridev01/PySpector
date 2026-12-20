@@ -774,6 +774,24 @@ class OnlineController:
         done = threading.Event()
 
         def heartbeat() -> None:
+            """Renew the leases of the repositories in progress, and nothing else: a Docker call of the housekeeping
+            that hangs on a busy daemon (an image sweep took over five minutes while two Odoo sandboxes built and ran)
+            let every lease expire, and another worker started the same repositories over theirs."""
+            interval = max(0.05, ttl / 3.0)
+            while not done.wait(interval):
+                for repo_id, job in list(self._active.items()):
+                    try:
+                        if not queue.heartbeat(repo_id, job.owner, ttl):
+                            self._lost.add(repo_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    run_dir.lock.heartbeat()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def housekeeping() -> None:
+            """Old images swept and the BuildKit cache measured, beside the leases' heartbeat."""
             interval = max(0.05, ttl / 3.0)
             next_sweep = self.clock() + IMAGE_SWEEP_S
             next_cache = self.clock()                # measured at the first beat, then as often as the sweep runs
@@ -796,16 +814,6 @@ class OnlineController:
                         with record_lock:
                             record["build_cache"] = dict(cache)
                         events.emit("online.docker_cache", **cache)
-                for repo_id, job in list(self._active.items()):
-                    try:
-                        if not queue.heartbeat(repo_id, job.owner, ttl):
-                            self._lost.add(repo_id)
-                    except Exception:  # noqa: BLE001
-                        pass
-                try:
-                    run_dir.lock.heartbeat()
-                except Exception:  # noqa: BLE001
-                    pass
 
         ai_workers, deterministic_workers = self.options.lanes(plan.concurrency)
         # The AI lane keeps its fixed workers; the deterministic lane is the pool the governor (or the dashboard's
@@ -945,6 +953,8 @@ class OnlineController:
 
         hb = threading.Thread(target=heartbeat, name="online-heartbeat", daemon=True)
         hb.start()
+        hk = threading.Thread(target=housekeeping, name="online-housekeeping", daemon=True)
+        hk.start()
         st = threading.Thread(target=status, name="online-status", daemon=True)
         st.start()
         deliveries = self._start_deliveries(run_dir, events, budget, drain_s, done)
@@ -986,6 +996,7 @@ class OnlineController:
                 while t.is_alive() and not self._hard_deadline_passed(budget, drain_s):
                     t.join(0.2)
             hb.join(timeout=2.0)
+            hk.join(timeout=2.0)
             st.join(timeout=2.0)
             if governor is not None:
                 governor.join(timeout=2.0)
