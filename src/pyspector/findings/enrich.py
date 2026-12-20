@@ -267,7 +267,10 @@ def _fallback_argument(call: str, sink_row: Optional[Tuple[str, Optional[int]]],
 # Section parsers (each degrades independently)
 # --------------------------------------------------------------------------------------------
 
-def _parse_source(sem: Dict[str, Any], file: str) -> Optional[SourceInfo]:
+def _parse_source(sem: Dict[str, Any], file: str, trace: Sequence[TraceStep] = ()) -> Optional[SourceInfo]:
+    """The finding's source.  The core gives its position without a file: it is the file of the trace's source step
+    at that position (a flow that starts in another file than its sink's, a route's parameter that reaches a model
+    method of another addon), else the finding's own."""
     src = sem.get("source")
     if not isinstance(src, dict):
         return None
@@ -277,9 +280,12 @@ def _parse_source(sem: Dict[str, Any], file: str) -> Optional[SourceInfo]:
         kind = "unknown"
     if expression is None and kind == "unknown":
         return None
+    line, col = _as_int(src.get("line")), _as_int(src.get("col"))
+    origin = next((step.location.file for step in trace if step.kind == "source" and step.location.line == line
+                   and (col is None or step.location.col == col)), None)
     return SourceInfo(
         expression=expression or "", kind=kind, name=_as_str(src.get("name")),
-        location=_location(file, src),
+        location=_location(origin or file, src),
     )
 
 
@@ -397,8 +403,8 @@ def _build(issue: Any, scan_root: Optional[str]) -> Tuple[FindingDescriptor, _id
     sem = parse_semantic(getattr(issue, "semantic_json", None)) or {}
 
     fn = _parse_function(sem)
-    source = _parse_source(sem, file_path)
     trace = _parse_trace(sem, file_path, root)
+    source = _parse_source(sem, file_path, trace)
     entry_ctx = _parse_entry(sem, file_path, fn)
     inputs, sem_encoding = _parse_inputs(sem, source)
 

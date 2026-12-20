@@ -75,6 +75,22 @@ def test_full_semantic_json_is_parsed():
     assert d.severity == "High" and d.cwe == "CWE-78" and d.line_number == 7
 
 
+def test_a_source_in_another_file_than_the_sink_has_the_file_of_the_traces_source_step():
+    """A route's parameter that reaches a method of another addon: the core gives the source's position without a
+    file, and the finding's own file (the sink's) is not the source's."""
+    sem = json.loads(json.dumps(SEMANTIC))
+    sem["source"] = {"expression": "model", "kind": "http-query", "name": "model",
+                     "line": 24, "col": 26, "end_line": 24, "end_col": 31}
+    sem["trace"] = [
+        {"kind": "source", "file": "/repo/routes/dataset.py", "line": 24, "col": 26, "function": "Routes.call_button",
+         "expression": "model"},
+        {"kind": "sink", "file": "/repo/app.py", "line": 7, "col": 4, "function": "ping", "expression": "os.system(...)"},
+    ]
+    d = enrich.descriptor_from_issue(sem_issue(sem), "/repo")
+    assert d.file_path == "app.py"
+    assert d.source.location.file == "routes/dataset.py" and d.source.location.line == 24
+
+
 def test_semantic_json_may_be_passed_as_dict_and_bytes():
     assert enrich.descriptor_from_issue(FakeIssue(semantic_json=SEMANTIC), "/repo").source.kind == "http-query"
     raw = json.dumps(SEMANTIC).encode()
