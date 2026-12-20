@@ -1092,6 +1092,7 @@ description = "Tainted path receiver for unlink() — attacker-controlled file d
 function_call = "unlink"
 vulnerable_receiver = true
 is_method = true
+path_receiver = true
 
 [[taint_sink]]
 id = "SK_SSRF_HTTPX001"

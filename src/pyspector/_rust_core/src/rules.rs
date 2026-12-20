@@ -197,6 +197,12 @@ pub struct TaintSinkRule {
     /// re.compile(...)`). The same method of anything else does not (an Odoo recordset's `search(domain)`).
     #[serde(default)]
     pub pattern_receiver: bool,
+    /// Only a method called on a filesystem path triggers the sink: a `pathlib` path built in the expression itself
+    /// (`Path(...)`, `base / name`, `p.joinpath(...)`, `p.with_suffix(...)`, `p.resolve()`, `p.parent`, ...), or a
+    /// name the function or its module binds to one, or a parameter annotated `Path`. The same method of anything
+    /// else does not (an Odoo record's `unlink()` deletes the record, not a file).
+    #[serde(default)]
+    pub path_receiver: bool,
 }
 
 fn default_triggers_on() -> String { "all".to_string() }

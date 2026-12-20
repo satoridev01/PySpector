@@ -1992,6 +1992,9 @@ fn check_sink_and_report(
         if sink.pattern_receiver && !receiver_is_compiled_pattern(call_node, cx) {
             continue;
         }
+        if sink.path_receiver && !receiver_is_path(call_node, cx) {
+            continue;
+        }
         // an open redirect needs the target's scheme and host: a target built for one of the app's own endpoints, or
         // that starts with one of its paths, stays on the app's origin whatever the request adds (62% of run43-30d's
         // OPEN_REDIRECT001 findings of a day were redirect(url_for(...)) or redirect(f"/login/?next={...}"))
@@ -3072,6 +3075,137 @@ fn receiver_is_compiled_pattern(call: &AstNode, cx: &FlowCx) -> bool {
         }
         _ => false,
     }
+}
+
+/// `pathlib`'s path classes, as a module's imports name them.
+const PATH_CLASSES: [&str; 6] = ["pathlib.Path", "pathlib.PurePath", "pathlib.PosixPath", "pathlib.WindowsPath",
+                                 "pathlib.PurePosixPath", "pathlib.PureWindowsPath"];
+/// The methods of a path that return a path.
+const PATH_METHODS: [&str; 8] = ["joinpath", "with_name", "with_suffix", "with_stem", "resolve", "absolute",
+                                 "expanduser", "relative_to"];
+
+fn resolves_to(name: &str, imports: &HashMap<String, String>) -> Option<String> {
+    let (head, tail) = match name.split_once('.') {
+        Some((h, t)) => (h, Some(t)),
+        None => (name, None),
+    };
+    let module = imports.get(head)?;
+    Some(match tail {
+        Some(t) => format!("{}.{}", module, t),
+        None => module.clone(),
+    })
+}
+
+/// Does `node` build a filesystem path: a `pathlib` class called, a `/` join (neither a string nor a record divides),
+/// a method of a path that returns one, or a path's `parent`?
+fn builds_path(node: &AstNode, imports: &HashMap<String, String>, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let child0 = |key: &str| node.children.get(key).and_then(|v| v.get(0));
+    match node.node_type.as_str() {
+        "BinOp" => child0("op").map_or(false, |op| op.node_type == "Div"),
+        "Call" => {
+            let func = match child0("func") {
+                Some(f) => f,
+                None => return false,
+            };
+            if let Some(name) = super::sem::astutil::dotted_name(func) {
+                if resolves_to(&name, imports).map_or(false, |full| PATH_CLASSES.contains(&full.as_str())) {
+                    return true;
+                }
+            }
+            func.node_type == "Attribute"
+                && func.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str())
+                    .map_or(false, |a| PATH_METHODS.contains(&a))
+                && func.children.get("value").and_then(|v| v.get(0)).map_or(false, |v| builds_path(v, imports, depth + 1))
+        }
+        "Attribute" => {
+            node.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) == Some("parent")
+                && child0("value").map_or(false, |v| builds_path(v, imports, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Does one of `body`'s statements (not those of nested definitions) bind the name `target` to a path (see
+/// [`builds_path`])?
+fn binds_path(body: &AstNode, target: &str, imports: &HashMap<String, String>) -> bool {
+    let mut found = false;
+    super::sem::astutil::walk(body, &mut |n| {
+        if found {
+            return false;
+        }
+        if matches!(n.node_type.as_str(), "Assign" | "AnnAssign") {
+            let value = n.children.get("value").and_then(|v| v.get(0));
+            if value.map_or(false, |v| builds_path(v, imports, 0)) {
+                let key = if n.node_type == "Assign" { "targets" } else { "target" };
+                if n.children.get(key).map_or(false, |ts| {
+                    ts.iter().any(|t| t.node_type == "Name"
+                        && t.fields.get("id").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) == Some(target))
+                }) {
+                    found = true;
+                }
+            }
+        }
+        std::ptr::eq(n, body) || !matches!(n.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef" | "Lambda")
+    });
+    found
+}
+
+/// Is the receiver of the method `call` a filesystem path (`TaintSinkRule::path_receiver`): built in the expression
+/// itself, a name the function or its module binds to one, or a parameter annotated with a `pathlib` class?
+fn receiver_is_path(call: &AstNode, cx: &FlowCx) -> bool {
+    let receiver = match call
+        .children
+        .get("func")
+        .and_then(|v| v.get(0))
+        .filter(|f| f.node_type == "Attribute")
+        .and_then(|f| f.children.get("value"))
+        .and_then(|v| v.get(0))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    let env = cx.env;
+    if env.file == u32::MAX {
+        return false;
+    }
+    let file = env.sem.index(env.file as usize);
+    let imports = &file.facts().imports;
+    if builds_path(receiver, imports, 0) {
+        return true;
+    }
+    let name = match receiver.node_type.as_str() {
+        "Name" => match receiver.fields.get("id").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
+            Some(n) => n,
+            None => return false,
+        },
+        _ => return false,
+    };
+    if let Some((_, func)) = file.func_by_ptr(env.func_ptr) {
+        if binds_path(func.node, name, imports) {
+            return true;
+        }
+        let annotated = super::sem::astutil::function_params(func.node).into_iter().any(|(n, arg)| {
+            n == name
+                && arg.children.get("annotation").and_then(|v| v.get(0))
+                    .and_then(super::sem::astutil::dotted_name)
+                    .and_then(|a| resolves_to(&a, imports))
+                    .map_or(false, |full| PATH_CLASSES.contains(&full.as_str()))
+        });
+        if annotated {
+            return true;
+        }
+    }
+    file.file.ast.as_ref().map_or(false, |module| {
+        module.children.get("body").map_or(false, |body| {
+            body.iter().any(|stmt| {
+                !matches!(stmt.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef")
+                    && binds_path(stmt, name, imports)
+            })
+        })
+    })
 }
 
 /// Whether `sink` may fire on `call` at all, beyond its name: a sink that needs a `.sudo()` receiver

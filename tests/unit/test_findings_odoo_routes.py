@@ -203,3 +203,27 @@ def test_a_compiled_pattern_of_the_module_the_class_or_the_function_is_still_a_s
                 return str((first, second, third))
     """)
     assert sorted(d.source.name for d in found) == ["code", "text", "token"]
+
+
+def test_deleting_a_record_is_no_file_deletion_and_deleting_a_path_still_is():
+    """An Odoo record's ``unlink()`` deletes the record: the 60 PATH813 ``unlink`` findings of the addon repositories
+    of an online run were all records (``property_id.unlink()``, ``chapter_id.verse_ids.unlink()``)."""
+    found = [d for d in scan(addon("""
+        from pathlib import Path
+
+        from odoo import http
+        from odoo.http import request
+
+        TRASH = Path("/srv/example/trash")
+
+
+        class ExampleController(http.Controller):
+
+            @http.route('/example/delete', type='http', auth='public')
+            def delete(self, property_id=None, name=None, **kw):
+                record = request.env['example.property'].sudo().browse(int(property_id))
+                record.unlink()
+                (TRASH / name).unlink()
+                return ""
+    """)) if d.rule_id == "PATH813"]
+    assert [(d.source.name, "TRASH / name" in d.code) for d in found] == [("name", True)]
