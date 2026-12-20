@@ -25,7 +25,7 @@
 use super::astutil::{child, children, dotted_name, fstr, function_params, walk};
 use super::frameworks::Target;
 use super::index::SemIndex;
-use crate::analysis::provenance::{is_operator_source_name, is_source_name};
+use crate::analysis::provenance::{is_operator_source_name, is_source_call};
 use crate::analysis::taint_analysis::{get_full_call_name, get_subscript_container, HTTP_CONTAINERS};
 use crate::ast_parser::AstNode;
 use crate::rules::RuleSet;
@@ -73,6 +73,9 @@ pub struct ReqView {
     /// (`request.args.get(...)`, `request.GET[...]`, ...): they keep their established behaviour and are
     /// not reads of this model, so what the model adds never starts at a rule-defined source.
     owned: HashSet<SpanKey>,
+    /// Parameter names of the function: a call on one is never an alias of what a source rule reads
+    /// (`provenance::is_source_call`).
+    pub params: HashSet<String>,
 }
 
 impl ReqView {
@@ -212,7 +215,8 @@ fn resolves_to_framework(imports: &std::collections::HashMap<String, String>, na
 
 /// Build the request view of `func` (the node analysed by the taint engine).
 pub fn build(sem: &SemIndex<'_>, file: u32, func: &AstNode, ruleset: &RuleSet) -> ReqCx {
-    let none = ReqCx::default();
+    let fn_params: HashSet<String> = function_params(func).iter().map(|(n, _)| n.to_string()).collect();
+    let none = ReqCx { view: ReqView { params: fn_params.clone(), ..ReqView::default() }, seeds: Vec::new() };
     if file == u32::MAX || !sem.any_framework_file() {
         return none;
     }
@@ -244,7 +248,7 @@ pub fn build(sem: &SemIndex<'_>, file: u32, func: &AstNode, ruleset: &RuleSet) -
         return none;
     }
     let entry = sem.entry_info(file_idx, fi);
-    let mut view = ReqView::default();
+    let mut view = ReqView { params: fn_params, ..ReqView::default() };
     let handler = entry.is_entry || entry.strong || entry.view_class;
     for (name, arg) in &params {
         if *name == "self" || *name == "cls" {
@@ -324,7 +328,7 @@ fn binds_name(func: &AstNode, name: &str) -> bool {
 /// Does the access chain starting at `node` (through calls, subscripts, attributes) end in something
 /// the taint rules already model as a source? Chains through an `await` are never rule-owned: the
 /// engine's rules see `x = await request.json()` as a plain name flow, not as a source call.
-fn chain_is_rule_source(node: &AstNode, ruleset: &RuleSet) -> bool {
+fn chain_is_rule_source(node: &AstNode, view: &ReqView, ruleset: &RuleSet) -> bool {
     let mut cur = node;
     let mut owned = false;
     loop {
@@ -332,7 +336,7 @@ fn chain_is_rule_source(node: &AstNode, ruleset: &RuleSet) -> bool {
             "Await" => return false,
             "Call" => {
                 let name = get_full_call_name(cur);
-                if is_source_name(&name, ruleset) && !is_operator_source_name(&name) {
+                if is_source_call(cur, view, ruleset) && !is_operator_source_name(&name) {
                     owned = true;
                 }
                 match child(cur, "func") {
@@ -386,7 +390,7 @@ fn rule_owned_attrs(view: &ReqView, func: &AstNode, ruleset: &RuleSet) -> HashSe
                 }
             }
         }
-        if matches!(n.node_type.as_str(), "Call" | "Subscript" | "Attribute") && !awaited.contains(&span_key(n)) && chain_is_rule_source(n, ruleset) {
+        if matches!(n.node_type.as_str(), "Call" | "Subscript" | "Attribute") && !awaited.contains(&span_key(n)) && chain_is_rule_source(n, view, ruleset) {
             // mark every read attribute along this chain
             let mut cur = n;
             loop {
@@ -435,7 +439,7 @@ mod tests {
         AstNode { node_type: "Attribute".into(), lineno: 1, col_offset: 0, end_lineno: 1, end_col_offset: 1, children, fields }
     }
     fn view(objects: &[&str]) -> ReqView {
-        ReqView { objects: objects.iter().map(|s| s.to_string()).collect(), self_url_args: false, owned: HashSet::new() }
+        ReqView { objects: objects.iter().map(|s| s.to_string()).collect(), self_url_args: false, owned: HashSet::new(), params: HashSet::new() }
     }
 
     #[test]

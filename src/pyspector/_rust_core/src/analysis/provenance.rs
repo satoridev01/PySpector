@@ -335,7 +335,7 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
             if self.env.rq.chain_has_read(c) {
                 continue;
             }
-            if (is_source_name(&name, ruleset) || is_file_deserializer_name(&name)) && !is_operator_source_name(&name) {
+            if (is_source_call(c, &self.env.rq, ruleset) || is_file_deserializer_name(&name)) && !is_operator_source_name(&name) {
                 best = best_of(best, Some(self.source_chain(c, "taint source")));
             }
         }
@@ -468,7 +468,7 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         match e.node_type.as_str() {
             "Call" => {
                 let name = get_full_call_name(e);
-                (is_source_name(&name, ruleset) && !is_operator_source_name(&name))
+                (is_source_call(e, &self.env.rq, ruleset) && !is_operator_source_name(&name))
                     || access_base(e).map_or(false, |b| self.env.request_names.contains(b) || b == "request")
             }
             "Subscript" | "Attribute" => access_base(e).map_or(false, |b| self.env.request_names.contains(b) || b == "request"),
@@ -710,17 +710,83 @@ pub fn merge_preds<'x>(preds: impl Iterator<Item = &'x ProvMap>) -> ProvMap {
     out
 }
 
-/// The engine's own predicate for "this call name is a taint source" (kept textually identical to
-/// the checks in `taint_analysis.rs` so that explanations agree with detection).
-pub fn is_source_name(call_name: &str, ruleset: &RuleSet) -> bool {
-    !call_name.is_empty()
-        && ruleset.taint_sources.iter().any(|s| {
-            if s.function_call.contains('.') {
-                call_name.contains(&s.function_call) || s.function_call.contains(call_name)
-            } else {
-                call_name == s.function_call
+/// The engine's own predicate for "this call is a taint source" (detection and explanations both use it, so they
+/// agree): its dotted name (`get_full_call_name`) names a rule's call or contains it (`request.args.get`,
+/// `request.httprequest.args.get`). A name that is only the end of a rule's (`args.get` of `request.args.get`,
+/// `environ.get` of `os.environ.get`, `get` of `request.get`) stands for an alias of what the rule reads (`args =
+/// request.args; args.get("x")`, `from os import environ`) and counts only where it can be one:
+///
+///   * not on a parameter of the function (`def tool(env, args): args.get("name")`): what a parameter holds is its
+///     callers' to say, through the arguments they pass;
+///   * on a call's result or a subscript (the dotted name then lost its receiver: `json.loads(record.field).get("k")`
+///     reads as `get`) only when that receiver reads the request or another source
+///     (`json.loads(request.httprequest.data).get("k")`, `request.get_json().get("k")`, `r.json().get("k")`).
+///
+/// Any other part of a rule's name is no alias: `request(...)` calls something named like the request object, it
+/// reads nothing off it.
+pub fn is_source_call(call: &AstNode, rq: &ReqView, ruleset: &RuleSet) -> bool {
+    let name = get_full_call_name(call);
+    if name.is_empty() {
+        return false;
+    }
+    let tail = format!(".{}", name);
+    let mut fragment = false;
+    for s in &ruleset.taint_sources {
+        if s.function_call.contains('.') {
+            if name.contains(&s.function_call) {
+                return true;
             }
-        })
+            fragment |= s.function_call.ends_with(&tail);
+        } else if name == s.function_call {
+            return true;
+        }
+    }
+    if !fragment {
+        return false;
+    }
+    // what the dotted name hangs off
+    let mut base = match child(call, "func") {
+        Some(f) => f,
+        None => return false,
+    };
+    while base.node_type == "Attribute" {
+        match child(base, "value") {
+            Some(v) => base = v,
+            None => return false,
+        }
+    }
+    if base.node_type == "Name" {
+        return fstr(base, "id").map_or(false, |id| !rq.params.contains(id));
+    }
+    reads_request_or_source(base, rq, ruleset)
+}
+
+/// Does `node` mention the request object (`request`, `req`, an alias or parameter that holds it) or call a source
+/// by its full name?
+fn reads_request_or_source(node: &AstNode, rq: &ReqView, ruleset: &RuleSet) -> bool {
+    let mut found = false;
+    super::sem::astutil::walk(node, &mut |n| {
+        if found {
+            return false;
+        }
+        match n.node_type.as_str() {
+            "Name" => {
+                if let Some(id) = fstr(n, "id") {
+                    found = matches!(id, "request" | "req" | "flask_request") || rq.plain_names().any(|o| o == id);
+                }
+            }
+            "Call" => {
+                let name = get_full_call_name(n);
+                found = !name.is_empty()
+                    && ruleset.taint_sources.iter().any(|s| {
+                        if s.function_call.contains('.') { name.contains(&s.function_call) } else { name == s.function_call }
+                    });
+            }
+            _ => {}
+        }
+        !found
+    });
+    found
 }
 
 /// `json.load(f)`, `yaml.load(f)`, ... : the engine treats the *contents* of files as attacker data

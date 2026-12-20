@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::enrich::ProbeMap;
-use super::provenance::{holds_odoo_domain, merge_preds, odoo_key, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
+use super::provenance::{holds_odoo_domain, is_source_call, merge_preds, odoo_key, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
 use super::sem::astutil::{const_str, fstr, function_params, subscript_key, walk};
 use super::sem::flow::shape_of;
 use super::sem::models;
@@ -976,16 +976,7 @@ fn analyze_function_taint(
                         // Check if return value is a sink with tainted argument
                         check_sink_and_report(value, &exit_state, ruleset, file_path, content, &mut issues, &cx);
 
-                        let call_name = get_full_call_name(value);
-                        let is_src = ruleset.taint_sources.iter().any(|s| {
-                            if s.function_call.contains('.') {
-                                call_name.contains(&s.function_call) ||
-                                s.function_call.contains(&call_name)
-                            } else {
-                                call_name == s.function_call
-                            }
-                        });
-                        if is_src { summary.returns_external_taint = true; }
+                        if is_source_call(value, &env.rq, ruleset) { summary.returns_external_taint = true; }
                     }
                     let names = extract_names(value, &env.rq);
                     for name in names {
@@ -1114,17 +1105,7 @@ fn transfer_function(
                             // e.g. msg = r.json()["key"] → r.json() is a taint source → msg tainted
                             if let Some(base_value) = value_node.children.get("value").and_then(|v| v.get(0)) {
                                 if base_value.node_type == "Call" {
-                                    let base_call_name = get_full_call_name(base_value);
-                                    let is_base_source = !base_call_name.is_empty() &&
-                                        ruleset.taint_sources.iter().any(|source| {
-                                            if source.function_call.contains('.') {
-                                                base_call_name.contains(&source.function_call) ||
-                                                source.function_call.contains(&base_call_name)
-                                            } else {
-                                                base_call_name == source.function_call
-                                            }
-                                        });
-                                    if is_base_source {
+                                    if is_source_call(base_value, rq, ruleset) {
                                         new_origins.insert(TaintOrigin::HttpRequest);
                                     }
                                 }
@@ -1140,14 +1121,7 @@ fn transfer_function(
                         let call_name = get_full_call_name(value_node);
                         
                         // 1. Check for Taint Source
-                        let is_source = !call_name.is_empty() && ruleset.taint_sources.iter().any(|source| {
-                            if source.function_call.contains('.') {
-                                call_name.contains(&source.function_call) ||
-                                source.function_call.contains(&call_name)
-                            } else {
-                                call_name == source.function_call
-                            }
-                        });
+                        let is_source = is_source_call(value_node, rq, ruleset);
                         
                         // Check for SystemGenerated sources — tempfile/uuid/secrets
                         // These are never attacker-controlled regardless of framework
@@ -1480,7 +1454,7 @@ fn transfer_function(
                                 // (the origin a bare `data = request.get_json()` gets: the operator's own
                                 // configuration stays OperatorConfig, `os.environ.get("X") or "default"`)
                                 if val.node_type == "Call" {
-                                    if let Some(origin) = source_call_origin(&get_full_call_name(val), ruleset) {
+                                    if let Some(origin) = source_call_origin(val, rq, ruleset) {
                                         bool_origins.insert(origin);
                                     }
                                 }
@@ -1815,16 +1789,7 @@ fn detect_taint<'n>(
                     let mut inline_calls: Vec<&AstNode> = Vec::new();
                     find_call_sites(arg, &mut inline_calls);
                     for inline_call in inline_calls {
-                        let inline_name = get_full_call_name(inline_call);
-                        let is_inline_source = ruleset.taint_sources.iter().any(|s| {
-                            if s.function_call.contains('.') {
-                                inline_name.contains(&s.function_call) ||
-                                s.function_call.contains(&inline_name)
-                            } else {
-                                inline_name == s.function_call
-                            }
-                        });
-                        if is_inline_source {
+                        if is_source_call(inline_call, rq, ruleset) {
                             found_taint = true;
                             hit = Some(SinkHit { arg: Some(arg), index: Some(sink.vulnerable_parameter_index), keyword: None, receiver: false, direct_names: false, inline: Some(inline_call) });
                             break;
@@ -1876,7 +1841,7 @@ fn detect_taint<'n>(
                     if !found_taint && sink.unpacked_mapping {
                         let mut inline_calls: Vec<&AstNode> = Vec::new();
                         find_call_sites(kw_value, &mut inline_calls);
-                        if let Some(inline_call) = inline_calls.into_iter().find(|c| matches!(source_call_origin(&get_full_call_name(c), ruleset), Some(TaintOrigin::HttpRequest))) {
+                        if let Some(inline_call) = inline_calls.into_iter().find(|c| matches!(source_call_origin(c, rq, ruleset), Some(TaintOrigin::HttpRequest))) {
                             found_taint = true;
                             hit = Some(SinkHit { arg: Some(kw_value), index: None, keyword: None, receiver: false, direct_names: true, inline: Some(inline_call) });
                         }
@@ -2109,7 +2074,7 @@ fn value_hit<'n>(value: &'n AstNode, state: &TaintState, ruleset: &RuleSet, rq: 
     find_call_sites(value, &mut calls);
     calls
         .into_iter()
-        .find(|call| source_call_origin(&get_full_call_name(call), ruleset).map_or(false, |o| o.is_attacker_controlled()))
+        .find(|call| source_call_origin(call, rq, ruleset).map_or(false, |o| o.is_attacker_controlled()))
         .map(|call| hit(Some(call)))
 }
 
@@ -2550,20 +2515,11 @@ pub(super) fn get_name_from_node(node: &AstNode) -> Option<String> {
 /// The taint origin of a call that is a taint source by the rule set (the same match an assignment's call uses): the
 /// operator's own configuration (`os.environ.get`, `os.getenv`) is `OperatorConfig`, any other source
 /// `HttpRequest`; `None` when the call is no source.
-fn source_call_origin(call_name: &str, ruleset: &RuleSet) -> Option<TaintOrigin> {
-    if call_name.is_empty() {
+fn source_call_origin(call: &AstNode, rq: &ReqView, ruleset: &RuleSet) -> Option<TaintOrigin> {
+    if !is_source_call(call, rq, ruleset) {
         return None;
     }
-    let is_source = ruleset.taint_sources.iter().any(|source| {
-        if source.function_call.contains('.') {
-            call_name.contains(&source.function_call) || source.function_call.contains(call_name)
-        } else {
-            call_name == source.function_call
-        }
-    });
-    if !is_source {
-        return None;
-    }
+    let call_name = get_full_call_name(call);
     const OPERATOR_CALL_SOURCES: &[&str] = &["os.environ.get", "os.getenv", "os.environ["];
     if OPERATOR_CALL_SOURCES.iter().any(|op| call_name.contains(op)) {
         Some(TaintOrigin::OperatorConfig)
