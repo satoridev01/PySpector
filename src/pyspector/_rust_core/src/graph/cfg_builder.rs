@@ -40,8 +40,8 @@ fn build_from_statements(
                 };
 
                 // Add edges from the current block to the branches
-                cfg.add_edge(current_block_id, if_body_block_id, EdgeType::Conditional(true));
-                cfg.add_edge(current_block_id, else_body_block_id, EdgeType::Conditional(false));
+                cfg.add_edge(current_block_id, if_body_block_id, EdgeType::Conditional);
+                cfg.add_edge(current_block_id, else_body_block_id, EdgeType::Conditional);
 
                 // Recursively build the CFG for the 'if' body
                 if let Some(if_body) = stmt.children.get("body") {

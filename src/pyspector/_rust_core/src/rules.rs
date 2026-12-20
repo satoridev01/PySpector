@@ -86,12 +86,6 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Returns true if the file should be excluded based on path patterns OR
-    /// file content (file_content_exclude checked against the full file text).
-    pub fn is_file_excluded(&self, file_path: &str, defaults: &Defaults) -> bool {
-        self.is_excluded(file_path, "", defaults)
-    }
-
     /// Full exclusion check: path patterns + optional file content regex.
     /// Pass file content when available for the most accurate result.
     ///
@@ -130,17 +124,12 @@ fn default_confidence() -> String { "Medium".to_string() }
 
 #[derive(Debug, Deserialize)]
 pub struct TaintSourceRule {
-    pub id: String,
-    pub description: String,
     pub function_call: String,
-    pub taint_target: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TaintSinkRule {
-    pub id: String,
     pub vulnerability_id: String,
-    pub description: String,
     pub function_call: String,
     /// Index of the positional argument that must be tainted to trigger this sink.
     /// Ignored when vulnerable_receiver = true.
@@ -209,8 +198,6 @@ fn default_triggers_on() -> String { "all".to_string() }
 
 #[derive(Debug, Deserialize)]
 pub struct TaintSanitizerRule {
-    pub id: String,
-    pub description: String,
     pub function_call: String,
     /// When set, the sanitizer does NOT clear taint but transforms its origin.
     /// e.g. transforms_to = "ShellSanitized" means shlex.quote() turns

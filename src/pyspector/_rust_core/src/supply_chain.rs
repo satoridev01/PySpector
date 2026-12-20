@@ -191,7 +191,6 @@ struct OsvRange {
 
 #[derive(Debug, Deserialize, Clone)]
 struct OsvEvent {
-    introduced: Option<String>,
     fixed: Option<String>,
 }
 
@@ -201,7 +200,6 @@ fn find_dependency_files(root: &str) -> Vec<String> {
     let mut files = Vec::new();
     let walker = WalkDir::new(root).max_depth(5);
     
-    let root_path = Path::new(root);
     for entry in walker.into_iter().filter_map(|e| e.ok()) {
         if entry.file_type().is_file() {
             if let Some(name) = entry.file_name().to_str() {

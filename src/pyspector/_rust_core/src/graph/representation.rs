@@ -6,7 +6,7 @@ pub type BlockId = usize;
 #[derive(Debug, Clone)]
 pub enum EdgeType {
     Unconditional,
-    Conditional(bool),
+    Conditional,
 }
 
 #[derive(Debug, Clone)]
@@ -54,12 +54,4 @@ impl ControlFlowGraph {
             to_block.predecessors.insert(from);
         }
     }
-}
-
-// CORRECTED: Definition for the global Call Graph now includes the 'graph' field
-#[derive(Debug, Default)]
-pub struct CallGraph<'a> {
-    pub graph: HashMap<String, HashSet<String>>,
-    pub functions: HashMap<String, &'a AstNode>,
-    pub file_contents: HashMap<String, String>,
 }

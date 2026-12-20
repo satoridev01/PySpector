@@ -1,6 +1,6 @@
 use crate::ast_parser::AstNode;
 use crate::issues::Issue;
-use crate::rules::{RuleSet, Rule, Defaults};
+use crate::rules::{RuleSet, Rule};
 
 // Main entry point for AST scanning
 pub fn scan_ast(ast: &AstNode, file_path: &str, content: &str, ruleset: &RuleSet) -> Vec<Issue> {

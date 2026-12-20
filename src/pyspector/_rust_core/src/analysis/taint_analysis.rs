@@ -68,7 +68,6 @@ pub enum TaintOrigin {
 
     // Legacy — kept for backward compatibility
     External,
-    Param(usize),
 }
 
 impl TaintOrigin {
@@ -143,8 +142,6 @@ pub(super) struct FunctionSummary {
     returns_external_taint: bool,
     /// True if the function returns a value tainted by the request-object model (`TaintOrigin::ReqInput`)
     returns_req_input: bool,
-    /// Set of parameter indices that flow to the return value
-    param_flows_to_return: HashSet<usize>,
 }
 
 /// Global context for inter-procedural analysis
@@ -284,7 +281,6 @@ pub fn analyze_program_for_taint(
         let t_iter = std::time::Instant::now();
         iterations += 1;
         let mut summaries_changed = false;
-        let mut current_pass_issues: Vec<Issue> = Vec::new();
 
         // Analyze functions IN PARALLEL using Rayon.
         // Each function reads global_ctx (immutable snapshot of this iteration's state)
@@ -999,8 +995,6 @@ fn analyze_function_taint(
                                     TaintOrigin::External | TaintOrigin::HttpRequest =>
                                         summary.returns_external_taint = true,
                                     TaintOrigin::ReqInput => summary.returns_req_input = true,
-                                    TaintOrigin::Param(idx) =>
-                                        { summary.param_flows_to_return.insert(*idx); }
                                     _ => {}
                                 }
                             }
@@ -1372,20 +1366,6 @@ fn transfer_function(
                                     }
                                     if summary.returns_req_input {
                                         new_origins.insert(TaintOrigin::ReqInput);
-                                    }
-                                    
-                                    // Check flow from arguments
-                                    if let Some(args) = value_node.children.get("args") {
-                                        for &param_idx in &summary.param_flows_to_return {
-                                            if let Some(arg) = args.get(param_idx) {
-                                                let arg_names = extract_names(arg, rq);
-                                                for name in arg_names {
-                                                    if let Some(origins) = state.get(&name) {
-                                                        new_origins.extend(origins.iter().cloned());
-                                                    }
-                                                }
-                                            }
-                                        }
                                     }
                                 } else {
                                     // Method receiver propagation ONLY:
