@@ -180,7 +180,8 @@ def _echo_err(message: str) -> None:
                    "when the AI exploit lanes are on.")
 @click.option("--parallel-no-ai", "parallel_no_ai", type=int, default=None,
               help="Workers of the deterministic lane (native plans and recipes only).  Default: the remaining "
-                   "slots of the resource plan.  With it, the concurrency is --parallel-ai + --parallel-no-ai.")
+                   "slots of the resource plan.  With it, the concurrency is --parallel-ai + --parallel-no-ai; 0 "
+                   "sends every repository through the AI lane.")
 @click.option("--peer-review/--no-peer-review", "peer_review", default=None,
               help="Opus peer review (claude CLI, no tools) of every verified finding: one adversarial, schema-bound "
                    "verdict per finding (publish fixed/unfixed, retry fix, hold, false positive), bound to the staged "

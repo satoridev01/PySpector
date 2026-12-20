@@ -1158,3 +1158,17 @@ def test_a_housekeeping_call_that_hangs_never_lets_the_leases_expire(plain, monk
     assert len(job.calls) == 1 and job.max_running == 1
     assert summary.metrics.repos_processed == 1
     assert [r.status for r in queue_rows(plain).values()] == ["done"]
+
+
+
+def test_without_deterministic_workers_every_repository_goes_through_the_ai_lane(plain):
+    """``--parallel-no-ai 0``: the user asked to analyze every repository with the AI engine; with a deterministic
+    worker, most repositories of an online run never reached the AI exploit lanes."""
+    repos = make_repos(plain, 4)
+    job = Job()
+    c = controller(options(plain, repos, concurrency=None, parallel_ai=2, parallel_no_ai=0,
+                           exploit_advisor=object()), job)
+    c.poll_s = 0.05
+    summary = c.run()
+    assert summary.metrics.repos_processed == 4
+    assert {ctx.lane for ctx in job.contexts} == {"ai"}

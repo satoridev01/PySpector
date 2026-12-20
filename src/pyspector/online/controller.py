@@ -981,8 +981,9 @@ class OnlineController:
                 enabled=lambda: not applied["manual"], report=report, stop=done, min_free_gib=float(opts.min_free_gb),
                 verification=verification, network_ceiling=float(opts.network_ceiling_mbps or 0.0), disk=disk_floor)
             governor.start()
+        # no deterministic worker when every repository goes through the AI lane (``--parallel-no-ai 0``)
         workers = [threading.Thread(target=worker, args=(i,), name="online-worker-%d" % i, daemon=True)
-                   for i in range(ai_workers + slots.size)]
+                   for i in range(ai_workers + (slots.size if deterministic_workers else 0))]
         for t in workers:
             t.start()
         try:

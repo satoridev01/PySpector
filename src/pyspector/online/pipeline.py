@@ -203,8 +203,12 @@ class OnlineOptions:
             raise OnlineOptionsError("--concurrency must be >= 1")
         for name, flag in (("parallel_ai", "--parallel-ai"), ("parallel_no_ai", "--parallel-no-ai")):
             value = getattr(self, name)
-            if value is not None and value < (0 if name == "parallel_ai" else 1):
-                raise OnlineOptionsError("%s must be >= %d" % (flag, 0 if name == "parallel_ai" else 1))
+            if value is not None and value < 0:
+                raise OnlineOptionsError("%s must be >= 0" % flag)
+        if self.parallel_no_ai == 0 and (not self.ai_wanted() or self.parallel_ai == 0):
+            # every repository in the AI lane needs AI-lane workers: without them no worker would be left
+            raise OnlineOptionsError("--parallel-no-ai 0 needs the AI exploit lanes and at least one --parallel-ai "
+                                     "worker")
         if (self.parallel_ai is not None or self.parallel_no_ai is not None) and self.concurrency is not None:
             raise OnlineOptionsError("--parallel-ai/--parallel-no-ai size the lanes; they conflict with --concurrency")
         if self.parallel_ai and self.ai_exploit is False:
@@ -383,6 +387,9 @@ class OnlineOptions:
         if not self.ai_wanted():
             return 0, max(1, concurrency)
         ai = 2 if self.parallel_ai is None else int(self.parallel_ai)
+        if self.parallel_no_ai == 0:
+            # asked explicitly: every repository goes through the AI lane
+            return max(1, ai), 0
         if self.parallel_no_ai is None:
             ai = min(ai, max(0, concurrency - 1))
         return ai, max(1, concurrency - ai)
