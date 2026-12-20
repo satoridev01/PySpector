@@ -355,3 +355,82 @@ def test_the_value_a_call_returns_is_the_called_function_s_every_time():
         sink = ("app/views.py", line_of(files, "app/views.py", "# caller sink"))
         for _ in range(4):
             assert (sink in sinks(scan(files))) is expected, module
+
+
+NORMALIZE = """
+    import os
+
+    from flask import Flask, request
+
+    app = Flask(__name__)
+
+
+    def normalize(value):
+        return value.strip().lower()
+
+
+    @app.route("/ping")
+    def ping():
+        host = normalize(request.args.get("host", "localhost"))
+        os.system("ping " + host)  # tainted caller sink
+        return "ok"
+
+
+    @app.route("/status")
+    def status():
+        host = normalize("localhost")
+        os.system("ping " + host)  # constant caller sink
+        return "ok"
+"""
+
+
+def test_a_function_returning_its_argument_returns_each_caller_its_own():
+    """A helper that returns what it is given taints only the callers that give it request data."""
+    files = {"app.py": NORMALIZE}
+    found = sinks(scan(files))
+    assert ("app.py", line_of(files, "app.py", "# tainted caller sink")) in found
+    assert ("app.py", line_of(files, "app.py", "# constant caller sink")) not in found
+
+
+SEARCH_OVERRIDE = """
+    from odoo import api, models
+
+
+    class Base(models.AbstractModel):
+        _inherit = 'base'
+
+        @api.model
+        def search(self, domain, offset=0, limit=None, order=None):
+            return super().search(domain, offset=offset, limit=limit, order=order)
+"""
+TICKETS = """
+    import os
+
+    from odoo import http
+    from odoo.http import request
+
+
+    class TicketCheck(http.Controller):
+        @http.route('/ticket/check/<string:token>', type='http', auth='public')
+        def check(self, token, **kw):
+            tickets = request.env['x.ticket'].sudo().search([('token', '=', token)])
+            return 'ok' if tickets else 'missing'
+
+
+    class ViewNames(http.Controller):
+        @http.route('/views/names', type='http', auth='user')
+        def names(self, **kw):
+            views = request.env['ir.ui.view'].sudo().search([('type', '=', 'qweb')])
+            os.system('index ' + str(views))  # other search sink
+            return 'ok'
+"""
+
+
+def test_an_override_returning_what_its_caller_passes_taints_no_other_caller():
+    """An override of ``search`` on ``base`` runs for every model's search: a route searching with request data does
+    not make another route's search of its own domain return request data."""
+    files = {"x_guard/__init__.py": "from . import models, controllers\n",
+             "x_guard/models/__init__.py": "from . import base\n", "x_guard/models/base.py": SEARCH_OVERRIDE,
+             "x_guard/controllers/__init__.py": "from . import main\n", "x_guard/controllers/main.py": TICKETS}
+    found = sinks(scan(files))
+    assert ("x_guard/controllers/main.py", line_of(files, "x_guard/controllers/main.py", "# other search sink")) not in found

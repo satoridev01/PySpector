@@ -377,7 +377,7 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
             }
         }
         // taint returned by a called function (summary)
-        if let Some(c) = self.return_chain_for_calls(&calls, g) {
+        if let Some(c) = self.return_chain_for_calls(&calls, state, ruleset, g) {
             best = best_of(best, Some(c));
         }
         // a read of the request object (`request.cookies.get("k")`, `await request.json()`): a candidate
@@ -436,13 +436,26 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         })
     }
 
-    /// The best chain a function one of `calls` can run returns (`sem::calls`).
-    fn return_chain_for_calls(&self, calls: &[&AstNode], g: &GlobalTaintContext) -> Option<Chain> {
+    /// The best chain to the value one of `calls` returns (`sem::calls`): the chain to what a function the call runs
+    /// returns of its own, or the call's own argument that function returns.
+    fn return_chain_for_calls(&self, calls: &[&AstNode], state: &TaintState, ruleset: &RuleSet, g: &GlobalTaintContext) -> Option<Chain> {
         let mut best: Option<Chain> = None;
         for c in calls {
             let mut returned: Option<Chain> = None;
+            let args = c.children.get("args").map(|a| a.as_slice()).unwrap_or(&[]);
             for callee in g.calls.targets(self.env.file, c) {
-                returned = best_of(returned, g.gprov.returns.get(callee).cloned());
+                let summary = match g.summaries.get(callee) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                if summary.returns_external_taint || summary.returns_req_input {
+                    returned = best_of(returned, g.gprov.returns.get(callee).cloned());
+                }
+                for (i, arg) in args.iter().enumerate().take(64) {
+                    if summary.returns_params & (1u64 << i) != 0 {
+                        returned = best_of(returned, self.explain_expr(arg, state, ruleset, g));
+                    }
+                }
             }
             if let Some(ret) = returned {
                 let name = get_full_call_name(c);

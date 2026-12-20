@@ -67,6 +67,11 @@ pub enum TaintOrigin {
     /// (`map_conditions`), so a domain passed on to the ORM's own search never taints the ORM itself.
     OdooDomain,
 
+    /// The value of a function's positional parameter `i` (numbered as its callers number their arguments), in the
+    /// analysis that computes the function's summary only (`analyze_function_taint`'s `summary_mode`): no sink takes
+    /// it, and a `return` that carries it makes a call's result carry the taint of that call's own argument `i`.
+    Param(u16),
+
     // Legacy — kept for backward compatibility
     External,
 }
@@ -143,13 +148,61 @@ fn callback_key(id: &str) -> String {
 /// If a variable is not in the map, it is untainted (safe).
 pub(super) type TaintState = HashMap<String, HashSet<TaintOrigin>>;
 
-/// Summary of a function's taint behavior
+/// Summary of a function's taint behavior, whoever calls it
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct FunctionSummary {
-    /// True if the function returns a tainted value from an external source
-    returns_external_taint: bool,
-    /// True if the function returns a value tainted by the request-object model (`TaintOrigin::ReqInput`)
-    returns_req_input: bool,
+    /// True if the function returns a value its own sources taint (not the arguments of its callers)
+    pub(super) returns_external_taint: bool,
+    /// True if the function returns a value the request-object model taints (`TaintOrigin::ReqInput`), its own reads
+    pub(super) returns_req_input: bool,
+    /// Bit `i`: the function returns a value derived from its positional argument `i` (`TaintOrigin::Param`), so a
+    /// call's result carries the taint of that call's own argument `i`
+    pub(super) returns_params: u64,
+}
+
+/// The most positional arguments whose flow to a `return` a summary records.
+const MAX_SUMMARY_PARAMS: usize = 64;
+
+/// The taint the result of `call` carries by the summaries of the functions it can run (`sem::calls`): their own
+/// returned taint, and the taint of the call's own arguments they return. `None` when the call runs no function of
+/// the project.
+pub(super) fn call_result_origins(
+    call: &AstNode,
+    state: &TaintState,
+    rq: &ReqView,
+    ruleset: &RuleSet,
+    global_ctx: &GlobalTaintContext,
+    file: u32,
+) -> Option<HashSet<TaintOrigin>> {
+    let mut resolved = false;
+    let mut out: HashSet<TaintOrigin> = HashSet::new();
+    let args = call.children.get("args").map(|a| a.as_slice()).unwrap_or(&[]);
+    for callee in global_ctx.calls.targets(file, call) {
+        resolved = true;
+        let summary = match global_ctx.summaries.get(callee) {
+            Some(s) => s,
+            None => continue,
+        };
+        if summary.returns_external_taint {
+            out.insert(TaintOrigin::External);
+        }
+        if summary.returns_req_input {
+            out.insert(TaintOrigin::ReqInput);
+        }
+        if summary.returns_params != 0 {
+            for (i, arg) in args.iter().enumerate().take(MAX_SUMMARY_PARAMS) {
+                if summary.returns_params & (1u64 << i) != 0 {
+                    for name in extract_names(arg, rq) {
+                        if let Some(o) = state.get(&name) {
+                            out.extend(o.iter().cloned());
+                        }
+                    }
+                    out.extend(inline_source_origins(arg, rq, ruleset));
+                }
+            }
+        }
+    }
+    if resolved { Some(out) } else { None }
 }
 
 /// Global context for inter-procedural analysis
@@ -291,10 +344,32 @@ pub fn analyze_program_for_taint(
              100.0 * taint_active_files.len() as f64 / call_graph.file_contents.len().max(1) as f64);
 
     let t_convergence = std::time::Instant::now();
+    // functions that call one whose summary changed in the previous round: what they compute from its result is stale
+    let mut dirty: HashSet<String> = HashSet::new();
     loop {
         let t_iter = std::time::Instant::now();
         iterations += 1;
         let mut summaries_changed = false;
+
+        // Each function's summary, whoever calls it (`summary_mode`): computed for every function in the first round,
+        // then again for those calling one whose summary changed.
+        let summary_results: Vec<(String, FunctionSummary, Option<Chain>)> = call_graph.functions
+            .par_iter()
+            .filter(|(func_id, _)| iterations == 1 || dirty.contains(func_id.as_str()))
+            .map(|(func_id, func_node)| {
+                let cfg_owned;
+                let cfg = match global_ctx.cfg_cache.get(func_id.as_str()) {
+                    Some(c) => c,
+                    None => { cfg_owned = build_cfg(func_node); &cfg_owned }
+                };
+                let file_path: &str = func_id.split("::").next().unwrap_or("");
+                let default_content = String::new();
+                let content = call_graph.file_contents.get(file_path).unwrap_or(&default_content);
+                let (summary, _, _, _, prov_out) =
+                    analyze_function_taint(&cfg, func_id, func_node, ruleset, file_path, content, &global_ctx, false, false, true);
+                (func_id.clone(), summary, prov_out.ret)
+            })
+            .collect();
 
         // Analyze functions IN PARALLEL using Rayon.
         // Each function reads global_ctx (immutable snapshot of this iteration's state)
@@ -340,7 +415,7 @@ pub fn analyze_program_for_taint(
                 .par_iter()
                 .filter(|(func_id, func_node)| {
                     if iterations == 1 { return true; }
-                    rule_trigger(func_id, func_node) || req_trigger(func_id, func_node)
+                    rule_trigger(func_id, func_node) || req_trigger(func_id, func_node) || dirty.contains(func_id.as_str())
                 })
                 .map(|(func_id, func_node)| {
                     let cfg_owned;
@@ -353,14 +428,28 @@ pub fn analyze_program_for_taint(
                     let content = call_graph.file_contents.get(file_path)
                         .unwrap_or(&default_content);
                     let (summary, call_sites, class_attrs, _issues, prov_out) =
-                        analyze_function_taint(&cfg, func_id, func_node, ruleset, file_path, content, &global_ctx, false, false);
-                    let req_only = iterations > 1 && !rule_trigger(func_id, func_node);
+                        analyze_function_taint(&cfg, func_id, func_node, ruleset, file_path, content, &global_ctx, false, false, false);
+                    let req_only = iterations > 1 && !rule_trigger(func_id, func_node) && !dirty.contains(func_id.as_str());
                     (func_id.clone(), summary, call_sites, class_attrs, prov_out, req_only)
                 })
                 .collect();
 
-        // Serial merge of parallel results into global_ctx
-        for (func_id, mut new_summary, mut new_call_sites, mut new_class_attrs, mut prov_out, req_only) in iter_results {
+        // Serial merge of parallel results into global_ctx: the summaries (and the chains explaining what a function
+        // returns of its own) of the summary runs, then the call sites and class attributes of the others
+        let mut changed_summaries: Vec<String> = Vec::new();
+        for (func_id, new_summary, ret) in summary_results {
+            global_ctx.gprov.merge(&func_id, FuncProvOut { ret, ..FuncProvOut::default() });
+            if global_ctx.summaries.get(&func_id) != Some(&new_summary) {
+                vprintln!("[*] Summary changed for {}", func_id);
+                global_ctx.summaries.insert(func_id.clone(), new_summary);
+                changed_summaries.push(func_id);
+                summaries_changed = true;
+            }
+        }
+        dirty = changed_summaries.iter().flat_map(|id| calls.callers_of(id)).map(|s| s.to_string()).collect();
+        for (func_id, _summary, mut new_call_sites, mut new_class_attrs, mut prov_out, req_only) in iter_results {
+            // what a function returns is its summary run's to explain
+            prov_out.ret = None;
             if req_only {
                 // explanations follow the same rule: only request-rooted chains may be offered
                 for (_, chains) in prov_out.call_sites.iter_mut() {
@@ -370,7 +459,6 @@ pub fn analyze_program_for_taint(
                         }
                     }
                 }
-                prov_out.ret = prov_out.ret.take().filter(|c| c.is_weak());
                 prov_out.class_attrs.retain(|_, c| c.is_weak());
             }
             // provenance is merged beside (never into) the taint sets; it cannot affect convergence
@@ -388,11 +476,6 @@ pub fn analyze_program_for_taint(
                     origins.retain(|o| *o == TaintOrigin::ReqInput);
                 }
                 new_class_attrs.retain(|_, origins| !origins.is_empty());
-                if let Some(old_summary) = global_ctx.summaries.get(&func_id) {
-                    let mut merged = old_summary.clone();
-                    merged.returns_req_input |= new_summary.returns_req_input;
-                    new_summary = merged;
-                }
             }
             for (callee, param_taints) in new_call_sites {
                 let entry = global_ctx.call_site_taints
@@ -413,13 +496,6 @@ pub fn analyze_program_for_taint(
                 let before_len = entry.len();
                 entry.extend(origins.iter().cloned());
                 if entry.len() > before_len { summaries_changed = true; }
-            }
-            if let Some(old_summary) = global_ctx.summaries.get(&func_id) {
-                if &new_summary != old_summary {
-                    vprintln!("[*] Summary changed for {}", func_id);
-                    global_ctx.summaries.insert(func_id.clone(), new_summary);
-                    summaries_changed = true;
-                }
             }
         }
 
@@ -499,7 +575,7 @@ pub fn analyze_program_for_taint(
                 let default_content = String::new();
                 let content = call_graph.file_contents.get(file_path).unwrap_or(&default_content);
                 let (_, _, _, issues, prov_out) = analyze_function_taint(
-                    &cfg, func_id, fn_node, ruleset, file_path, content, &global_ctx, true, *additive_only
+                    &cfg, func_id, fn_node, ruleset, file_path, content, &global_ctx, true, *additive_only, false
                 );
                 (issues, prov_out.probes)
             }))
@@ -519,7 +595,7 @@ pub fn analyze_program_for_taint(
                 let default_content = String::new();
                 let content = call_graph.file_contents.get(file_path).unwrap_or(&default_content);
                 let (_, _, _, issues, prov_out) = analyze_function_taint(
-                    &cfg, func_id, func_node, ruleset, file_path, content, &global_ctx, true, false
+                    &cfg, func_id, func_node, ruleset, file_path, content, &global_ctx, true, false, false
                 );
                 (issues, prov_out.probes)
             })
@@ -585,6 +661,7 @@ fn analyze_function_taint(
     global_ctx: &GlobalTaintContext,
     emit: bool,
     additive_only: bool,
+    summary_mode: bool,
 ) -> (FunctionSummary, HashMap<String, Vec<HashSet<TaintOrigin>>>, HashMap<(String, String), HashSet<TaintOrigin>>, Vec<Issue>, FuncProvOut) {
     let mut ctx = TaintContext::new();
     let mut env = FnEnv::new(global_ctx.sem, file_path, func_node, ruleset, emit, if emit { global_ctx.probe_lines.get(file_path) } else { None });
@@ -689,7 +766,18 @@ fn analyze_function_taint(
     // the calls that can run this function, and the tainted object that hands its conditions to this function as a
     // local callback (`domain.map_conditions(adapt_condition)`, see `map_conditions_callback`)
     let own_key = callback_key(func_id);
-    for key in [func_id, own_key.as_str()] {
+    if summary_mode {
+        // the summary is the function's, whoever calls it: its parameters hold the markers of their positions, and
+        // what its callers pass them is theirs to apply (`call_result_origins`)
+        for (idx, name) in params.iter().enumerate().skip(self_offset) {
+            let i = idx - self_offset;
+            if i < MAX_SUMMARY_PARAMS {
+                initial_state.entry(name.clone()).or_insert_with(HashSet::new).insert(TaintOrigin::Param(i as u16));
+            }
+        }
+    }
+    let seed_keys: &[&str] = if summary_mode { &[] } else { &[func_id, own_key.as_str()] };
+    for key in seed_keys.iter().copied() {
         let param_taints = match global_ctx.call_site_taints.get(key) {
             Some(t) => t,
             None => continue,
@@ -967,23 +1055,30 @@ fn analyze_function_taint(
         for stmt in &block.statements {
             if stmt.node_type == "Return" {
                 if let Some(value) = stmt.children.get("value").and_then(|v| v.get(0)) {
+                    let mut returned: Vec<TaintOrigin> = Vec::new();
                     if value.node_type == "Call" {
                         // Check if return value is a sink with tainted argument
                         check_sink_and_report(value, &exit_state, ruleset, file_path, content, &mut issues, &cx);
 
                         if is_source_call(value, &env.rq, ruleset) { summary.returns_external_taint = true; }
+                        // `return helper(x)`: what the functions the call runs return
+                        if let Some(o) = call_result_origins(value, &exit_state, &env.rq, ruleset, global_ctx, env.file) {
+                            returned.extend(o);
+                        }
                     }
                     let names = extract_names(value, &env.rq);
                     for name in names {
                         if let Some(origins) = exit_state.get(&name) {
-                            for origin in origins {
-                                match origin {
-                                    TaintOrigin::External | TaintOrigin::HttpRequest =>
-                                        summary.returns_external_taint = true,
-                                    TaintOrigin::ReqInput => summary.returns_req_input = true,
-                                    _ => {}
-                                }
-                            }
+                            returned.extend(origins.iter().cloned());
+                        }
+                    }
+                    for origin in &returned {
+                        match origin {
+                            TaintOrigin::External | TaintOrigin::HttpRequest =>
+                                summary.returns_external_taint = true,
+                            TaintOrigin::ReqInput => summary.returns_req_input = true,
+                            TaintOrigin::Param(i) => summary.returns_params |= 1u64 << *i,
+                            _ => {}
                         }
                     }
                     if summary.returns_external_taint || summary.returns_req_input {
@@ -1323,18 +1418,9 @@ fn transfer_function(
                                 // 3. Check for Inter-procedural Taint (Summaries) of the functions the call can run
                                 
                                 let mut new_origins = HashSet::new();
-                                let mut resolved = false;
-                                for callee in global_ctx.calls.targets(env.file, value_node) {
-                                    resolved = true;
-                                    if let Some(summary) = global_ctx.summaries.get(callee) {
-                                        if summary.returns_external_taint {
-                                            new_origins.insert(TaintOrigin::External);
-                                        }
-                                        if summary.returns_req_input {
-                                            new_origins.insert(TaintOrigin::ReqInput);
-                                        }
-                                    }
-                                }
+                                let summarised = call_result_origins(value_node, &state, rq, ruleset, global_ctx, env.file);
+                                let resolved = summarised.is_some();
+                                new_origins.extend(summarised.unwrap_or_default());
                                 if !resolved {
                                     // Method receiver propagation ONLY:
                                     // tainted_obj.method() → result is tainted.

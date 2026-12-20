@@ -152,7 +152,7 @@ PySpector v0.1.5 represents a shift from partially-static pattern matching, to a
    - On Odoo, a method of records: those of the model its receiver names (`env['model']`, also through `sudo()`, `browse(...)`, `search(...)`, ...). That means every class that extends the model, the models it inherits (`_inherit`), the models that inherit it under another name, and `base`.
    - A builtin, a library call, or a method of an object whose class the code does not name links to nothing.
 
-   Two functions that only share a name never exchange taint, request data passed inline (`helper(request.args.get("x"))`) reaches the helper, and repeated scans of the same code give the same findings.
+   Two functions that only share a name never exchange taint, request data passed inline (`helper(request.args.get("x"))`) reaches the helper, and repeated scans of the same code give the same findings. A function's summary says what it returns from its own sources and which of its arguments it returns, so a call's result carries the taint of that call's own arguments only: one caller passing request data to a helper (or to an override of the ORM's `search`) does not taint the helper's other callers.
 3. **CFG Generation:** Each function is decomposed into a Control Flow Graph (CFG), allowing the engine to understand the order of operations and conditional Python logic.
 4. **Fixed-Point Taint Propagation:** Using a Worklist Algorithm, the engine propagates "taint" from defined **Sources** to **Sinks**, while respecting **Sanitizers** that clean the data along the way.
 

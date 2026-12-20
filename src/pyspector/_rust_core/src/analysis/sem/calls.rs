@@ -74,6 +74,10 @@ pub struct CallResolver {
     by_func: HashMap<(usize, usize), u32>,
     /// Call span -> the functions it can run (sorted, never empty).
     targets: HashMap<Span4, Box<[u32]>>,
+    /// Function id -> its number.
+    numbers: HashMap<String, u32>,
+    /// Function number -> the functions with a call that can run it (sorted).
+    callers: Vec<Box<[u32]>>,
 }
 
 impl CallResolver {
@@ -86,6 +90,12 @@ impl CallResolver {
             .unwrap_or(&[])
             .iter()
             .map(move |i| self.ids[*i as usize].as_str())
+    }
+
+    /// The ids of the functions with a call that can run the function with id `id`, in a fixed order.
+    pub fn callers_of<'s>(&'s self, id: &str) -> impl Iterator<Item = &'s str> + 's {
+        let callers = self.numbers.get(id).map(|n| &self.callers[*n as usize][..]).unwrap_or(&[]);
+        callers.iter().map(move |i| self.ids[*i as usize].as_str())
     }
 
     /// The id of the function `def` defines in the file with `SemIndex` index `file`.
@@ -115,15 +125,29 @@ impl CallResolver {
             }
             project.rets = rets;
         }
-        let resolved: Vec<(Span4, Box<[u32]>)> = functions
+        let resolved: Vec<(u32, Span4, Box<[u32]>)> = functions
             .par_iter()
-            .flat_map_iter(|f| project.calls_of(f.file, f.func))
+            .enumerate()
+            .flat_map_iter(|(n, f)| project.calls_of(f.file, f.func).into_iter().map(move |(span, t)| (n as u32, span, t)))
             .collect();
         let mut targets = HashMap::with_capacity(resolved.len());
-        for (span, t) in resolved {
+        let mut callers: Vec<Vec<u32>> = vec![Vec::new(); ids.len()];
+        for (caller, span, t) in resolved {
+            for callee in t.iter() {
+                callers[*callee as usize].push(caller);
+            }
             targets.insert(span, t);
         }
-        CallResolver { ids, by_func, targets }
+        let callers = callers
+            .into_iter()
+            .map(|mut c| {
+                c.sort_unstable();
+                c.dedup();
+                c.into_boxed_slice()
+            })
+            .collect();
+        let numbers = ids.iter().enumerate().map(|(n, id)| (id.clone(), n as u32)).collect();
+        CallResolver { ids, by_func, targets, numbers, callers }
     }
 }
 
