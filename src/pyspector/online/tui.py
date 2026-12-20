@@ -712,7 +712,7 @@ def request_stop(state_dir: Path) -> None:
 def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool) -> Any:
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Horizontal, Vertical
+    from textual.containers import Horizontal
     from textual.widgets import DataTable, Footer, RichLog, Static
 
     class OnlineDashboard(App):

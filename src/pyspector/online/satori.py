@@ -286,12 +286,6 @@ class SatoriClient:
                     raise
         raise SatoriError("satori %s listing: no page %d" % (listing, page))     # unreachable
 
-    def delete_report(self, report_id: str) -> None:
-        done = self.run(["report", report_id, "delete"], timeout_s=60.0)
-        if done.returncode:
-            status, message = satori_error(done.stdout or "", done.stderr or "")
-            raise SatoriError("report delete failed: %s" % (message or "exit %d" % done.returncode), status)
-
 
 def repository_key(name: str) -> str:
     """``owner/repo`` as the queue and Satori spell it, compared case-insensitively (as GitHub compares names)."""

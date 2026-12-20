@@ -102,20 +102,5 @@ def host_problem(entry: str, *, allow_private: bool = False, loopback_with_port:
     return None
 
 
-def first_problem(entries: Iterable[str], check) -> Optional[str]:
-    for entry in entries:
-        problem = check(str(entry))
-        if problem:
-            return problem
-    return None
-
-
-def fallback_problem(value: str) -> Optional[str]:
-    """A redirect fallback must be a same-site absolute path."""
-    if not value.startswith("/") or value.startswith("//") or "\\" in value or re.search(r"[\x00-\x20\x7f]", value):
-        return "fallback %r is not a same-site path" % value
-    return None
-
-
 def problems(values: Iterable[str], check) -> List[str]:
     return [p for p in (check(str(v)) for v in values) if p]

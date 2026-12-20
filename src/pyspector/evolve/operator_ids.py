@@ -163,9 +163,6 @@ FIX_TRANSFORMATION_CLASSES: Dict[str, Tuple[str, ...]] = {
 
 DETECTION_CAPABILITIES: Tuple[str, ...] = ("source", "sink", "propagator", "sanitizer", "guard")
 
-#: Capabilities that have a representation in the Rust ruleset (``[[taint_source]]`` ...).
-COMPILABLE_CAPABILITIES: Tuple[str, ...] = ("source", "sink", "sanitizer")
-
 CALL_SHAPES: Tuple[str, ...] = ("function", "method")
 #: Taint origins a sanitizer may transform to (``None`` = fully clears taint).
 SANITIZER_ORIGINS: Tuple[str, ...] = ("ShellSanitized", "HtmlSanitized", "SqlSanitized")
@@ -354,15 +351,9 @@ DETECTION_CAPABILITY_SET: FrozenSet[str] = frozenset(DETECTION_CAPABILITIES)
 RECIPE_CLASS_SET: FrozenSet[str] = frozenset(RECIPE_CLASSES)
 PAYLOAD_FAMILY_SET: FrozenSet[str] = frozenset(EXPLOIT_PAYLOAD_FAMILIES)
 ORACLE_FAMILY_SET: FrozenSet[str] = frozenset(EXPLOIT_ORACLE_FAMILIES)
-ENTRY_SHAPE_SET: FrozenSet[str] = frozenset(ENTRY_SHAPES)
 FLOW_SHAPE_SET: FrozenSet[str] = frozenset(FLOW_SHAPE_NAMES)
 PRECONDITION_SET: FrozenSet[str] = frozenset(PRECONDITIONS)
 NEGATIVE_CONSTRAINT_SET: FrozenSet[str] = frozenset(NEGATIVE_CONSTRAINTS)
-
-
-def exploit_operator_category(operator: str) -> str:
-    """Category of an exploit operator (``KeyError`` for a name outside the allowlist)."""
-    return EXPLOIT_OPERATOR_CATEGORIES[operator]
 
 
 def is_exploit_operator(name: object) -> bool:

@@ -558,10 +558,6 @@ class RecipeBook:
     def stats(self) -> Dict[str, stats_mod.RecipeStats]:
         return stats_mod.aggregate(self.store.events)
 
-    def detection_fragment(self) -> "DetectionFragment":
-        return compile_detection_fragment(self.corpus, include_candidates=self.include_candidates)
-
-
 # --------------------------------------------------------------------------------------------
 # Detection recipes -> ruleset fragment
 # --------------------------------------------------------------------------------------------

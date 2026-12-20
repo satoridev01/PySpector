@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 from urllib.parse import urlsplit
 
 from pyspector.verify.families.base import (

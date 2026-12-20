@@ -104,10 +104,6 @@ class CatalogEntry:
     verifier: Optional[str] = None
     reason: str = ""
 
-    @property
-    def is_causal(self) -> bool:
-        return self.classification == "causal"
-
 
 class FindingClassification(NamedTuple):
     """Finding-level result of :func:`finding_classification`."""

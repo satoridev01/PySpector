@@ -17,13 +17,12 @@ import os
 import shutil
 import socket
 import subprocess
-import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from pyspector.online.github import get_token
-from pyspector.online.resources import GIB, detect_host, DockerLimits, parse_memory
+from pyspector.online.resources import GIB, detect_host, parse_memory
 from pyspector.verify.sandbox.image import python_base_image
 from pyspector.online.state import LOCK_NAME, lock_is_held
 

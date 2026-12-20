@@ -140,10 +140,6 @@ class RequestRecipe:
     recipe_ids: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
-    @property
-    def is_native(self) -> bool:
-        return not self.operators
-
 
 @dataclass
 class OperatorContext:

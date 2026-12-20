@@ -61,7 +61,6 @@ class StatsCollector:
         self._rule_detection: Dict[str, str] = {}
 
         # Issue counters
-        self.pre_filter_count:    int = 0   # raw from Rust (post dedup)
         self.severity_filtered:   int = 0   # dropped by --severity threshold
         self.baseline_ignored:    int = 0   # dropped by baseline file
         self.final_issues: List[Any] = []
@@ -140,7 +139,6 @@ class StatsCollector:
             pass
 
     def record_raw_issues(self, raw_issues: List[Any]) -> None:
-        self.pre_filter_count = len(raw_issues)
         for issue in raw_issues:
             method = self._rule_detection.get(issue.rule_id, "regex")
             if method == "ast":

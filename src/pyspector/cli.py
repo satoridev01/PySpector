@@ -9,7 +9,7 @@ import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Dict, Any, List, cast
+from typing import Optional, Dict, Any, List
 
 from .ast_cache import IncrementalAstCache, get_cache, private_cache
 from ._ast_encode import AstEncoder  # noqa: F401  (tests import it from here)

@@ -359,7 +359,6 @@ class ImportAllowlist(FixOperator):
         params = validate_params(self.id, params)
         info = match.info
         parsed: cstutil.ParsedSource = info["parsed"]
-        call: cst.Call = info["call"]
         kind: Kind = info["kind"]
         target: cst.BaseExpression = info["target"]
         attackers: List[cst.BaseExpression] = info["attackers"]

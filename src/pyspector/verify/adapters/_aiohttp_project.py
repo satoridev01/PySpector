@@ -165,7 +165,6 @@ class ModuleScan:
     run_apps: List[Tuple[str, ast.Call]] = field(default_factory=list)
     web_star: bool = False
     processed: bool = False
-    has_aio_import: bool = False
 
 
 @dataclass
@@ -232,7 +231,6 @@ class EntryCandidate:
     app_key: Optional[ObjKey]
     origin: str                         # object | factory | factory-call | capture
     score: float = 0.0
-    factory_mod: Optional[ModuleScan] = None
     factory_func: Optional[C.FuncInfo] = None
     run_app: bool = False
 
@@ -373,12 +371,8 @@ class AiohttpProject:
     # -- phase 1: symbols ----------------------------------------------------------------------
     def _scan_symbols(self, mod: ModuleScan) -> None:
         for node in ast.walk(mod.tree):
-            if isinstance(node, ast.Import):
-                if any(a.name.split(".")[0] == "aiohttp" for a in node.names):
-                    mod.has_aio_import = True
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module \
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module \
                     and node.module.split(".")[0] == "aiohttp":
-                mod.has_aio_import = True
                 if node.module in _WEB_MODULES and any(a.name == "*" for a in node.names):
                     mod.web_star = True
         for fi in C.iter_functions(mod.tree):
@@ -1904,7 +1898,7 @@ class AiohttpProject:
                         keys = self.returned_apps(tmod, data)
                         if keys or FACTORY_NAME.match(data.name):
                             cands.append(EntryCandidate(mod, name, False, keys[0] if keys else None, "factory-call",
-                                                        factory_mod=tmod, factory_func=data))
+                                                        factory_func=data))
             if any(scope == "" for scope, _call in mod.run_apps):
                 keys = [k for k in self._module_apps(mod)]
                 cands.append(EntryCandidate(mod, "", False, keys[0] if keys else None, "capture", run_app=True))

@@ -700,7 +700,6 @@ def corroboration_notes(ctx: EvalContext) -> List[str]:
     except ImportError:  # pragma: no cover
         return []
     sink = ctx.plan.sink
-    names = ("os.system", "subprocess.Popen", "os.posix_spawn", "os.exec")
     hits = corroboration(ctx.events, sink, names=None, after_ts=ctx.request_ts)
     return ["corroborating audit events: %d" % len(hits)] if hits else []
 

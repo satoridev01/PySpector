@@ -443,10 +443,8 @@ class ScanOutcome:
     issues: List[Any] = field(default_factory=list)
     raw_issues: int = 0
     files: int = 0
-    skipped_files: int = 0
     parse_errors: int = 0
     baseline_ignored: int = 0
-    detection_entries: int = 0
     duration_s: float = 0.0
 
 
@@ -494,7 +492,7 @@ def scan_repository(root: Union[str, Path], *, severity: str = "LOW", ai_scan: b
     scan_path = Path(root)
     config = load_config(config_path)
     rules_toml = get_default_rules(ai_scan)
-    rules_toml, fragment = apply_detection_recipes(rules_toml, use_recipes, corpus_dir)
+    rules_toml, _fragment = apply_detection_recipes(rules_toml, use_recipes, corpus_dir)
     if trusted_tree:
         # ``get_cache`` is a process-wide singleton rooted at the FIRST scanned path; a controller scans many
         # repositories (and deletes each checkout), so every scan gets its own cache rooted in its own checkout.
@@ -521,10 +519,8 @@ def scan_repository(root: Union[str, Path], *, severity: str = "LOW", ai_scan: b
     minimum = severity_map[severity.upper()]
     passed = [i for i in raw if severity_map[str(i.severity).split(".")[-1].upper()] >= minimum]
     final = [i for i in passed if i.get_fingerprint() not in ignored]
-    return ScanOutcome(issues=final, raw_issues=len(raw), files=len(files), skipped_files=int(meta.get("skipped", 0)),
-                       parse_errors=int(meta.get("errors", 0)), baseline_ignored=len(passed) - len(final),
-                       detection_entries=len(getattr(fragment, "entries", []) or []) if fragment else 0,
-                       duration_s=time.monotonic() - started)
+    return ScanOutcome(issues=final, raw_issues=len(raw), files=len(files), parse_errors=int(meta.get("errors", 0)),
+                       baseline_ignored=len(passed) - len(final), duration_s=time.monotonic() - started)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1270,7 +1266,7 @@ def _budget_decisions(pr: Any) -> Dict[str, int]:
     return {k: n for k, n in sorted(counts.items()) if n}
 
 
-def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_started_offset: float = 0.0) -> None:
+def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float) -> None:
     """Fill the counters/histograms/timings of ``result`` from a :class:`~pyspector.verify.pipeline.PipelineResult`.
 
     ``time_to_proof_s`` per verified finding = clone+scan time + sandbox set-up share + the exploit time of the

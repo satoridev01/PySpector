@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -49,7 +48,6 @@ from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import LaunchSpec
 
-HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 _SHORTCUTS = {"get": "GET", "post": "POST", "put": "PUT", "delete": "DELETE", "patch": "PATCH"}
 _ROUTE_ATTRS = {"route"} | set(_SHORTCUTS)
 _CALL_EVENT_ATTRS = frozenset({"register_blueprint", "add_url_rule", "route", "before_request",
@@ -138,7 +136,6 @@ class ModuleScan:
     flask_subclasses: Set[str] = field(default_factory=set)
     flask_star: bool = False                                             # ``from flask import *``
     processed: bool = False
-    has_flask_import: bool = False
 
 
 def _scope_chain(scope: str) -> List[str]:
@@ -181,7 +178,6 @@ class RawRoute:
     class_name: Optional[str] = None
     class_decorators: List[str] = field(default_factory=list)
     via: str = "decorator"              # decorator | add_url_rule | as_view | call
-    unresolved_rule: bool = False
 
 
 @dataclass
@@ -283,11 +279,7 @@ class FlaskProject:
 
     def _scan_symbols(self, mod: ModuleScan) -> None:
         for node in ast.walk(mod.tree):
-            if isinstance(node, ast.Import):
-                if any(a.name.split(".")[0] == "flask" for a in node.names):
-                    mod.has_flask_import = True
-            elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "flask" and node.level == 0:
-                mod.has_flask_import = True
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "flask" and node.level == 0:
                 if any(a.name == "*" for a in node.names):
                     mod.flask_star = True
         for fi in C.iter_functions(mod.tree):
@@ -1332,7 +1324,7 @@ class FlaskProject:
                 for tmod, kind, data in self.resolve_symbols(mod, "", callee):
                     if kind == "func" and (self._factory_app(tmod, data) is not None or FACTORY_NAME.match(data.name)):
                         cands.append(EntryCandidate(mod, name, False, self._factory_app(tmod, data), "factory-call",
-                                                    factory_mod=tmod, factory_func=data))
+                                                    factory_func=data))
         for c in cands:
             c.score = self._score_entry(c, targets)
         cands.sort(key=lambda c: (-c.score, c.module.rel, c.attr))
@@ -1382,7 +1374,6 @@ class EntryCandidate:
     app_key: Optional[ObjKey]
     origin: str                                   # object | factory | factory-call
     score: float = 0.0
-    factory_mod: Optional[ModuleScan] = None
     factory_func: Optional[C.FuncInfo] = None
 
 

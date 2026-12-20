@@ -108,7 +108,6 @@ def expected_layout(text: str, token: str, width: int) -> Optional[str]:
         pad = width - len(name)
         if left == pad // 2 and right == pad - pad // 2:
             return name
-    return None
 
 
 # --------------------------------------------------------------------------------------------

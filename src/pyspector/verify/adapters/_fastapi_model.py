@@ -32,8 +32,6 @@ OTHER_FRAMEWORKS = ("flask", "django", "aiohttp", "tornado", "bottle", "sanic", 
 APP_SYMBOLS = {"FastAPI": "fastapi", "Starlette": "starlette"}
 #: Router classes (``APIRouter`` from fastapi, ``Router`` from starlette).
 ROUTER_SYMBOLS = {"APIRouter": "fastapi", "Router": "starlette"}
-#: Starlette/FastAPI route-table entry classes.
-ROUTE_SYMBOLS = ("Route", "APIRoute", "Mount")
 #: Parameter markers used in handler signatures.
 PARAM_MARKERS = ("Query", "Path", "Header", "Cookie", "Body", "Form", "File", "Depends", "Security")
 #: Security scheme classes: a dependency on an instance of one of them is an authentication requirement.
@@ -124,7 +122,6 @@ class ModuleScan:
     subclasses: Dict[str, str] = field(default_factory=dict)             # local class -> framework symbol
     star: Set[str] = field(default_factory=set)                          # names from ``from fastapi import *``
     processed: bool = False
-    has_import: bool = False
 
 
 @dataclass
@@ -170,7 +167,6 @@ class EntryCandidate:
     app_key: Optional[ObjKey]
     origin: str                         # object | factory | factory-call
     score: float = 0.0
-    factory_mod: Optional[ModuleScan] = None
     factory_func: Optional[C.FuncInfo] = None
     explicit: bool = False              # named by a project-native start command / uvicorn.run call
 

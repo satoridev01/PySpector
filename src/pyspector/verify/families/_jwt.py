@@ -58,17 +58,6 @@ def forge(claims: Dict[str, Any], *, key: Optional[bytes] = None, algorithm: str
     return signing_input + "." + _b64url(signature)
 
 
-def decode_unverified(token: str) -> Optional[Dict[str, Any]]:
-    """The claims of ``token`` without any check (what an app that skips verification reads)."""
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        value = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
-    except (IndexError, ValueError, UnicodeError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
 def claims_read(source: str, names: Iterable[str] = ()) -> List[str]:
     """Claim names ``source`` reads from the variables ``names`` (the decoded payload's), else from any mapping read
     of the snippet, in order of appearance."""

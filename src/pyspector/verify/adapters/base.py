@@ -33,16 +33,8 @@ from pyspector.verify.sandbox.base import LaunchSpec
 if TYPE_CHECKING:  # pragma: no cover
     from pyspector.verify.models import ExploitPlan
 
-#: Request-body kinds a route can declare.
-BODY_KINDS = ("json", "form", "multipart", "raw", "none")
-#: Database kinds understood by the engine (``external`` ones yield ``needs-external-database``).
-DB_KINDS = ("sqlite", "postgres", "mysql", "mongo", "other", "none")
 #: Strategy names accepted by :meth:`FrameworkAdapter.build_request` (``socketio``: the event of a Socket.IO route).
 VARIANTS = ("query", "form", "json", "path", "header", "cookie", "multipart", "body", "socketio")
-
-
-class AdapterError(Exception):
-    """An adapter could not do what was asked (bad project, unsupported construct)."""
 
 
 @dataclass

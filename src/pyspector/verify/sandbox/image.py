@@ -142,7 +142,6 @@ class ImageInfo:
     content_hash: str
     base_image: str
     cached: bool
-    build_s: float = 0.0
 
 
 def runtime_base_image(launch: LaunchSpec) -> str:
@@ -602,12 +601,11 @@ def ensure_project_image(
         if image_exists(cli, tag, cancelled):
             events.emit("sandbox.image.cached", tag=tag)
             return ImageInfo(note_work_image(tag), digest, base, True)
-        started = time.monotonic()
         with events.phase("sandbox.image.build", tag=tag, base=base):
             build_image(cli, tag, context_dir,
                         label_args("verify-image", run_id, {"pyspector.hash": digest}),
                         limits.build_timeout_s, markers, events=events, kind="project", cancelled=cancelled)
-        return ImageInfo(note_work_image(tag), digest, base, False, time.monotonic() - started)
+        return ImageInfo(note_work_image(tag), digest, base, False)
 
 
 def oracle_sources() -> Dict[str, bytes]:
@@ -648,12 +646,10 @@ def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, wor
         for name, data in sources.items():
             (ctx / "oracle" / name).write_bytes(data)
         (ctx / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-        started = time.monotonic()
         with events.phase("sandbox.oracle_image.build", tag=tag):
             build_image(cli, tag, ctx, label_args("oracle-image", run_id, {"pyspector.hash": digest}),
                         limits.build_timeout_s, events=events, kind="oracle", cancelled=cancelled)
-        return ImageInfo(note_work_image(tag), digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False,
-                         time.monotonic() - started)
+        return ImageInfo(note_work_image(tag), digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False)
 
 
 def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: str, limits: ResourceLimits,

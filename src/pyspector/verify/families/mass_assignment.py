@@ -42,7 +42,7 @@ import dataclasses
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import EvalContext, EvalOutcome, FamilyVerifier, PlanContext, new_plan

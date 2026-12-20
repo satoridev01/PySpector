@@ -219,8 +219,3 @@ def remove_network(cli: DockerCLI, name: str, *, attempts: int = 5) -> bool:
             return True
         time.sleep(0.3 * (i + 1))
     return False
-
-
-def network_is_internal(cli: DockerCLI, name: str) -> Optional[bool]:
-    info = cli.inspect(name, "network")
-    return None if info is None else bool(info.get("Internal"))

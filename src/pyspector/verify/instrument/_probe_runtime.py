@@ -337,7 +337,6 @@ class _Poster:
 
     def _run(self, q):
         _tls.busy = True  # never record our own network/file activity
-        _tls.poster = True
         import urllib.request
         while True:
             item = q.get()

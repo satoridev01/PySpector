@@ -113,14 +113,10 @@ class OdooRpcError(Exception):
         self.name = name
         self.message = message
 
-    @property
-    def access_denied(self) -> bool:
-        return self.name.rsplit(".", 1)[-1] == "AccessError"
-
-
 # --------------------------------------------------------------------------------------------
 # JSON-RPC
 # --------------------------------------------------------------------------------------------
+
 
 def rpc(path: str, params: Dict[str, Any], ident: int = 1) -> RequestSpec:
     return RequestSpec(method="POST", path=path, headers={"Content-Type": "application/json"},

@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import EvalContext, EvalOutcome, PlanContext, new_plan
-from pyspector.verify.models import ControlSpec, ExploitPlan, OracleEvidence, OracleSpec, RequestSpec
+from pyspector.verify.models import ControlSpec, ExploitPlan, OracleEvidence, OracleSpec
 
 ORACLE_KIND = "protected-field-differential"
 #: The sink family of the rule this flavour serves.

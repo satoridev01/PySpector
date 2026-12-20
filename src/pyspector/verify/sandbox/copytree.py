@@ -65,12 +65,6 @@ class CopyManifest:
     symlinks: List[str] = field(default_factory=list)                    # symlinks that were reproduced
     total_bytes: int = 0
 
-    def skipped_reasons(self) -> List[str]:
-        return sorted({reason for _, reason in self.skipped})
-
-    def was_skipped(self, rel: str) -> bool:
-        return any(p == rel or p.startswith(rel.rstrip("/") + "/") for p, _ in self.skipped)
-
 
 def _file_skip_reason(name: str) -> Optional[str]:
     lower = name.lower()

@@ -34,7 +34,6 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
-import base64
 import copy
 import importlib
 import pkgutil
@@ -298,10 +297,6 @@ def shell_quote(text: str) -> str:
     if text and _SAFE_SHELL_RE.match(text):
         return text
     return shlex.quote(text)
-
-
-def b64(text: str) -> str:
-    return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
 def new_plan(ctx: PlanContext, *, verifier: "FamilyVerifier", request: RequestSpec,

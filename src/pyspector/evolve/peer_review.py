@@ -44,7 +44,6 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
-import copy
 import re
 import sys
 from dataclasses import dataclass, field
@@ -62,7 +61,6 @@ from pyspector.evolve.canonical import canonical_sha256, has_canonical_id
 from pyspector.evolve.stats import OutcomeEvent
 
 REVIEWER_VERSION = "1"
-SEVERITIES = ("blocking", "warning", "info")
 DECISIONS = ("approve", "reject", "needs-work")
 CHECK_NAMES = (
     "schema", "canonical_id", "privacy", "applicability", "abstraction", "operators", "preconditions",

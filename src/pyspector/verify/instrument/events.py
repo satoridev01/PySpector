@@ -106,10 +106,6 @@ def events_after(events: Iterable[Event], ts: float) -> List[Event]:
     return [e for e in events if isinstance(e.get("ts"), (int, float)) and e["ts"] >= ts]
 
 
-def events_between(events: Iterable[Event], start: float, end: float) -> List[Event]:
-    return [e for e in events if isinstance(e.get("ts"), (int, float)) and start <= e["ts"] <= end]
-
-
 def events_carrying(events: Iterable[Event], token: str) -> List[Event]:
     """Events whose dangerous argument carried ``token``."""
     return [e for e in events if token in (e.get("canaries") or ())]

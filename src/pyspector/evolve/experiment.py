@@ -52,7 +52,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import shutil
 import sys
 import tempfile
@@ -686,7 +685,7 @@ def compute_contributions(runs_by_config: Mapping[str, Sequence[RepoRun]], specs
         return by_recipe.setdefault(recipe_id, {"verified_enabled": 0, "verified_accelerated": 0, "fixes_enabled": 0,
                                                 "lost": 0, "configs": []})
 
-    def shape_row(spec: Optional[RepoSpec], partition_only: bool = False) -> Dict[str, int]:
+    def shape_row(spec: Optional[RepoSpec]) -> Dict[str, int]:
         key = "%s/%s" % (spec.framework, spec.shape) if spec is not None else "unknown"
         return by_shape.setdefault(key, {"verified_enabled": 0, "verified_accelerated": 0, "fixes_enabled": 0, "lost": 0})
 

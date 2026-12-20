@@ -33,7 +33,7 @@ import re
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from pyspector.findings.model import FindingDescriptor
 from pyspector.verify.families.base import (

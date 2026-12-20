@@ -2623,7 +2623,6 @@ class ImportRef:
     name: Optional[str] = None                # imported attribute ("bp"), None for ``import pkg.views``
     file: Optional[Path] = None               # the module file inside the project (None for external modules)
     is_module: bool = False                   # the local name *is* the module (``from pkg import views``)
-    node_line: int = 0
 
 
 class ModuleIndex:
@@ -2710,10 +2709,9 @@ class ModuleIndex:
             # Prefer a submodule only if the attribute is not defined by the package __init__ itself.
             if sub_file is not None and (base_file is None or not _defines_name(base_file, alias.name)):
                 out.append((local, ImportRef(module=base + "." + alias.name, name=None, file=sub_file,
-                                             is_module=True, node_line=getattr(node, "lineno", 0))))
+                                             is_module=True)))
             else:
-                out.append((local, ImportRef(module=base, name=alias.name, file=base_file, is_module=False,
-                                             node_line=getattr(node, "lineno", 0))))
+                out.append((local, ImportRef(module=base, name=alias.name, file=base_file, is_module=False)))
         return out
 
     def resolve_import(self, importer: Path, node: ast.Import) -> List[Tuple[str, ImportRef]]:
@@ -2721,11 +2719,10 @@ class ModuleIndex:
         for alias in node.names:
             if alias.asname:
                 out.append((alias.asname, ImportRef(module=alias.name, file=self.file_for_module(alias.name),
-                                                    is_module=True, node_line=getattr(node, "lineno", 0))))
+                                                    is_module=True)))
             else:
                 top = alias.name.split(".")[0]
-                out.append((top, ImportRef(module=top, file=self.file_for_module(top), is_module=True,
-                                           node_line=getattr(node, "lineno", 0))))
+                out.append((top, ImportRef(module=top, file=self.file_for_module(top), is_module=True)))
         return out
 
     def imports_in(self, importer: Path, statements: Iterable[ast.stmt]) -> Dict[str, ImportRef]:
@@ -2927,11 +2924,6 @@ def node_source(source: str, node: ast.AST) -> str:
         return ast.unparse(node)  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
         return ""
-
-
-def decorator_texts(source: str, func: Any) -> List[str]:
-    """Source text of each decorator of a function/class (single-line, whitespace collapsed)."""
-    return [re.sub(r"\s+", " ", node_source(source, d)).strip() for d in getattr(func, "decorator_list", [])]
 
 
 @dataclass

@@ -7,7 +7,6 @@ safe to share across worker threads.  Python 3.9 compatible, standard library on
 from __future__ import annotations
 
 import json
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -100,7 +99,3 @@ class NullEventLog(EventLog):
 
     def __init__(self) -> None:
         super().__init__(keep=False)
-
-
-def stderr_log(component: str = "pyspector") -> EventLog:
-    return EventLog(stream=sys.stderr, component=component)

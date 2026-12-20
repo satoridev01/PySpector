@@ -17,7 +17,6 @@ import pkgutil
 from typing import Dict, List, Optional
 
 from pyspector.verify.adapters.base import (  # noqa: F401  (re-exported API)
-    AdapterError,
     AppModel,
     DbInfo,
     Detection,

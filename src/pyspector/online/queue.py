@@ -25,7 +25,6 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 PENDING, LEASED, RUNNING, DONE, FAILED, SKIPPED = "pending", "leased", "running", "done", "failed", "skipped"
 STATUSES = (PENDING, LEASED, RUNNING, DONE, FAILED, SKIPPED)
-TERMINAL = (DONE, FAILED, SKIPPED)
 
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_BASE = 30.0

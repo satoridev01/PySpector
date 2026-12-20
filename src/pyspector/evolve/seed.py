@@ -58,7 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from pyspector.evolve import anonymize, corpus as corpus_mod, governance, matching, operator_ids as ids
+from pyspector.evolve import anonymize, corpus as corpus_mod, governance, matching
 from pyspector.evolve import peer_review, promote as promote_mod, regressions, stats as stats_mod
 from pyspector.evolve.benchmark import Benchmark, RepoSpec, default_benchmark_path, load_benchmark, save_benchmark
 from pyspector.evolve.canonical import canonical_sha256, with_id
@@ -551,7 +551,6 @@ def holdout_events(result: ExperimentResult, benchmark: Benchmark, kinds: Mappin
                 if kind is None:
                     continue
                 role = roles.get(rid, "")
-                recipe = {"id": rid, "kind": kind, "applicability": {}}
                 flags: Dict[str, Any] = {"matched": True}
                 if kind == "exploit":
                     flags["attempted"] = role != "rejected"

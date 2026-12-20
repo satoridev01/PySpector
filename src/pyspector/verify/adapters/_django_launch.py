@@ -48,7 +48,6 @@ LAUNCHER_NAME = "pyspector_django_launch.py"
 MANAGE_NAME = "pyspector_manage.py"
 SEED_DIR = "pyspector_seed"
 DEFAULT_SECRET = "pyspector-verification-dummy-secret-key-not-for-production"
-CSRF_MIDDLEWARE = "django.middleware.csrf.CsrfViewMiddleware"
 
 CSRF_NOTE = ("csrf-disabled-for-verification: CsrfViewMiddleware is removed from MIDDLEWARE (and its process_view is "
              "neutralised) in the generated settings override '%s' ONLY to deliver the verification request; the "

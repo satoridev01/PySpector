@@ -446,9 +446,6 @@ class OnlineController:
         return online_preflight(self.options, self.probes, plan=plan, evolution=plan_evolution(self.options),
                                 check_lock=check_lock, host=self.host)
 
-    def estimate_report(self) -> Tuple[Estimate, ResourcePlan]:
-        return online_estimate(self.options, host=self.host)
-
     def run(self) -> OnlineSummary:
         """Run one pass; returns the final :class:`OnlineSummary` (also stored in ``self.summary``).
 

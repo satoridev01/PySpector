@@ -146,12 +146,8 @@ class FastAPIProject:
     # -- phase 1: symbols ------------------------------------------------------------------------
     def _scan_symbols(self, mod: ModuleScan) -> None:
         for node in ast.walk(mod.tree):
-            if isinstance(node, ast.Import):
-                if any(a.name.split(".")[0] in ("fastapi", "starlette") for a in node.names):
-                    mod.has_import = True
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0 \
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 \
                     and node.module.split(".")[0] in ("fastapi", "starlette"):
-                mod.has_import = True
                 if any(a.name == "*" for a in node.names):
                     mod.star |= _STAR_NAMES
         for fi in C.iter_functions(mod.tree):
@@ -1017,7 +1013,7 @@ class FastAPIProject:
                 for tmod, kind, data in self.resolve_symbols(mod, "", callee):
                     if kind == "func" and (self._factory_app(tmod, data) is not None or FACTORY_NAME.match(data.name)):
                         cands.append(EntryCandidate(mod, name, False, self._factory_app(tmod, data), "factory-call",
-                                                    factory_mod=tmod, factory_func=data))
+                                                    factory_func=data))
         for c in cands:
             c.score = self._score_entry(c, targets)
             c.explicit = c.score >= 100

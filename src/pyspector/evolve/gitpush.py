@@ -56,13 +56,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from pyspector.evolve import attestation as att_mod
 from pyspector.evolve import corpus as corpus_mod
 from pyspector.evolve import gate as gate_mod
-from pyspector.evolve import governance, operator_ids as ids, privacy, schema
-from pyspector.evolve.canonical import dump_recipe, has_canonical_id
+from pyspector.evolve import governance, privacy, schema
+from pyspector.evolve.canonical import has_canonical_id
 
 REQUIRED_BRANCH = "satori"
 BOT_USER = "satoridev01"

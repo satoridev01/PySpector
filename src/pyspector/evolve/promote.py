@@ -32,7 +32,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +41,7 @@ from pyspector.evolve import attestation as att_mod
 from pyspector.evolve import corpus as corpus_mod
 from pyspector.evolve import governance, operator_ids as ids, peer_review, privacy, schema
 from pyspector.evolve.anonymize import Candidate
-from pyspector.evolve.canonical import canonical_id, canonical_sha256, dump_recipe, has_canonical_id
+from pyspector.evolve.canonical import dump_recipe, has_canonical_id
 
 STAGED_FILE = "staged.json"
 ATTESTATION_FILE = "attestation.json"
