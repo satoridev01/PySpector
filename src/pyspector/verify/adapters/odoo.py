@@ -353,10 +353,25 @@ def _text(node: Optional[ast.expr]) -> Optional[str]:
 
 class _Scope:
     """Where the names of a route decorator are looked up: the body of its class (a decorator runs in the class
-    namespace), its module, then the modules of its own package it imports from (relative imports)."""
+    namespace), its module, then the modules it imports from: of its own package (relative imports) and of the
+    repository's addons (``from odoo.addons.<addon>.utils.compat import JSON_ROUTE_TYPE``, an addon of the root)."""
 
-    def __init__(self, tree: ast.Module, path: Path, cls: Optional[ast.ClassDef] = None) -> None:
-        self.tree, self.path, self.cls = tree, path, cls
+    def __init__(self, tree: ast.Module, path: Path, cls: Optional[ast.ClassDef] = None,
+                 root: Optional[Path] = None) -> None:
+        self.tree, self.path, self.cls, self.root = tree, path, cls, root
+
+    def addon_module(self, dotted: str) -> Optional["_Scope"]:
+        """The module ``odoo.addons.<addon>.<...>`` names when the addon is one of the repository's root."""
+        parts = dotted.split(".")
+        if self.root is None or len(parts) < 3 or parts[:2] != ["odoo", "addons"]:
+            return None
+        target = self.root.joinpath(*parts[2:])
+        for candidate in (target.with_suffix(".py"), target / "__init__.py"):
+            if candidate.is_file() and (self.root / parts[2] / MANIFEST).is_file():
+                tree = C.parse_python(candidate)
+                if tree is not None:
+                    return _Scope(tree, candidate, root=self.root)
+        return None
 
     def module(self, level: int, dotted: str) -> Optional["_Scope"]:
         base = self.path.parent
@@ -367,7 +382,7 @@ class _Scope:
             if candidate.is_file():
                 tree = C.parse_python(candidate)
                 if tree is not None:
-                    return _Scope(tree, candidate)
+                    return _Scope(tree, candidate, root=self.root)
         return None
 
 
@@ -387,15 +402,16 @@ def _lookup(scope: _Scope, name: str, depth: int) -> Optional[Tuple[ast.expr, _S
     if scope.cls is not None:
         value = _assigned(scope.cls.body, name)
         if value is not None:
-            return value, _Scope(scope.tree, scope.path)
+            return value, _Scope(scope.tree, scope.path, root=scope.root)
     value = _assigned(scope.tree.body, name)
     if value is not None:
-        return value, _Scope(scope.tree, scope.path)
+        return value, _Scope(scope.tree, scope.path, root=scope.root)
     for node in scope.tree.body:
-        if isinstance(node, ast.ImportFrom) and node.level:
+        if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if (alias.asname or alias.name) == name:
-                    other = scope.module(node.level, node.module or "")
+                    other = (scope.module(node.level, node.module or "") if node.level
+                             else scope.addon_module(node.module or ""))
                     return _lookup(other, alias.name, depth + 1) if other is not None else None
     return None
 
@@ -547,7 +563,7 @@ def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[Rou
                 call = next((d for d in fn.decorator_list if is_route_decorator(imports, d)), None)
                 if call is None:
                     continue
-                scope = _Scope(tree, path, cls)
+                scope = _Scope(tree, path, cls, root=Path(root))
                 kind = _route_type(_keyword(call, "type"), scope)
                 for template in _route_paths(call, scope):
                     out.append(_controller_route(template, call, fn, cls, rel, addon, served, kind))

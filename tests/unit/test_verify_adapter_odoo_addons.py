@@ -415,3 +415,33 @@ def test_route_paths_named_by_constants_are_evaluated_as_the_controllers_write_t
     assert paths == ["/.well-known/example-domain", "/.well-known/example-domain.txt", "/example/metadata",
                      "/example/metadata/mcp", "/example/oauth/register", "/example/pay/cancel",
                      "/example/pay/success", "/example/shop/category/<int:category_id>"]
+
+
+def test_a_route_type_reexported_from_another_addon_of_the_repository_is_read_from_it(tmp_path):
+    """The form of the online run: the addon re-exports its route type from an addon it depends on
+    (``from odoo.addons.<base>.utils.compat import JSON_ROUTE_TYPE`` in its own ``utils/compat.py``)."""
+    root = repository(tmp_path)
+    base = root / "example_extra" / "utils"
+    base.mkdir()
+    (base / "__init__.py").write_text("")
+    (base / "compat.py").write_text("ODOO_VERSION = 19\nJSON_ROUTE_TYPE = 'jsonrpc' if ODOO_VERSION >= 19 else 'json'\n")
+    own = root / "example_addon" / "utils"
+    own.mkdir()
+    (own / "__init__.py").write_text("")
+    (own / "compat.py").write_text("from odoo.addons.example_extra.utils.compat import (  # noqa: F401\n"
+                                   "    JSON_ROUTE_TYPE,\n)\n")
+    (root / "example_addon" / "controllers" / "choice.py").write_text(textwrap.dedent("""
+        from odoo import http
+
+        from ..utils.compat import JSON_ROUTE_TYPE
+
+
+        class ChoiceController(http.Controller):
+
+            @http.route('/example/choice/accept', type=JSON_ROUTE_TYPE, auth='user')
+            def accept(self, choice_id=None, **kwargs):
+                return choice_id
+    """).lstrip("\n"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    route = next(r for r in app.routes if r.path == "/example/choice/accept")
+    assert route.extras["odoo_route_type"] == "jsonrpc" and route.body_kind == "json"
