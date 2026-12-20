@@ -115,7 +115,7 @@ def test_the_images_own_odoo_serves_the_whole_repository_with_nothing_hidden(tmp
     init, serve = script.split(" && exec ")
     assert init.startswith("odoo --addons-path=. ") and "-d pyspector -i example_addon --stop-after-init" in init
     assert serve.startswith("odoo --addons-path=. ") and "--db-filter=" in serve
-    assert app.launch.hidden_dirs == [] and app.copy_paths == [] and app.runtime_dependencies
+    assert app.launch.hidden_dirs == [] and app.runtime_dependencies
     assert app.unlaunchable is None
 
 
@@ -445,3 +445,28 @@ def test_a_route_type_reexported_from_another_addon_of_the_repository_is_read_fr
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
     route = next(r for r in app.routes if r.path == "/example/choice/accept")
     assert route.extras["odoo_route_type"] == "jsonrpc" and route.body_kind == "json"
+
+
+def test_the_copy_takes_the_install_and_the_python_files_of_the_other_addons(tmp_path):
+    """A repository of 265 addons of the online run weighed 611 MB, over the sandbox's copy limit: the copy takes the
+    addons the database installs, and only the Python files of the others."""
+    root = repository(tmp_path)
+    (root / "example_extra" / "static").mkdir()
+    (root / "example_extra" / "static" / "big.js").write_text("x" * 1000)
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    assert app.copy_paths == ["example_addon", "*.py"]
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_extra"))
+    assert app.copy_paths == ["example_addon", "example_extra", "*.py"]
+
+
+def test_the_python_packages_the_install_declares_are_installed_for_the_images_odoo(tmp_path):
+    """The form of the online run: Odoo refused an addon whose manifest declares ``external_dependencies`` the image
+    lacks (``external dependency is not met: mcp-types``); they are installed for the image's own interpreter."""
+    root = repository(tmp_path)
+    manifest = root / "example_addon" / "__manifest__.py"
+    manifest.write_text(manifest.read_text().replace(
+        "'depends'", "'external_dependencies': {'python': ['mcp-types', 'qrcode']},\n    'depends'"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_extra"))
+    commands = [" ".join(c) for c in app.launch.install_commands]
+    assert len(commands) == 2 and all("/usr/bin/python3 -m pip install --break-system-packages" in c for c in commands)
+    assert "mcp-types" in commands[0] and "qrcode" in commands[1]

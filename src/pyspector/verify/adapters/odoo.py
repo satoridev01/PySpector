@@ -82,6 +82,11 @@ SERIES_VERSION = re.compile(r"^(\d+\.\d+)\.\d+\.\d+(?:\.\d+)?$")
 ROUTE_DECORATOR = "odoo.http.route"
 #: Route ``auth`` values that need a signed-in user (``bearer`` falls back to the session without an API key).
 SIGNED_IN_AUTH = ("user", "bearer")
+#: The interpreter of the official image's Odoo (its server script's): the packages an addon declares are installed
+#: for it, not for the sandbox's own Python environment.
+IMAGE_PYTHON = "/usr/bin/python3"
+#: A Python package name as a manifest's ``external_dependencies`` lists it.
+_PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 #: Route ``type`` values of a JSON-RPC route: Odoo 19's spelling and the one before it.
 JSONRPC_TYPES = ("jsonrpc", "json")
 #: What a ``bearer`` route takes instead of an API key from a signed-in user's session: the headers a browser sends
@@ -167,6 +172,7 @@ class Addon:
     installable: bool = True
     series: Optional[str] = None                # the series its manifest's ``version`` declares (an addons repository)
     version_line: Optional[int] = None          # the line of that ``version`` in the manifest
+    python: List[str] = field(default_factory=list)   # the Python packages it declares (``external_dependencies``)
 
 
 @dataclass
@@ -239,10 +245,12 @@ def _scan_addons(root: Path) -> Optional[OdooTree]:
             continue
         series, line = _version_series(manifest)
         auto = data.get("auto_install", False)
+        external = data.get("external_dependencies") if isinstance(data.get("external_dependencies"), dict) else {}
         tree.addons[child.name] = Addon(
             name=child.name, path=child.name, depends=[str(d) for d in data.get("depends") or [] if isinstance(d, str)],
             auto_install=[str(d) for d in auto] if isinstance(auto, (list, tuple)) else bool(auto),
-            installable=bool(data.get("installable", True)), series=series, version_line=line)
+            installable=bool(data.get("installable", True)), series=series, version_line=line,
+            python=[str(p) for p in external.get("python") or [] if isinstance(p, str) and _PACKAGE.match(p)])
     if not tree.addons:
         return None
     tree.addons_dirs = ["."]
@@ -669,10 +677,19 @@ class OdooAdapter(FrameworkAdapter):
         catalogs = ["%s/%s" % (a.path, name) for a in tree.addons.values() for name in CATALOG_DIRS
                     if (root / a.path / name).is_dir()]
         routes = controller_routes(root, info, served=True)
+        # the addons of the install, and the Python files of the others (addons import each other's modules); the
+        # rest of a large repository (another addon's assets and data) is never read
+        copy_paths = [tree.addons[m].path for m in modules] + ["*.py"]
+        packages = list(dict.fromkeys(p for m in modules for p in tree.addons[m].python))
         notes = ["odoo: a repository of %d addons served by the official image's Odoo of the series %s; the database "
                  "gets %s and the %d addons of the repository installed with it (the image's own addons as they "
                  "depend on them)" % (len(tree.addons), tree.series or "?", addon, len(modules) - 1),
+                 "odoo: the sandbox copies those addons and the Python files of the %d others" % (
+                     len(tree.addons) - len(modules)),
                  "odoo: %d route(s) of the controllers of %s" % (len(routes), addon)]
+        if packages:
+            notes.append("odoo: the Python packages the install's manifests declare are installed for the image's "
+                         "Odoo: %s" % ", ".join(packages))
         unlaunchable: Optional[str] = None
         if not info.installable:
             unlaunchable = "odoo: the manifest of %s declares it not installable" % addon
@@ -681,12 +698,17 @@ class OdooAdapter(FrameworkAdapter):
                             "(%s)" % ", ".join(sorted({a.series or "none" for a in tree.addons.values()
                                                         if a.installable})))
         entries = {C.root_id((a.path, "", a.name)): a.name for a in tree.addons.values()}
+        launch = launch_for(tree, addon)
+        # each one alone, and one that does not install (a name that is no distribution) leaves the others: Odoo then
+        # names the one it lacks
+        launch.install_commands = [["sh", "-c", "%s -m pip install --break-system-packages %s || echo 'not "
+                                    "installed: %s'" % (IMAGE_PYTHON, shlex.quote(p), p)] for p in packages]
         return AppModel(framework=self.name, project_root=str(root), app_dir=".", routes=routes,
-                        launch=launch_for(tree, addon), health_path="/web/health",
+                        launch=launch, health_path="/web/health",
                         databases=[DbInfo(kind="postgres", detail="the official Odoo image's database", external=True)],
                         services_provided=["postgres"], python_version=None, entrypoint=IMAGE_SERVER, notes=notes,
                         unlaunchable=unlaunchable, entry=getattr(detection, "entry", None), entries=entries,
-                        copy_exclude=catalogs, runtime_dependencies=True)
+                        copy_paths=copy_paths, copy_exclude=catalogs, runtime_dependencies=True)
 
     # -- routes ----------------------------------------------------------------------------------
     def resolve_route(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
