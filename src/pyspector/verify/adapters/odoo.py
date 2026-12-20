@@ -26,7 +26,9 @@ finding installed with what it depends on (the image's addons and the repository
 hidden.  Its controller routes (``@http.route``) are served as Odoo serves them: an ``http`` route takes its
 arguments from the query and the form, a ``jsonrpc`` route from the ``params`` of a JSON-RPC call; a route whose
 ``auth`` needs a signed-in user (``user``, ``bearer``) is called by an internal user with nothing but the base user
-group, whom the database's administrator creates.
+group, whom the database's administrator creates.  A flow that starts in a function no route decorator is on (a helper
+of a controller that reads the request, a model method a handler calls) is served by the route of the nearest handler
+whose calls reach that function (``_odoo_calls``).
 
 Once the server runs (``align_running``), the database's administrator (the ``admin`` account the base module creates
 with a new database) prepares what the Odoo flavour of the orm verifier proves an access-control bypass with, all read
@@ -54,6 +56,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pyspector.findings.model import FindingDescriptor, InputSpec
 from pyspector.verify.adapters import common as C
+from pyspector.verify.adapters._odoo_calls import CallIndex
 from pyspector.verify.adapters.base import AppModel, DbInfo, Detection, FrameworkAdapter, RouteSpec
 from pyspector.verify.models import ExploitPlan, RequestSpec
 from pyspector.verify.sandbox.base import LaunchSpec
@@ -103,6 +106,9 @@ CATALOG_DIRS = ("i18n", "i18n_extra")
 _TIMEOUT_S = 60.0
 #: Field types a canary number can be stored in.
 NUMERIC_TYPES = ("integer", "float", "monetary")
+#: The most addons whose calls are searched for the routes that reach a function: the function's own, then those that
+#: depend on it in name order (in a source tree, hundreds depend on ``base``).
+CALLER_ADDONS = 40
 
 
 class OdooRpcError(Exception):
@@ -574,6 +580,18 @@ def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[Rou
     return out
 
 
+def _flow_start(descriptor: FindingDescriptor) -> Optional[Tuple[str, str]]:
+    """``(file, qualname)`` of the function a finding's flow starts in: its trace's first step (the source), else the
+    function of its sink; ``None`` when that is module-level code."""
+    for step in descriptor.trace or []:
+        if step.location is not None and step.location.file:
+            return (step.location.file, step.function) if step.function else None
+    sink = descriptor.sink
+    file = (sink.location.file if sink is not None and sink.location is not None else None) or descriptor.file_path
+    function = sink.function if sink is not None else None
+    return (file, function) if file and function else None
+
+
 # --------------------------------------------------------------------------------------------
 # the adapter
 # --------------------------------------------------------------------------------------------
@@ -712,13 +730,14 @@ class OdooAdapter(FrameworkAdapter):
     # -- routes ----------------------------------------------------------------------------------
     def resolve_route(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
         """The model the finding's search override belongs to, searched over JSON-RPC by a signed-in user, or the
-        controller route whose handler reads the finding's input; the route is served by the entry of the addon that
-        holds the finding."""
+        controller route whose handler reads the finding's input, or - a flow that starts in a function no route is
+        on - the route of the nearest handler whose calls reach that function; the route is served by the entry of the
+        addon that holds the handler."""
         if descriptor.entry is not None and descriptor.entry.odoo_route is not None:
             return self._resolve_controller(app, descriptor)
         odoo = descriptor.entry.odoo if descriptor.entry is not None else None
         if odoo is None or not odoo.model:
-            return None
+            return self._resolve_caller(app, descriptor)
         tree = scan_tree(Path(app.project_root))
         file = (descriptor.sink.location.file if descriptor.sink is not None else "") or descriptor.file_path
         addon = tree.addon_of(file) if tree is not None and file else None
@@ -784,6 +803,57 @@ class OdooAdapter(FrameworkAdapter):
                 app.routes.append(found)
                 return found
         return None
+
+    def _resolve_caller(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
+        """The route of the nearest controller handler whose calls reach the function the finding's flow starts in (its
+        source's, else its sink's): a helper of a controller that reads the request Odoo binds for every request, a
+        model method a handler calls (see ``_odoo_calls``).  The calls are looked for in the addon of that function and
+        in the addons that depend on it (no other can import or call it); a handler whose route declares no path (an
+        override of a route of the image's addons) serves none, and the next nearest is taken."""
+        start = _flow_start(descriptor)
+        if start is None:
+            return None
+        root = Path(app.project_root)
+        tree = scan_tree(root)
+        if tree is None:
+            return None
+        addon = tree.addon_of(start[0])
+        if addon is None:
+            return None
+        index = self._call_index(root, tree, addon)
+        for handler, _depth in index.routes_reaching(start[0], start[1]):
+            owner = tree.addon_of(handler.file)
+            if owner is None:
+                continue
+            served = (app.entry or default_entry(tree)) == owner.name
+            routes = [r for r in controller_routes(root, owner, served=served)
+                      if r.handler_qualname == handler.qualname and C.paths_match(r.file, handler.file)]
+            if routes:
+                app.routes.append(routes[0])
+                return routes[0]
+        return None
+
+    def _call_index(self, root: Path, tree: OdooTree, addon: Addon) -> CallIndex:
+        """The calls of ``addon`` and of the addons that depend on it (:data:`CALLER_ADDONS` addons at most), built
+        once per tree and addon."""
+        key = (str(Path(root).resolve()), addon.name)
+        cache: Optional[Dict[Tuple[str, str], CallIndex]] = getattr(self, "_call_indexes", None)
+        if cache is None:
+            cache = self._call_indexes = {}
+        if key not in cache:
+            dependents = [a for name, a in sorted(tree.addons.items())
+                          if name != addon.name and addon.name in install_set(tree, name)]
+            dirs = [addon.path] + [a.path for a in dependents[:CALLER_ADDONS - 1]]
+            imports: Dict[int, Dict[str, str]] = {}
+
+            def is_route(module: ast.Module, fn: Any) -> bool:
+                names = imports.setdefault(id(module), _module_imports(module))
+                return any(is_route_decorator(names, d) for d in getattr(fn, "decorator_list", []))
+
+            if len(cache) >= 8:
+                cache.clear()
+            cache[key] = CallIndex(root, dirs, {name: a.path for name, a in tree.addons.items()}, is_route)
+        return cache[key]
 
     def variants(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[str]:
         kind = route.extras.get("odoo_route_type")

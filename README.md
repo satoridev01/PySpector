@@ -957,6 +957,43 @@ searches another model whose domain follows a relational field to this one. PySp
   stored number, and a database where no record of the vulnerable model shares its id with a comodel record. The
   administrator's password must still be the one that the base module sets.
 
+### Odoo: controller routes of a repository of addons
+
+A repository of addons (directories at its root that each hold an addon, with `__manifest__.py` and `__init__.py`)
+has the routes of its controllers attacked as Odoo serves them.
+
+- *What is found.* A method of a controller class decorated with Odoo's route decorator (`@http.route(...)`, as the
+  module imports it) is an entry. Its parameters are the request's: a URL variable of the path, else a query or form
+  parameter of an `http` route (query when the route takes GET, the default; form otherwise), or a parameter of a
+  `jsonrpc` call. The keys a handler reads off its `**kw` are inputs too. Paths and types that the decorator names
+  through constants are evaluated, also when another addon of the repository exports them.
+- *Flows that start outside a handler.* A flow that starts in a function no route decorator is on is attacked through
+  the route of the nearest handler whose calls reach that function. That function may be a helper of the controller
+  that reads the request Odoo binds for every request, or a model method that a handler calls. The calls followed are
+  those whose callee the code names:
+  - `self.method()` and `super().method()`: the class, the classes of the repository it derives from, or every class
+    of the same model;
+  - a function of the module, or one it imports from the repository;
+  - `<...>.env['model'].method()`, also through `sudo()`, `with_user()`, `with_context()`, `browse()` and `exists()`,
+    and through a local name bound to the model.
+
+  A method called on a record that a lookup returned names no callee, so a flow that only such a call reaches has no
+  route.
+- *How it runs.* On Odoo's official image of the series that the addon's manifest declares in its `version`
+  (`19.0.1.2.2` is series 19.0). Each addon runs on its own series, with the repository as an addons path beside the
+  image's addons. The database gets the addon that holds the handler, the addons it depends on and the addons that Odoo
+  installs with them. The Python packages that the manifests declare (`external_dependencies`) are installed for the
+  image's interpreter. The sandbox copies the install's addons and only the Python files of the other addons.
+- *How it is attacked.* An `http` route gets the payload in its query or form, and a `jsonrpc` route in the call's
+  `params`. A route that needs a signed-in user (`auth='user'` or `'bearer'`) is called by an internal user with
+  nothing but the base user group, whom the administrator creates. A `bearer` route also gets the headers of a
+  browser's own navigation (`Sec-Fetch-*`), with which it accepts that user's session instead of an API key.
+- *Not covered yet.*
+  - An addon that depends on an addon of another repository (Odoo refuses to install it).
+  - POST `http` routes that keep Odoo's CSRF check (no CSRF token is sent yet).
+  - Routes registered at runtime from records, whose paths are data rather than code.
+  - A handler whose `@http.route()` declares no path because it overrides a route of the image's addons.
+
 ### CORS, uploads and mass assignment
 
 Three classes that JSSpector already proves are now detected, verified and fixed here too:

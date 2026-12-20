@@ -486,3 +486,124 @@ def test_the_python_packages_the_install_declares_are_installed_for_the_images_o
     assert len(commands) == 2 and all("/usr/bin/python3 -m pip install --break-system-packages --ignore-installed"
                                       in c for c in commands)
     assert "mcp-types" in commands[0] and "qrcode" in commands[1]
+
+
+# --------------------------------------------------------------------------------------------
+# a flow that starts in a function no route decorator is on
+# --------------------------------------------------------------------------------------------
+
+CALLS = """
+    import re
+
+    from odoo import http
+    from odoo.http import request
+
+
+    class CallController(http.Controller):
+
+        def _caller_digits(self):
+            return len(re.sub(r'\\D', '', request.httprequest.form.get('From', ''))) >= 7
+
+        def _dead_end(self, number=None):
+            if self._caller_digits():
+                return "callback"
+            return "hangup"
+
+        def _ring(self, number):
+            return self._dead_end(number)
+
+        @http.route()
+        def call_button(self, model, method, args, kwargs, path=None):
+            return self._dead_end()
+
+        @http.route('/example/call/inbound', type='http', auth='public', methods=['POST'], csrf=False)
+        def inbound(self, **kwargs):
+            return self._ring(kwargs.get('To'))
+
+        @http.route('/example/call/menu/<int:menu_id>', type='http', auth='public', methods=['POST'], csrf=False)
+        def menu(self, menu_id, **kwargs):
+            return self._dead_end(menu_id)
+
+        @http.route('/example/call/gate', type='http', auth='user')
+        def gate(self, **kwargs):
+            Job = request.env['example.job']
+            return Job.sudo()._gate(kwargs.get('value'))
+
+        @http.route('/example/call/endpoint', type='http', auth='public')
+        def endpoint(self, **kwargs):
+            record = request.env['example.job']._find(kwargs.get('name'))
+            return record._validate(request)
+"""
+
+JOB = """
+    from odoo import models
+    from odoo.http import request
+
+
+    class ExampleJob(models.Model):
+        _name = 'example.job'
+
+        def _gate(self, value):
+            return self._check(value)
+
+        def _check(self, value):
+            return request.httprequest.get_data()
+
+        def _validate(self, request):
+            return request.httprequest.get_data()
+"""
+
+
+def with_calls(tmp_path: Path) -> Path:
+    root = repository(tmp_path)
+    (root / "example_addon" / "controllers" / "calls.py").write_text(textwrap.dedent(CALLS).lstrip("\n"))
+    (root / "example_addon" / "models").mkdir()
+    (root / "example_addon" / "models" / "job.py").write_text(textwrap.dedent(JOB).lstrip("\n"))
+    return root
+
+
+def started_in(function: str, file: str, line: int, expression: str, kind: str, name: Optional[str]) -> FindingDescriptor:
+    """A finding whose flow starts in ``function``, with no route context: the core found no route on its chain."""
+    return FindingDescriptor(
+        finding_id="pys1-0dd00dd00dd00dd2", fingerprint="f", rule_id="REDOS001", family="redos", sink_family="regex",
+        classification="causal", verifier="redos", file_path=file, line_number=line,
+        sink=SinkInfo(call="re.sub", location=Location(file=file, line=line), function=function),
+        source=SourceInfo(expression=expression, kind=kind, name=name, location=Location(file=file, line=line)),
+        trace=[TraceStep(kind="source", location=Location(file=file, line=line), function=function)],
+        entry=EntryContext())
+
+
+def test_a_flow_that_starts_in_a_helper_of_a_controller_resolves_to_the_nearest_route_that_calls_it(tmp_path):
+    """The form of the online run: a helper of the controller reads the request Odoo binds (``request.httprequest
+    .form``); the handlers reach it through ``self.`` calls, the menu in two, the inbound call in three.  A handler
+    whose route declares no path (an override of a route of the image's addons) serves none."""
+    root = with_calls(tmp_path)
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_extra"))
+    found = started_in("CallController._caller_digits", "example_addon/controllers/calls.py", 10,
+                       "request.httprequest.form.get('From', '')", "http-form", "From")
+    route = ADAPTER.resolve_route(app, found)
+    assert route is not None and route.path == "/example/call/menu/<int:menu_id>"
+    assert route.handler_qualname == "CallController.menu" and route.methods == ["POST"]
+    assert route.extras["root_app"] == "example_addon" and route.extras["served"] is False
+    request = ADAPTER.build_request(app, route, found, "1" * 30, "form")
+    assert request.method == "POST" and request.form == {"From": ["1" * 30]}
+
+
+def test_a_model_method_a_handler_calls_through_its_model_resolves_to_the_handlers_route(tmp_path):
+    """``Job = request.env['example.job']`` then ``Job.sudo()._gate(...)``, which calls ``self._check(...)``."""
+    root = with_calls(tmp_path)
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    found = started_in("ExampleJob._check", "example_addon/models/job.py", 12, "request.httprequest.get_data()",
+                       "http-body", None)
+    route = ADAPTER.resolve_route(app, found)
+    assert route is not None and route.path == "/example/call/gate" and route.extras["served"] is True
+
+
+def test_a_function_only_a_looked_up_record_calls_has_no_route(tmp_path):
+    """``record._validate(request)`` on a record ``_find`` returned names no callee: no route is taken for it, and a
+    function no call reaches has none either."""
+    root = with_calls(tmp_path)
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    found = started_in("ExampleJob._validate", "example_addon/models/job.py", 15, "request.httprequest.get_data()",
+                       "http-body", None)
+    assert ADAPTER.resolve_route(app, found) is None
