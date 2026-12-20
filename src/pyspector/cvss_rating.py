@@ -10,7 +10,7 @@ A verified finding gets a CVSS 4.0 Base vector from what its verification proved
 * ``UI:A`` for the classes whose payload acts in a victim's browser (the victim has to follow the attacker's link),
   else ``UI:N``;
 * the class's impact on the application (``VC/VI/VA``) and on the systems it reaches through it (``SC/SI/SA``),
-  narrowed by what the proof showed (a file written rather than read).
+  narrowed by what the proof showed (a file written rather than read, a file read rather than changed).
 
 The severity is the one CVSS derives from that vector (``Critical``, ``High``, ``Medium`` or ``Low``).  A finding
 carries the vector and that severity to Satori, whose security advisories require both and require them to agree.
@@ -99,6 +99,8 @@ def base_vector(issue: Mapping[str, Any]) -> Tuple[str, str]:
     oracle = str(_mapping(exploitation.get("plan")).get("oracle") or "")
     if family == "path-traversal" and oracle == "canary-file":
         vc, vi, impact = "N", "H", "the server writes attacker-chosen files"    # the proof wrote a file
+    if family == "file-operation" and oracle == "distinctive-system":
+        vc, vi, va, impact = "H", "N", "N", "the server reads attacker-chosen files"    # the proof read a system file
     if _mapping(exploitation.get("mcp")).get("transport") == "stdio":
         # an MCP server that speaks only stdio answers the one client that starts it, on its user's machine: its
         # tool's arguments are what that client's model chose from text it read.  As JSSpector caps such findings

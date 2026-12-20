@@ -44,6 +44,15 @@ def test_what_the_proof_showed_narrows_the_impact_of_the_class():
     assert (read["VC"], read["VI"]) == ("H", "N") and (write["VC"], write["VI"]) == ("N", "H")
 
 
+def test_a_file_operation_proven_by_reading_a_system_file_is_rated_as_a_read():
+    """A route that hands its path to ``read_bytes`` is a file operation; its proof returned ``/etc/passwd``."""
+    read = rate(verified("file-operation", oracle="distinctive-system"))
+    written = metrics(rate(verified("file-operation", oracle="canary-file")).vector)
+    m = metrics(read.vector)
+    assert (m["VC"], m["VI"], m["VA"]) == ("H", "N", "N") and "reads attacker-chosen files" in read.rationale
+    assert (written["VC"], written["VI"], written["VA"]) == ("N", "H", "H")
+
+
 def test_only_a_verified_finding_is_rated():
     assert rate({"family": "ssrf", "exploitation": {"outcome": "not-reproduced"}}) is None
     assert rate({"family": "ssrf"}) is None
