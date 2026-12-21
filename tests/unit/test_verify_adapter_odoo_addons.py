@@ -736,6 +736,8 @@ def test_an_addon_the_repository_lacks_is_fetched_from_the_source_the_ai_lane_na
     assert any("check_python_external_dependency" in " ".join(c) and "qrcode" in " ".join(c)
                for c in launch.install_commands)
     assert note.startswith("odoo: fetched x_base, which example_addon depends on") and "example/x_base" in note
+    assert launch.fetched == ["the addon x_base from https://github.com/example/x_base, branch of the series, "
+                              "named by model-alternative"]
     assert advisor.asked == [("alternative", "x_base", "example_addon", "19.0", "example_addon")]
     assert advisor.refusals == ['You try to install module "example_addon" that depends on module "x_base". '
                                 'But the latter module is not available in your system.']

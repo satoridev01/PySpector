@@ -453,6 +453,9 @@ class DockerPreparedApp(PreparedApp):
         env = {"runtime": "docker", "base_image": runtime_base_image(self.launch)}
         if getattr(self.launch, "runtime_source", ""):
             env["declared_by"] = self.launch.runtime_source
+        if getattr(self.launch, "fetched", None):
+            # a reproduction needs it too (an addon another repository holds, see ``FrameworkAdapter.repair_start``)
+            env["fetched"] = "; ".join(self.launch.fetched)
         if self.image is not None:
             env["image"] = self.image.tag
             if self._base_digest is None:

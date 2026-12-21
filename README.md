@@ -999,7 +999,8 @@ has the routes of its controllers attacked as Odoo serves them.
   repository and the manifest of the addon that needs it. Each source it names is cloned from public GitHub without
   credentials, and used only when the addon's manifest is there, is installable and declares the same series. The
   addon is placed beside the repository's, with the Python packages it declares, and the start that follows proves the
-  source. The finding's notes name the source that was used.
+  source. The run's events and a verified finding's reproduction environment (`fetched`) name the source that was
+  used.
 - *When the install fails.* The finding's reason starts with what stopped Odoo, in a sentence: the dependency that no
   addons path holds, the declared Python package that did not install, or the addon's own data file and line that do
   not load on its series (the addon does not install as published), followed by Odoo's log.

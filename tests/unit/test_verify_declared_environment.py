@@ -378,6 +378,10 @@ def test_the_evidence_names_the_declaration_and_the_base_image_digest(tmp_path):
                    "image": "pyspector-verify:abc", "base_image_digest": "python@" + DIGEST}
     prepared.environment()
     assert len(calls) == 1                                           # inspected once per prepared app
+    # what the launch took from outside the project (an addon another repository holds) is named too
+    prepared.launch = LaunchSpec(command=["odoo"], base_image="odoo:20.0", runtime_source="x_app/__manifest__.py:3",
+                                 fetched=["the addon x_base from https://github.com/example/x_base, branch 20.0"])
+    assert prepared.environment()["fetched"] == "the addon x_base from https://github.com/example/x_base, branch 20.0"
 
 
 @pytest.mark.parametrize("image,series", [

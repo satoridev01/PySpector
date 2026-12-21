@@ -361,6 +361,8 @@ class LocalPreparedApp(PreparedApp):
     def environment(self) -> Dict[str, str]:
         # public facts only: the host interpreter path would put a username/path into the report
         env = {"runtime": "local"}
+        if getattr(self.launch, "fetched", None):
+            env["fetched"] = "; ".join(self.launch.fetched)
         if self.python_exe == sys.executable:
             env["python_version"] = "%d.%d.%d" % tuple(sys.version_info[:3])
         return env

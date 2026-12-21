@@ -989,7 +989,11 @@ class OdooAdapter(FrameworkAdapter):
                 note = ("%s %s, which %s depends on and the repository does not hold, from %s (the source the AI lane's "
                         "%s named; the start proves it)" % (FETCHED_NOTE, missing, needed_by, source.describe(),
                                                             answer.model or lane))
-                return replace(launch, install_commands=commands), note
+                events.emit("verify.start.ai_addon.accepted", lane=lane, model=answer.model, missing=missing,
+                            needed_by=needed_by, source=source.describe())
+                fetched = list(launch.fetched) + ["the addon %s from %s, named by %s" % (
+                    missing, source.describe(), answer.model or lane)]
+                return replace(launch, install_commands=commands, fetched=fetched), note
         return None
 
     # -- routes ----------------------------------------------------------------------------------

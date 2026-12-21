@@ -206,6 +206,7 @@ class LaunchSpec:
     base_package_tool: str = ""                                # and with which tool (PACKAGE_TOOLS)
     setup_env: Dict[str, str] = field(default_factory=dict)    # settings setup_commands need too (see above)
     hidden_dirs: List[str] = field(default_factory=list)       # image dirs covered by an empty read-only tmpfs
+    fetched: List[str] = field(default_factory=list)           # what it takes from outside the project, and whence
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
