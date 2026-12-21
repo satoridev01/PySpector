@@ -95,10 +95,35 @@ def _constant_string(node: Optional[ast.AST]) -> Optional[str]:
     return None
 
 
+def _bound_string(tree: ast.Module, line: int, name: str) -> Optional[str]:
+    """The string literal ``name`` holds at ``line``: every assignment of it in the function that encloses the line
+    (else at the module's top level) binds the same literal (``pattern = r'_([a-z]{2})$'`` before
+    ``re.sub(pattern, '', code)``)."""
+    enclosing: Optional[ast.AST] = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.lineno <= line <= (node.end_lineno or 0):
+            if enclosing is None or node.lineno > enclosing.lineno:
+                enclosing = node
+    if enclosing is not None:
+        args = enclosing.args
+        if name in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs} | {
+                a.arg for a in (args.vararg, args.kwarg) if a is not None}:
+            return None                               # a parameter holds whatever a caller passes
+    for scope in ([enclosing] if enclosing is not None else []) + [tree]:
+        nodes = ast.walk(scope) if scope is not tree else iter(tree.body)
+        values = [n.value for n in nodes if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)]
+        if values:
+            texts = {_constant_string(v) for v in values}
+            return texts.pop() if len(texts) == 1 and None not in texts else None
+    return None
+
+
 def resolve_pattern(source: str, line: int, call_name: str) -> Optional[Tuple[str, int, str]]:
     """``(pattern, flags, method)`` of the match call named ``call_name`` on ``line`` of ``source``: the literal of a
-    ``re.<method>(...)`` call, or the module-level ``NAME = re.compile(...)`` constant a ``NAME.<method>(...)`` call
-    uses; ``None`` when the pattern is not a constant the scanner can read."""
+    ``re.<method>(...)`` call (or the literal a name of its function or module is bound to), or the module-level
+    ``NAME = re.compile(...)`` constant a ``NAME.<method>(...)`` call uses; ``None`` when the pattern is not a constant
+    the scanner can read."""
     try:
         tree = parse_source(source)
     except (SyntaxError, ValueError):
@@ -130,6 +155,8 @@ def resolve_pattern(source: str, line: int, call_name: str) -> Optional[Tuple[st
             if len(node.args) > index + 1 and flags_node is None:
                 flags_node = node.args[index + 1] if method not in ("sub", "subn", "split") else None
             pattern, flags = _constant_string(pattern_node), _flags_value(flags_node)
+            if pattern is None and isinstance(pattern_node, ast.Name):
+                pattern = _bound_string(tree, line, pattern_node.id)
             if pattern is not None and flags is not None:
                 return pattern, flags, method
             return None

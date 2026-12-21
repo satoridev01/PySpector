@@ -70,6 +70,36 @@ def test_a_bytes_pattern_is_read_as_its_text_and_refused_when_it_cannot_backtrac
     assert VERIFIER.static_refusal(d, tmp_path).startswith("the pattern cannot backtrack catastrophically")
 
 
+def test_a_pattern_a_local_name_holds_is_read_but_not_a_parameter():
+    """The forms of an online run's addon repositories: a literal bound to a name of the function, then passed to
+    ``re.sub`` (read); a method's parameter passed to ``re.search`` (whatever its caller passes: not read)."""
+    source = textwrap.dedent('''
+        import re
+
+
+        def base_name(code):
+            if not code:
+                return code
+
+            import re
+
+            pattern = r'_([a-zA-Z]{2}(?:[_-][a-zA-Z]{2})?)$'
+            base = re.sub(pattern, '', code)
+            return base
+
+
+        class Reconcile:
+            def _amount_from_label(self, line, pattern):
+                for text in self._label_texts(line):
+                    match = re.search(pattern, text)
+    ''')
+    lines = source.splitlines()
+    n = next(i for i, text in enumerate(lines, 1) if "base = re.sub" in text)
+    assert resolve_pattern(source, n, "re.sub") == (r"_([a-zA-Z]{2}(?:[_-][a-zA-Z]{2})?)$", 0, "sub")
+    m = next(i for i, text in enumerate(lines, 1) if "re.search(pattern" in text)
+    assert resolve_pattern(source, m, "re.search") is None
+
+
 def test_a_pattern_built_at_run_time_is_not_read():
     assert resolve_pattern(SOURCE, line("NAME.match"), "NAME.match") is None
 
