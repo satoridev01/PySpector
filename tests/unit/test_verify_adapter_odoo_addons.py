@@ -910,10 +910,13 @@ class PreconditionOdoo:
 
     SYSTEM, CHAT, IMPLIES_ADMIN = 4, 31, 32
 
-    def __init__(self) -> None:
+    def __init__(self, owner_only: Tuple[str, ...] = ()) -> None:
         self.sessions: Dict[str, int] = {}
         self.groups: Dict[int, List[int]] = {7: [1], 2: [self.SYSTEM, 1]}   # the attacker, the administrator
+        #: models whose record rule lets only the owner create a record (the administrator is refused)
+        self.owner_only = owner_only
         self.created: List[Tuple[str, Dict[str, Any]]] = []
+        self.creators: List[Optional[int]] = []
         self.data = [  # ir.model.data: (module, name, model, res_id), in creation order
             ("base", "group_system", "res.groups", self.SYSTEM), ("base", "group_erp_manager", "res.groups", 3),
             ("base", "model_res_partner", "ir.model", 80),
@@ -933,6 +936,12 @@ class PreconditionOdoo:
             self.sessions[sid] = uid
             return answer({"jsonrpc": "2.0", "id": 1, "result": {"uid": uid}}, cookie=sid)
         model, method, args, kwargs = params["model"], params["method"], params["args"], params.get("kwargs") or {}
+        uid = self.sessions.get(spec.cookies.get("session_id", ""))
+        if method == "create" and model in self.owner_only and uid != args[0].get("user_id"):
+            return answer({"jsonrpc": "2.0", "id": 1, "error": {"data": {
+                "name": "odoo.exceptions.AccessError", "message": "Uh-oh! ... doesn't have 'create' access to"}}})
+        if method == "create":
+            self.creators.append(uid)
         return answer({"jsonrpc": "2.0", "id": 1, "result": self.call(model, method, args, kwargs)})
 
     def call(self, model: str, method: str, args: List[Any], kwargs: Dict[str, Any]) -> Any:
@@ -1019,3 +1028,18 @@ def test_preconditions_never_make_the_attacker_an_administrator_nor_touch_odoos_
     with pytest.raises(PreconditionRefused, match="no group"):
         ADAPTER.apply_preconditions(app, route, odoo, {"groups": ["base.group_system"], "records": [],
                                                        "siblings_from": {}})
+
+
+def test_a_record_only_its_owner_may_create_is_created_by_the_attacker_itself(tmp_path):
+    """The form of an online run: a record rule lets a user create only their own sessions, so the database's
+    administrator is refused one for the attacker; the attacker creates it, after its own sign-in, as the application
+    lets any of its users."""
+    app, route = granted_app(tmp_path)
+    odoo = PreconditionOdoo(owner_only=("x.chat.session",))
+    applied = ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    assert [m for m, _ in odoo.created] == ["x.mcp.user", "x.chat.session"] and odoo.creators == [2, 7]
+    steps = applied["setup"]
+    logins = [i for i, s in enumerate(steps) if s["path"] == "/web/session/authenticate"]
+    assert steps[logins[-1]]["json"]["params"]["login"] == "pyspector-attacker"
+    assert steps[-1]["json"]["params"]["model"] == "x.chat.session" and logins[-1] < len(steps) - 1
+    assert "(by the attacker itself)" in applied["summary"] and applied["siblings"] == {"session_id": "102"}

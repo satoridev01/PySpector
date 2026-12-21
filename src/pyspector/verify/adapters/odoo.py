@@ -1002,11 +1002,14 @@ class OdooAdapter(FrameworkAdapter):
         for row in admin.call("ir.model", "read", [[o["res_id"] for o in owned], ["model", "name"]]) or []:
             if self._created_by(admin, row["model"], modules) is None:
                 continue                                  # a model of Odoo's own addons the install only extends
-            required = _fields(admin, [["model", "=", row["model"]], ["required", "=", True], ["store", "=", True]],
-                               ["name", "ttype", "relation"])
+            stored = _fields(admin, [["model", "=", row["model"]], ["store", "=", True]],
+                             ["name", "ttype", "relation", "required"])
+            own = [f for f in stored if f["name"] not in ("id", "create_uid", "create_date", "write_uid", "write_date",
+                                                          "display_name", "__last_update")]
             models.append({"model": row["model"], "label": row.get("name"),
-                           "required": [{"name": f["name"], "type": f["ttype"], "relation": f.get("relation") or None}
-                                        for f in required][:12]})
+                           "required": [f["name"] for f in own if f.get("required")][:12],
+                           "fields": [{"name": f["name"], "type": f["ttype"], "relation": f.get("relation") or None}
+                                      for f in own][:30]})
         return {"odoo": {"attacker": "an internal user with nothing but the base user group",
                          "install_addons": modules,
                          "groups": [{"name": "%s.%s" % (g["module"], g["name"]), "label": labels.get(g["res_id"])}
@@ -1062,6 +1065,7 @@ class OdooAdapter(FrameworkAdapter):
                 raise PreconditionRefused("the groups would make the attacker an administrator")
         ids: Dict[str, int] = {}
         made: List[str] = []
+        attacker_client: Optional[_Client] = None
         if preconditions.get("records"):
             # the database's administrator is no superuser: an addon's own models may be restricted to the addon's
             # own administrative group, so in the sandbox it takes the groups of the install's own addons first
@@ -1082,13 +1086,26 @@ class OdooAdapter(FrameworkAdapter):
                 elif isinstance(value, str) and value.startswith("{{RECORD:"):
                     value = ids[value[len("{{RECORD:"):-2]]
                 values[key] = value
-            created = admin.call(model, "create", [values], record=True)
+            try:
+                created = admin.call(model, "create", [values], record=True)
+                by = ""
+            except OdooRpcError as exc:
+                if "AccessError" not in exc.name:
+                    raise
+                # a record rule lets only its owner create it (a session the user saves into): the attacker creates
+                # it, as the application's own rules let any of its users
+                if attacker_client is None:
+                    attacker_client = _Client(running)
+                    attacker_client.login(str(attacker["login"]), str(attacker["password"]))
+                created = attacker_client.call(model, "create", [values], record=True)
+                by = " (by the attacker itself)"
             rid = int(created[0] if isinstance(created, list) else created)
             ids[record["as"]] = rid
-            made.append("%s %d" % (model, rid))
+            made.append("%s %d%s" % (model, rid, by))
         siblings = {name: str(ids[alias]) for name, alias in (preconditions.get("siblings_from") or {}).items()}
         setup = ([login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in admin.sent]
-                 + [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()])
+                 + [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()]
+                 + [s.to_dict() for s in (attacker_client.sent if attacker_client is not None else [])])
         parts = []
         if preconditions.get("groups"):
             parts.append("granted the attacker %s" % ", ".join(preconditions["groups"]))

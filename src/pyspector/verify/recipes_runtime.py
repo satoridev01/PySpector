@@ -727,7 +727,8 @@ def _with_value(shape: Any, value: str) -> Any:
         return {k: _with_value(v, value) for k, v in shape.items()}
     if isinstance(shape, list):
         return [_with_value(v, value) for v in shape]
-    return value if shape == ENTRY_PLACEHOLDER else shape
+    # the value, or the value with the benign text a guard of the handler checks around it
+    return shape.replace(ENTRY_PLACEHOLDER, value) if isinstance(shape, str) else shape
 
 
 def place_entry_shape(req: RequestSpec, value: str, shape: Any) -> bool:
