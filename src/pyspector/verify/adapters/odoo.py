@@ -394,20 +394,27 @@ class _Scope:
     repository's addons (``from odoo.addons.<addon>.utils.compat import JSON_ROUTE_TYPE``, an addon of the root)."""
 
     def __init__(self, tree: ast.Module, path: Path, cls: Optional[ast.ClassDef] = None,
-                 root: Optional[Path] = None) -> None:
+                 root: Optional[Path] = None, extra_roots: Sequence[Path] = ()) -> None:
         self.tree, self.path, self.cls, self.root = tree, path, cls, root
+        #: other directories of addons the install has (an addon fetched from another repository, ``repair_start``)
+        self.extra_roots = tuple(extra_roots)
+
+    def sibling(self, tree: ast.Module, path: Path) -> "_Scope":
+        return _Scope(tree, path, root=self.root, extra_roots=self.extra_roots)
 
     def addon_module(self, dotted: str) -> Optional["_Scope"]:
-        """The module ``odoo.addons.<addon>.<...>`` names when the addon is one of the repository's root."""
+        """The module ``odoo.addons.<addon>.<...>`` names when the addon is one of the repository's root (or of an
+        addons directory the install adds)."""
         parts = dotted.split(".")
         if self.root is None or len(parts) < 3 or parts[:2] != ["odoo", "addons"]:
             return None
-        target = self.root.joinpath(*parts[2:])
-        for candidate in (target.with_suffix(".py"), target / "__init__.py"):
-            if candidate.is_file() and (self.root / parts[2] / MANIFEST).is_file():
-                tree = C.parse_python(candidate)
-                if tree is not None:
-                    return _Scope(tree, candidate, root=self.root)
+        for base in (self.root,) + self.extra_roots:
+            target = base.joinpath(*parts[2:])
+            for candidate in (target.with_suffix(".py"), target / "__init__.py"):
+                if candidate.is_file() and (base / parts[2] / MANIFEST).is_file():
+                    tree = C.parse_python(candidate)
+                    if tree is not None:
+                        return self.sibling(tree, candidate)
         return None
 
     def module(self, level: int, dotted: str) -> Optional["_Scope"]:
@@ -419,7 +426,7 @@ class _Scope:
             if candidate.is_file():
                 tree = C.parse_python(candidate)
                 if tree is not None:
-                    return _Scope(tree, candidate, root=self.root)
+                    return self.sibling(tree, candidate)
         return None
 
 
@@ -439,10 +446,10 @@ def _lookup(scope: _Scope, name: str, depth: int) -> Optional[Tuple[ast.expr, _S
     if scope.cls is not None:
         value = _assigned(scope.cls.body, name)
         if value is not None:
-            return value, _Scope(scope.tree, scope.path, root=scope.root)
+            return value, scope.sibling(scope.tree, scope.path)
     value = _assigned(scope.tree.body, name)
     if value is not None:
-        return value, _Scope(scope.tree, scope.path, root=scope.root)
+        return value, scope.sibling(scope.tree, scope.path)
     for node in scope.tree.body:
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -499,8 +506,9 @@ def _resolved_text(node: Optional[ast.expr], scope: _Scope, depth: int = 0) -> O
     return None
 
 
-def _route_type(node: Optional[ast.expr], scope: _Scope) -> str:
-    """A route decorator's ``type`` (``http`` when unset or unknown); a name bound to a choice between the two JSON-RPC
+def _route_type(node: Optional[ast.expr], scope: _Scope) -> Optional[str]:
+    """A route decorator's ``type`` (``http`` when unset), ``None`` when it names something that cannot be evaluated
+    statically (a constant another repository's addon defines); a name bound to a choice between the two JSON-RPC
     spellings by the Odoo version (``'jsonrpc' if ODOO_VERSION >= 19 else 'json'``) is a JSON-RPC route either way."""
     if node is None:
         return "http"
@@ -509,7 +517,7 @@ def _route_type(node: Optional[ast.expr], scope: _Scope) -> str:
         if found is not None and isinstance(found[0], ast.IfExp):
             branches = {_resolved_text(found[0].body, found[1]), _resolved_text(found[0].orelse, found[1])}
             return "jsonrpc" if branches <= set(JSONRPC_TYPES) else "http"
-    return _resolved_text(node, scope) or "http"
+    return _resolved_text(node, scope)
 
 
 def _route_paths(call: ast.Call, scope: _Scope) -> List[str]:
@@ -525,7 +533,7 @@ def _factory_definition(name: str, scope: _Scope) -> Optional[Tuple[ast.Function
     the repository's addons, with that module's scope."""
     for node in scope.tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node, _Scope(scope.tree, scope.path, root=scope.root)
+            return node, scope.sibling(scope.tree, scope.path)
     for node in scope.tree.body:
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -652,8 +660,10 @@ def _controller_route(template: str, call: ast.Call, fn: Any, cls: ast.ClassDef,
                 "root_file": addon.path, "root_scope": "", "root_app": addon.name})
 
 
-def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[RouteSpec]:
-    """The routes the controllers of ``addon`` declare (one per path of each decorator), handlers in file order."""
+def controller_routes(root: Path, addon: Addon, served: bool = True, extra_roots: Sequence[Path] = ()) -> List[RouteSpec]:
+    """The routes the controllers of ``addon`` declare (one per path of each decorator), handlers in file order;
+    names are also looked up in the addons of ``extra_roots``.  A route whose ``type`` cannot be evaluated is served
+    as ``http`` and marked (``odoo_type_unresolved``)."""
     out: List[RouteSpec] = []
     for path in C.iter_python_files(Path(root) / addon.path):
         tree = C.parse_python(path)
@@ -667,7 +677,7 @@ def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[Rou
             for fn in cls.body:
                 if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
-                scope = _Scope(tree, path, cls, root=Path(root))
+                scope = _Scope(tree, path, cls, root=Path(root), extra_roots=extra_roots)
                 call = next((d for d in fn.decorator_list if is_route_decorator(imports, d)), None)
                 if call is None:
                     # a decorator factory of the repository that applies the route decorator to its wrapper
@@ -677,8 +687,42 @@ def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[Rou
                     continue
                 kind = _route_type(_keyword(call, "type"), scope)
                 for template in _route_paths(call, scope):
-                    out.append(_controller_route(template, call, fn, cls, rel, addon, served, kind))
+                    route = _controller_route(template, call, fn, cls, rel, addon, served, kind or "http")
+                    if kind is None:
+                        route.extras["odoo_type_unresolved"] = True
+                    out.append(route)
     return out
+
+
+def refresh_route_types(app: AppModel, extra_root: Path) -> int:
+    """Read again, with the addons of ``extra_root`` (an addon fetched from another repository), the routes of ``app``
+    whose type could not be evaluated, and correct them in place (their type, body, the location of their
+    parameters); returns how many changed."""
+    tree = scan_tree(Path(app.project_root))
+    if tree is None:
+        return 0
+    fresh: Dict[Tuple[str, bool], List[RouteSpec]] = {}
+    changed = 0
+    for route in app.routes:
+        name = route.extras.get("odoo_addon")
+        if not route.extras.get("odoo_type_unresolved") or name not in tree.addons:
+            continue
+        served = bool(route.extras.get("served", True))
+        if (name, served) not in fresh:
+            fresh[(name, served)] = controller_routes(Path(app.project_root), tree.addons[name], served=served,
+                                                      extra_roots=[Path(extra_root)])
+        match = next((r for r in fresh[(name, served)] if r.handler_qualname == route.handler_qualname
+                      and r.path == route.path and C.paths_match(r.file, route.file)), None)
+        if match is None or match.extras.get("odoo_type_unresolved"):
+            continue
+        extras = dict(route.extras)
+        extras.update(match.extras)
+        extras.pop("odoo_type_unresolved", None)
+        for key in ("params", "body_kind", "methods"):
+            setattr(route, key, copy.deepcopy(getattr(match, key)))
+        route.extras = extras
+        changed += 1
+    return changed
 
 
 def _flow_start(descriptor: FindingDescriptor) -> Optional[Tuple[str, str]]:
@@ -991,6 +1035,11 @@ class OdooAdapter(FrameworkAdapter):
                                                             answer.model or lane))
                 events.emit("verify.start.ai_addon.accepted", lane=lane, model=answer.model, missing=missing,
                             needed_by=needed_by, source=source.describe())
+                # a route type the fetched addon defines (re-exported by the repository's own modules) reads now
+                refreshed = refresh_route_types(app, copy_dir)
+                if refreshed:
+                    app.notes.append("odoo: %d route(s) whose type %s defines are served as declared" % (
+                        refreshed, missing))
                 fetched = list(launch.fetched) + ["the addon %s from %s, named by %s" % (
                     missing, source.describe(), answer.model or lane)]
                 return replace(launch, install_commands=commands, fetched=fetched), note

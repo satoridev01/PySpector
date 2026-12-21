@@ -848,3 +848,51 @@ def test_a_flow_that_starts_in_a_handler_of_the_addons_decorator_factory_is_serv
     assert route is not None and route.path == "/x_app/api/v1/i18n" and route.extras["odoo_auth"] == "none"
     request = ADAPTER.build_request(app, route, found, "../../x", "query")
     assert request.method in ("GET", "POST") and request.query.get("lang") == ["../../x"]
+
+
+# --------------------------------------------------------------------------------------------
+# a route type another repository's addon defines
+# --------------------------------------------------------------------------------------------
+
+def test_a_route_type_the_fetched_addon_defines_is_read_once_it_is_there(tmp_path):
+    """The form of an online run: the controllers name ``type=JSON_ROUTE_TYPE``, which their own ``utils.compat``
+    re-exports from the addon of another repository (``'jsonrpc' if ODOO_VERSION >= 19 else 'json'``).  Before that
+    addon is fetched the route is served as ``http`` and marked; once it is there, the route is a JSON-RPC route."""
+    from pyspector.verify.adapters.odoo import controller_routes, refresh_route_types
+
+    repo = tmp_path / "repo"
+    addon = repo / "x_chat"
+    (addon / "controllers").mkdir(parents=True)
+    (addon / "utils").mkdir()
+    (addon / "__manifest__.py").write_text("{'name': 'Chat', 'version': '20.0.2.1.0', 'depends': ['web', 'x_base']}\n")
+    (addon / "__init__.py").write_text("from . import controllers\n")
+    (addon / "controllers" / "__init__.py").write_text("from . import main\n")
+    (addon / "utils" / "__init__.py").write_text("")
+    (addon / "utils" / "compat.py").write_text(
+        "from odoo.addons.x_base.utils.compat import (  # noqa: F401\n    ODOO_VERSION,\n    JSON_ROUTE_TYPE,\n)\n")
+    (addon / "controllers" / "main.py").write_text(textwrap.dedent('''
+        from odoo import http
+
+        from ..utils.compat import JSON_ROUTE_TYPE
+
+
+        class Chat(http.Controller):
+
+            @http.route('/x_chat/sessions/save', type=JSON_ROUTE_TYPE, auth='user')
+            def save_session(self, session_id, messages, input_history, conversation_id=None):
+                return {'status': 'ok'}
+    ''').lstrip("\n"))
+    app = ADAPTER.discover(repo, Detection(adapter="odoo", confidence=0.9, entry="x_chat"))
+    route = next(r for r in app.routes if r.path == "/x_chat/sessions/save")
+    assert route.extras["odoo_route_type"] == "http" and route.extras["odoo_type_unresolved"] is True
+    fetched = tmp_path / "copy" / "x_base"
+    (fetched / "utils").mkdir(parents=True)
+    (fetched / "__manifest__.py").write_text("{'name': 'Base', 'version': '20.0.1.0.0', 'depends': ['web']}\n")
+    (fetched / "__init__.py").write_text("")
+    (fetched / "utils" / "__init__.py").write_text("")
+    (fetched / "utils" / "compat.py").write_text(
+        "import odoo\n\nODOO_VERSION = odoo.release.version_info[0]\n\n"
+        "JSON_ROUTE_TYPE = 'jsonrpc' if ODOO_VERSION >= 19 else 'json'\n")
+    assert refresh_route_types(app, tmp_path / "copy") == 1
+    assert route.extras["odoo_route_type"] == "jsonrpc" and "odoo_type_unresolved" not in route.extras
+    assert route.body_kind == "json" and {p.name: p.location for p in route.params}["messages"] == "json"
