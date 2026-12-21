@@ -95,6 +95,8 @@ PROBE_DIR_IN_IMAGE = "/pyspector-probe"
 BUILD_PROBE_CONTEXT = "build-probe"
 BUILD_PROBE_DIR_IN_IMAGE = "/pyspector-build-probe"
 _SCHEMA = "v2"
+_ODOO_OFFICIAL_TAG = re.compile(r"^odoo:(?:19|20)\.0$")
+_ODOO_OFFICIAL_DIGEST = re.compile(r"^(?:docker\.io/(?:library/)?)?odoo@sha256:[0-9a-f]{64}$")
 _build_locks: Dict[str, threading.Lock] = {}
 _build_locks_guard = threading.Lock()
 
@@ -162,6 +164,35 @@ def base_image_digest(cli: DockerCLI, image: str) -> Optional[str]:
     except ValueError:
         return None
     return str(digests[0]) if isinstance(digests, list) and digests else None
+
+
+def _pinned_odoo_base(cli: DockerCLI, base: str, events: EventLog,
+                      cancelled: Optional[Callable[[], bool]]) -> str:
+    """Resolve an official Odoo tag before hashing/building its work image.
+
+    A cached ``pyspector-verify`` image must not silently outlive a change to
+    ``odoo:19.0`` or ``odoo:20.0``.  ``FROM`` gets the immutable reference, so
+    the work-image hash and the evidence describe the same base.
+    """
+    if not _ODOO_OFFICIAL_TAG.fullmatch(base):
+        return base
+    with image_lock(base, cancelled=cancelled):
+        pinned = base_image_digest(cli, base)
+        if pinned is None:
+            with build_slot(events=events, kind="project-base-pull", cancelled=cancelled):
+                try:
+                    pulled = cli.run(["pull", "--quiet", base], timeout=900, check=False,
+                                     cancelled=cancelled)
+                except DockerError as exc:
+                    raise StartError("build-failed", "cannot pull official Odoo image %s: %s" % (base, exc)) from exc
+            if pulled.returncode != 0:
+                raise StartError("build-failed", "cannot pull official Odoo image %s: %s" % (
+                    base, pulled.err.strip()[-300:]))
+            pinned = base_image_digest(cli, base)
+        if pinned is None or not _ODOO_OFFICIAL_DIGEST.fullmatch(pinned):
+            raise StartError("build-failed", "official Odoo image %s has no usable immutable digest" % base)
+        events.emit("sandbox.base.pinned", image=base, digest=pinned)
+        return pinned
 
 
 def python_base_image(version: Optional[str]) -> str:
@@ -582,7 +613,7 @@ def ensure_project_image(
     """Build (or reuse) ``pyspector-verify:<hash>`` from ``context_dir/app``.  ``context_dir`` gets a
     ``Dockerfile`` written next to ``app/``."""
     events = events or NullEventLog()
-    base = runtime_base_image(launch)
+    base = _pinned_odoo_base(cli, runtime_base_image(launch), events, cancelled)
     build_probe = (context_dir / BUILD_PROBE_CONTEXT).is_dir()
     dockerfile = render_dockerfile(
         launch,

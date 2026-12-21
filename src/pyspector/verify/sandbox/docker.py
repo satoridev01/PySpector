@@ -390,6 +390,7 @@ class DockerPreparedApp(PreparedApp):
         started = time.monotonic()
         self.image = ensure_project_image(self.cli, context, self.launch, self.limits, self.run_id, self.events,
                                           self.cancelled)
+        self._base_digest = None
         self.oracle_image = ensure_oracle_image(self.cli, self.limits, self.run_id, self.work, self.events,
                                                 self.cancelled)
         if self.probe_dir is not None:
@@ -459,7 +460,12 @@ class DockerPreparedApp(PreparedApp):
         if self.image is not None:
             env["image"] = self.image.tag
             if self._base_digest is None:
-                self._base_digest = base_image_digest(self.cli, env["base_image"]) or ""
+                # The official Odoo tag was resolved before the work image was
+                # hashed and built.  Report that pinned base, not the digest the
+                # mutable tag happens to point to when evidence is assembled.
+                pinned = self.image.base_image
+                self._base_digest = (pinned if pinned != env["base_image"] else
+                                     base_image_digest(self.cli, env["base_image"]) or "")
             if self._base_digest:
                 env["base_image_digest"] = self._base_digest
         return env
