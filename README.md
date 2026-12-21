@@ -786,6 +786,13 @@ lanes use your Claude login; to use any Anthropic-compatible endpoint instead, s
 the environment, never on the command line. Whatever a model proposes goes through the same proof. When a handler
 reads the attacker-controlled input as structured JSON (a list of messages, an object with fields), the model may give
 that structure with a `{{PAYLOAD}}` placeholder where the verifier's value goes; the verifier still supplies the value.
+When the handler refuses the attacker until an administrator grants it an access the application itself offers (a
+group of the install, an API-key record, a session it saves into), the model may name those preconditions. The
+adapter sets them up as the application's administrator before the attack and states them in the plan, the
+reproduction and the report. Odoo is the framework that supports it: only groups and models of the install's own
+addons (outside the official image), never a group that makes the attacker an administrator (`base.group_system`,
+`base.group_erp_manager`, checked after granting); the model sees the install's groups and models, read from the
+running registry, and what each failed attempt was answered.
 
 **ReDoS beyond nested repeats.** A pattern with nested repeats, alternations in a repeat or adjacent unbounded repeats
 is calibrated against strings of at most 2,000 characters, which fit a query string. A single unbounded repeat that a

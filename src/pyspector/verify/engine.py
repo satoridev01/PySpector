@@ -1328,6 +1328,12 @@ class VerificationEngine:
         advisor = self.options.exploit_ai
         info: Dict[str, Any] = {"lanes": [], "winning_lane": None}
         previous: List[ai_exploit.AIPlanHint] = []
+        try:
+            # what only the running app knows (an Odoo install's own groups and models), for the model to name
+            # preconditions with
+            context = adapter.ai_context(app, route, running) or {}
+        except Exception:  # noqa: BLE001 - the lanes still run without it
+            context = {}
         for lane in ai_exploit.LANES:
             self._check_cancelled()
             if has_complete():
@@ -1347,7 +1353,7 @@ class VerificationEngine:
             request = ai_exploit.ExploitAIRequest(
                 lane=lane, descriptor=descriptor, app=app, route=route, attempts=list(attempts),
                 notes=list(notes), project_root=self.project_root, positive_evidence=evidence,
-                previous=list(previous))
+                previous=list(previous), context=context)
             with self.events.phase("verify.ai", finding=descriptor.finding_id, lane=lane) as extra:
                 try:
                     advice = advisor.advise(request)
@@ -1364,6 +1370,23 @@ class VerificationEngine:
                 self._check_cancelled()
                 recipe = ai_exploit.recipe_for(hint, descriptor, app, route, adapter, self.project_root)
                 record["notes"].extend(n for n in recipe.notes if " skipped: " in n)
+                applied: Optional[Dict[str, Any]] = None
+                if hint.preconditions:
+                    # what the attacker needs before the request (a group of the install, a record of its own): set
+                    # up by the adapter as the app's administrator, then sent again before every attempt and replay
+                    from pyspector.verify.adapters.base import PreconditionRefused
+
+                    try:
+                        applied = adapter.apply_preconditions(app, recipe.route or route, running, hint.preconditions)
+                    except PreconditionRefused as exc:
+                        record["notes"].append("ai-%s: preconditions refused: %s" % (lane, exc))
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        record["notes"].append("ai-%s: preconditions failed: %s: %s" % (lane, type(exc).__name__, exc))
+                        continue
+                    recipe.siblings.update(applied.get("siblings") or {})
+                    recipe.setup.extend(RequestSpec.from_dict(s) for s in applied.get("setup") or [])
+                    record.setdefault("preconditions", []).append(applied.get("summary", ""))
                 hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
                                   canary_factory=factory, canary_dir=running.canary_dir,
                                   oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
@@ -1376,6 +1399,8 @@ class VerificationEngine:
                     continue
                 for plan in built:
                     plan.shape["ai_lane"] = lane
+                    if applied is not None:
+                        plan.shape["preconditions"] = applied.get("summary", "")
                 plans.extend(built)
             plans = assign_plan_ids(plans)
             record["plans"] = len(plans)
@@ -1535,6 +1560,7 @@ class VerificationEngine:
                 getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200)
             + (" [app: %s]" % crashed if crashed else ""),
             body_excerpt=_error_excerpt(response), authenticated=bool(authenticated),
+            answer=_answer_excerpt(response),
         )
         attempt.stdout, attempt.stderr, attempt.exit_code = _http_transcript(response)
         controls: List[ControlResult] = []
@@ -2062,6 +2088,16 @@ def _non_legitimate_errors(errors: Sequence[str], controls: Sequence[ControlResu
 def _short(text: Any, limit: int) -> str:
     value = " ".join(str(text or "").split())
     return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def _answer_excerpt(response: Any, limit: int = 200) -> str:
+    """The start of any response's body, control characters removed: what the app said (a JSON-RPC route answers a
+    refusal with 200 and the reason in its result)."""
+    try:
+        text = response.text()
+    except Exception:  # noqa: BLE001
+        return ""
+    return _short(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text or ""), limit)
 
 
 def _error_excerpt(response: Any, limit: int = 240) -> str:

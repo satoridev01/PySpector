@@ -110,6 +110,8 @@ MISSING_PACKAGE = re.compile(r'Unable to install module "([\w.]+)" because an ex
 DATA_PARSE_ERROR = re.compile(r"ParseError: while parsing /app/([\w./-]+\.(?:xml|csv)):(\d+)")
 #: The database's refusal of a record (a ``psycopg2.errors`` class and its message).
 DATABASE_ERROR = re.compile(r"^(psycopg2\.errors\.\w+: .+)$", re.M)
+#: Odoo's administrative groups: preconditions that make the attacker a member of one (directly or implied) are refused.
+ADMIN_GROUPS = ("base.group_system", "base.group_erp_manager")
 #: How many addons one start may fetch from elsewhere (a fetched addon's own dependencies included).
 MAX_FETCHED_ADDONS = 3
 #: The longest a clone of a proposed source may take.
@@ -979,6 +981,116 @@ class OdooAdapter(FrameworkAdapter):
                         unlaunchable=unlaunchable, entry=getattr(detection, "entry", None), entries=entries,
                         copy_paths=copy_paths, copy_exclude=catalogs, runtime_dependencies=True)
 
+    # -- preconditions -------------------------------------------------------------------------
+    def ai_context(self, app: AppModel, route: RouteSpec, running: Any) -> Dict[str, Any]:
+        """For a controller route a signed-in attacker calls: the addons of the install outside the image, their
+        groups (by external id) and their models with their required fields, read from the running registry as the
+        administrator.  What a hint's preconditions may name (``apply_preconditions``)."""
+        attacker = route.extras.get("odoo_attacker")
+        modules = install_addons(app)
+        if not isinstance(attacker, dict) or not modules:
+            return {}
+        admin = _Client(running)
+        admin.login(*ADMIN)
+        groups = admin.call("ir.model.data", "search_read", [[["model", "=", "res.groups"], ["module", "in", modules]]],
+                            {"fields": ["module", "name", "res_id"], "limit": 40, "order": "module, name"}) or []
+        labels = {g["id"]: g.get("name") for g in admin.call("res.groups", "read",
+                                                              [[g["res_id"] for g in groups], ["name"]]) or []}
+        owned = admin.call("ir.model.data", "search_read", [[["model", "=", "ir.model"], ["module", "in", modules]]],
+                           {"fields": ["res_id"], "limit": 40, "order": "id"}) or []
+        models = []
+        for row in admin.call("ir.model", "read", [[o["res_id"] for o in owned], ["model", "name"]]) or []:
+            if self._created_by(admin, row["model"], modules) is None:
+                continue                                  # a model of Odoo's own addons the install only extends
+            required = _fields(admin, [["model", "=", row["model"]], ["required", "=", True], ["store", "=", True]],
+                               ["name", "ttype", "relation"])
+            models.append({"model": row["model"], "label": row.get("name"),
+                           "required": [{"name": f["name"], "type": f["ttype"], "relation": f.get("relation") or None}
+                                        for f in required][:12]})
+        return {"odoo": {"attacker": "an internal user with nothing but the base user group",
+                         "install_addons": modules,
+                         "groups": [{"name": "%s.%s" % (g["module"], g["name"]), "label": labels.get(g["res_id"])}
+                                    for g in groups],
+                         "models": models[:25]}}
+
+    @staticmethod
+    def _created_by(admin: _Client, model: str, modules: Sequence[str]) -> Optional[str]:
+        """The addon among ``modules`` that created ``model`` (the first addon its external id was registered by),
+        else ``None``."""
+        first = admin.call("ir.model.data", "search_read", [[["model", "=", "ir.model"],
+                                                            ["name", "=", "model_" + model.replace(".", "_")]]],
+                           {"fields": ["module"], "limit": 1, "order": "id"}) or []
+        return first[0]["module"] if first and first[0]["module"] in modules else None
+
+    def apply_preconditions(self, app: AppModel, route: RouteSpec, running: Any,
+                            preconditions: Dict[str, Any]) -> Dict[str, Any]:
+        """As the database's administrator: grant the attacker the groups (of the install's own addons, never one that
+        makes it an administrator, :data:`ADMIN_GROUPS`) and create the records (of models the install's own addons
+        created, ``{{ATTACKER}}`` the attacker's id, ``{{RECORD:alias}}`` an earlier record's); the calls made become
+        setup steps between the administrator's and the attacker's sign-in, sent again before every attempt."""
+        from pyspector.verify.adapters.base import PreconditionRefused
+        from pyspector.verify.ai_exploit import ATTACKER_PLACEHOLDER
+
+        attacker = route.extras.get("odoo_attacker")
+        if not isinstance(attacker, dict):
+            raise PreconditionRefused("no signed-in attacker calls this route")
+        modules = install_addons(app)
+        admin = _Client(running)
+        admin.login(*ADMIN)
+        found = admin.call("res.users", "search_read", [[["login", "=", attacker["login"]]]],
+                           {"fields": ["id"], "limit": 1})
+        if not found:
+            raise PreconditionRefused("the attacker's account is not in the database")
+        uid = int(found[0]["id"])
+        admin.sent = []
+        if preconditions.get("groups"):
+            granted: List[int] = []
+            for name in preconditions["groups"]:
+                module, xml = name.split(".", 1)
+                if module not in modules:
+                    raise PreconditionRefused("%s is no group of the install's own addons" % name)
+                gid = _xmlid(admin, module, xml, "res.groups")
+                if gid is None:
+                    raise PreconditionRefused("there is no group %s" % name)
+                granted.append(gid)
+            field, effective = _groups_field(admin)
+            admin.call("res.users", "write", [[uid], {field: [[4, g] for g in granted]}], record=True)
+            admins = {g for g in (_xmlid(admin, *a.split(".", 1), "res.groups") for a in ADMIN_GROUPS) if g}
+            now = set(admin.call("res.users", "read", [[uid], [effective]])[0].get(effective) or [])
+            if admins & now:
+                admin.call("res.users", "write", [[uid], {field: [[3, g] for g in granted]}])
+                raise PreconditionRefused("the groups would make the attacker an administrator")
+        ids: Dict[str, int] = {}
+        made: List[str] = []
+        for record in preconditions.get("records") or []:
+            model = record["model"]
+            if self._created_by(admin, model, modules) is None:
+                raise PreconditionRefused("%s is no model the install's own addons created" % model)
+            values: Dict[str, Any] = {}
+            for key, value in record["values"].items():
+                if value == ATTACKER_PLACEHOLDER:
+                    value = uid
+                elif isinstance(value, str) and value.startswith("{{RECORD:"):
+                    value = ids[value[len("{{RECORD:"):-2]]
+                values[key] = value
+            created = admin.call(model, "create", [values], record=True)
+            rid = int(created[0] if isinstance(created, list) else created)
+            ids[record["as"]] = rid
+            made.append("%s %d" % (model, rid))
+        siblings = {name: str(ids[alias]) for name, alias in (preconditions.get("siblings_from") or {}).items()}
+        setup = ([login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in admin.sent]
+                 + [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()])
+        parts = []
+        if preconditions.get("groups"):
+            parts.append("granted the attacker %s" % ", ".join(preconditions["groups"]))
+        if made:
+            parts.append("created %s for it" % ", ".join(made))
+        if siblings:
+            parts.append("the request names %s" % ", ".join("%s=%s" % kv for kv in sorted(siblings.items())))
+        return {"siblings": siblings, "setup": setup,
+                "summary": "the database's administrator " + "; ".join(parts) + " (an access the application itself "
+                           "offers, before the attack)"}
+
     # -- start ---------------------------------------------------------------------------------
     def start_failure_summary(self, app: AppModel, detail: str) -> Optional[str]:
         return start_failure_summary(detail)
@@ -1414,6 +1526,35 @@ def _note_install(admin: _Client, app: AppModel, addon: str) -> None:
                      "odoo: %s is not installed (%s): its routes and models are not served" % (addon, state))
 
 
+def _groups_field(admin: _Client) -> Tuple[str, str]:
+    """The stored groups field of users (``group_ids`` since 19.0, ``groups_id`` before) and the one with the implied
+    groups too (``all_group_ids`` where it exists)."""
+    relations = {f["name"]: f for f in _fields(admin, [["model", "=", "res.users"], ["relation", "=", "res.groups"],
+                                                         ["ttype", "=", "many2many"]], ["name", "store"])}
+    stored = [n for n, f in relations.items() if f.get("store")]
+    field = next((n for n in ("group_ids", "groups_id") if n in stored), stored[0] if stored else None)
+    if field is None:
+        raise OdooRpcError("setup", "users have no stored groups field")
+    return field, ("all_group_ids" if "all_group_ids" in relations else field)
+
+
+def _xmlid(admin: _Client, module: str, name: str, model: str) -> Optional[int]:
+    found = admin.call("ir.model.data", "search_read", [[["module", "=", module], ["name", "=", name],
+                                                         ["model", "=", model]]], {"fields": ["res_id"], "limit": 1})
+    return int(found[0]["res_id"]) if found else None
+
+
+def install_addons(app: AppModel) -> List[str]:
+    """The addons of the install outside the official image: the repository's, and those fetched from another one
+    (``repair_start``'s notes)."""
+    tree = scan_tree(Path(app.project_root))
+    names = set(tree.addons) if tree is not None else set()
+    for note in app.notes:
+        if note.startswith(FETCHED_NOTE + " "):
+            names.add(note[len(FETCHED_NOTE) + 1:].split(",", 1)[0].strip())
+    return sorted(names)
+
+
 def _attacker(admin: _Client, running: Any) -> Dict[str, Any]:
     """An internal user with nothing but the base user group, created for this sandbox: its credentials, id and
     effective groups (the implied ones included)."""
@@ -1422,19 +1563,13 @@ def _attacker(admin: _Client, running: Any) -> Dict[str, Any]:
     if not found:
         raise OdooRpcError("setup", "the base user group has no external id")
     group = int(found[0]["res_id"])
-    relations = {f["name"]: f for f in _fields(admin, [["model", "=", "res.users"], ["relation", "=", "res.groups"],
-                                                         ["ttype", "=", "many2many"]], ["name", "store"])}
-    stored = [n for n, f in relations.items() if f.get("store")]
-    groups_field = next((n for n in ("group_ids", "groups_id") if n in stored), stored[0] if stored else None)
-    if groups_field is None:
-        raise OdooRpcError("setup", "users have no stored groups field")
+    groups_field, effective = _groups_field(admin)
     token = secrets.token_hex(6)
     user = {"login": "pyspector-%s" % token, "password": "Pys-%s-%s" % (token, secrets.token_hex(6))}
     created = admin.call("res.users", "create", [{"name": "PySpector attacker %s" % token, "login": user["login"],
                                                    "password": user["password"], groups_field: [[6, 0, [group]]]}],
                          record=True)
     uid = created[0] if isinstance(created, list) else created
-    effective = "all_group_ids" if "all_group_ids" in relations else groups_field
     read = admin.call("res.users", "read", [[uid], [effective]])
     client = _Client(running)
     client.login(user["login"], user["password"])
@@ -1579,6 +1714,8 @@ def controller_reproduction(base_url: str, plan: ExploitPlan) -> str:
     if len(logins) >= 2:
         lines.append("# the database's administrator creates an internal user with nothing but the base user group, "
                      "who signs in")
+        if plan.shape.get("preconditions"):
+            lines.append("# preconditions: %s" % plan.shape["preconditions"])
         lines.append(_curl(base_url, logins[0], "admin.jar", save=True))
         for spec in plan.setup:
             if spec.path != "/web/session/authenticate":

@@ -158,6 +158,10 @@ class AppModel:
         return any(d.external and not provided(d) for d in self.databases)
 
 
+class PreconditionRefused(Exception):
+    """A hint's preconditions the adapter will not set up (see :meth:`FrameworkAdapter.apply_preconditions`)."""
+
+
 class FrameworkAdapter(ABC):
     """Static discovery + request construction for one web framework."""
 
@@ -201,6 +205,19 @@ class FrameworkAdapter(ABC):
         """Facts every plan for ``route`` records in its ``shape`` (the MCP tool and how the sandbox reached its
         server, which the CVSS rating reads)."""
         return {}
+
+    def ai_context(self, app: AppModel, route: RouteSpec, running: Any) -> Dict[str, Any]:
+        """What the running app says that an AI lane may name in a hint's preconditions (an Odoo install's own groups
+        and models); ``{}`` when the framework offers none."""
+        return {}
+
+    def apply_preconditions(self, app: AppModel, route: RouteSpec, running: Any,
+                            preconditions: Dict[str, Any]) -> Dict[str, Any]:
+        """Set up, as the app's administrator, what an AI lane's hint says the attacker needs before the request
+        (``ai_exploit.preconditions``): ``{"siblings": {input: value}, "setup": [request dicts sent again before every
+        attempt], "summary": what was set up}``; raise :class:`PreconditionRefused` when the framework cannot, or
+        the preconditions would make the attacker an administrator."""
+        raise PreconditionRefused("the %s adapter sets up no preconditions" % self.name)
 
     def start_failure_summary(self, app: AppModel, detail: str) -> Optional[str]:
         """What stopped the app from starting, in a sentence, when the framework's own log says it plainly (the log

@@ -452,6 +452,8 @@ class AttemptRecord:
     detail: str = ""                      # the oracle's verdict ("rows 0 vs baseline 0")
     authenticated: bool = False           # the request carried the sandbox's signed-in session
     body_excerpt: str = ""                # first characters of an error response (4xx/5xx), why it was refused
+    answer: str = ""                      # first characters of any response (a refusal answered with 200, as a
+                                          # JSON-RPC route gives it), what the AI lanes are told the app said
     stdout: str = ""                      # bounded HTTP transcript of this request (winning attempt -> PoC)
     stderr: str = ""                      # transport error when no response was received
     exit_code: Optional[int] = None        # curl-compatible: an HTTP response is 0, transport failure is nonzero

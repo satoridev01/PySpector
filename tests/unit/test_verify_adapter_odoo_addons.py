@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import textwrap
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
 
 from pyspector.findings.model import (EntryContext, FindingDescriptor, Location, OdooRouteContext, RouteContext,
                                       SinkInfo, SourceInfo, TraceStep)
@@ -896,3 +898,119 @@ def test_a_route_type_the_fetched_addon_defines_is_read_once_it_is_there(tmp_pat
     assert refresh_route_types(app, tmp_path / "copy") == 1
     assert route.extras["odoo_route_type"] == "jsonrpc" and "odoo_type_unresolved" not in route.extras
     assert route.body_kind == "json" and {p.name: p.location for p in route.params}["messages"] == "json"
+
+
+# --------------------------------------------------------------------------------------------
+# preconditions the AI lane names
+# --------------------------------------------------------------------------------------------
+
+class PreconditionOdoo:
+    """The administrator's JSON-RPC that preconditions go through: the attacker's account, groups by external id
+    (one of which may imply the settings group), the external ids that say which addon created a model."""
+
+    SYSTEM, CHAT, IMPLIES_ADMIN = 4, 31, 32
+
+    def __init__(self) -> None:
+        self.sessions: Dict[str, int] = {}
+        self.groups: Dict[int, List[int]] = {7: [1]}                     # the attacker: the base user group
+        self.created: List[Tuple[str, Dict[str, Any]]] = []
+        self.data = [  # ir.model.data: (module, name, model, res_id), in creation order
+            ("base", "group_system", "res.groups", self.SYSTEM), ("base", "group_erp_manager", "res.groups", 3),
+            ("base", "model_res_partner", "ir.model", 80),
+            ("x_mcp", "group_ai_conversational", "res.groups", self.CHAT),
+            ("x_mcp", "group_ai_settings", "res.groups", self.IMPLIES_ADMIN),
+            ("x_mcp", "model_x_mcp_user", "ir.model", 90),
+            ("example_addon", "model_x_chat_session", "ir.model", 91),
+            ("example_addon", "model_res_partner", "ir.model", 80)]
+
+    def request(self, spec: Any) -> Any:
+        from tests.unit.test_verify_adapter_odoo import answer
+
+        params = (spec.json or {}).get("params") or {}
+        if spec.path == "/web/session/authenticate":
+            uid = {"admin": 2, "pyspector-attacker": 7}[params["login"]]
+            sid = "sid%d" % (len(self.sessions) + 1)
+            self.sessions[sid] = uid
+            return answer({"jsonrpc": "2.0", "id": 1, "result": {"uid": uid}}, cookie=sid)
+        model, method, args, kwargs = params["model"], params["method"], params["args"], params.get("kwargs") or {}
+        return answer({"jsonrpc": "2.0", "id": 1, "result": self.call(model, method, args, kwargs)})
+
+    def call(self, model: str, method: str, args: List[Any], kwargs: Dict[str, Any]) -> Any:
+        if (model, method) == ("res.users", "search_read"):
+            return [{"id": 7}]
+        if (model, method) == ("ir.model.fields", "search_read"):
+            return [{"name": "group_ids", "store": True}, {"name": "all_group_ids", "store": False}]
+        if (model, method) == ("ir.model.data", "search_read"):
+            rows = [{"module": m, "name": n, "model": t, "res_id": r} for m, n, t, r in self.data]
+            for field, op, value in args[0]:
+                rows = [r for r in rows if (r[field] in value if op == "in" else r[field] == value)]
+            return rows[: kwargs.get("limit") or None]
+        if (model, method) == ("res.users", "write"):
+            for command, gid in args[1]["group_ids"]:
+                if command == 4 and gid not in self.groups[7]:
+                    self.groups[7].append(gid)
+                elif command == 3 and gid in self.groups[7]:
+                    self.groups[7].remove(gid)
+            return True
+        if (model, method) == ("res.users", "read"):
+            implied = [self.SYSTEM] if self.IMPLIES_ADMIN in self.groups[7] else []
+            return [{"id": 7, "all_group_ids": self.groups[7] + implied}]
+        if method == "create":
+            self.created.append((model, args[0]))
+            return [100 + len(self.created)]
+        raise AssertionError((model, method))
+
+
+def granted_app(tmp_path: Path):
+    (tmp_path / "repo").mkdir()
+    root = repository(tmp_path / "repo")
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    app.notes.append("odoo: fetched x_mcp, which example_addon depends on and the repository does not hold, from ...")
+    route = app.routes[0]
+    route.extras["odoo_attacker"] = {"login": "pyspector-attacker", "password": "p"}
+    return app, route
+
+
+OBSERVED_PRECONDITIONS = {
+    "groups": ["x_mcp.group_ai_conversational"],
+    "records": [{"model": "x.mcp.user", "values": {"user_id": "{{ATTACKER}}", "mcp_api_key_hash": "k"}, "as": "key"},
+                {"model": "x.chat.session", "values": {"user_id": "{{ATTACKER}}"}, "as": "session"}],
+    "siblings_from": {"session_id": "session"}}
+
+
+def test_the_administrator_grants_the_installs_own_access_and_creates_the_attackers_records(tmp_path):
+    """The form of an online run: a route refuses a user without the group and the API-key record of a dependency
+    addon, and saves into a session the user owns.  The administrator grants and creates them; the calls are setup
+    steps between the administrator's and the attacker's sign-in, and the session's id fills the request."""
+    from pyspector.verify.adapters.odoo import ADMIN as ADMIN_ACCOUNT
+
+    app, route = granted_app(tmp_path)
+    odoo = PreconditionOdoo()
+    applied = ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    assert odoo.groups[7] == [1, PreconditionOdoo.CHAT]
+    assert odoo.created == [("x.mcp.user", {"user_id": 7, "mcp_api_key_hash": "k"}),
+                            ("x.chat.session", {"user_id": 7})]
+    assert applied["siblings"] == {"session_id": "102"}
+    steps = applied["setup"]
+    assert steps[0]["json"]["params"]["login"] == ADMIN_ACCOUNT[0]
+    assert [s["json"]["params"].get("method") for s in steps[1:-1]] == ["write", "create", "create"]
+    assert steps[-1]["json"]["params"]["login"] == "pyspector-attacker"
+    assert "granted the attacker x_mcp.group_ai_conversational" in applied["summary"]
+    assert "x.chat.session 102" in applied["summary"] and "session_id=102" in applied["summary"]
+
+
+def test_preconditions_never_make_the_attacker_an_administrator_nor_touch_odoos_own_models(tmp_path):
+    from pyspector.verify.adapters.base import PreconditionRefused
+
+    app, route = granted_app(tmp_path)
+    odoo = PreconditionOdoo()
+    with pytest.raises(PreconditionRefused, match="administrator"):
+        ADAPTER.apply_preconditions(app, route, odoo, {"groups": ["x_mcp.group_ai_settings"], "records": [],
+                                                       "siblings_from": {}})
+    assert odoo.groups[7] == [1]                                       # the grant was taken back
+    with pytest.raises(PreconditionRefused, match="no model"):
+        ADAPTER.apply_preconditions(app, route, odoo, {"groups": [], "records": [
+            {"model": "res.partner", "values": {"name": "x"}, "as": "p"}], "siblings_from": {}})
+    with pytest.raises(PreconditionRefused, match="no group"):
+        ADAPTER.apply_preconditions(app, route, odoo, {"groups": ["base.group_system"], "records": [],
+                                                       "siblings_from": {}})
