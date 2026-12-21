@@ -731,6 +731,13 @@ def set_input(req: RequestSpec, name: str, value: str, *, location: Optional[str
     return done
 
 
+def set_data_input(req: RequestSpec, name: str, value: str) -> bool:
+    """Set the input ``name`` where the request carries its data (JSON, form, query), never a header or cookie of the
+    same name, which is the framework's own: Odoo's session cookie is ``session_id`` too, and a chat session's id set
+    there signed the attacker out ("Odoo Session Expired")."""
+    return any([set_input(req, name, value, location=where) for where in ("json", "form", "query")])
+
+
 #: where the attacker value goes in an entry shape (``RequestRecipe.entry_shape``)
 ENTRY_PLACEHOLDER = "{{PAYLOAD}}"
 

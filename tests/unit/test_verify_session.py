@@ -472,7 +472,7 @@ def test_a_replay_names_the_record_its_own_setup_created():
     """The form of an online run: the attacker's chat session was created as record 2 in the verification sandbox (a
     refused attempt had used number 1), and every fix proof replayed the exploit naming session 2, which the fresh
     sandbox numbered 1: "Session not found", so "the original exploit did not reproduce on the vulnerable tree"."""
-    from pyspector.verify.adapters.odoo import call_kw, rpc
+    from pyspector.verify.adapters.odoo import call_kw, login, rpc
     from pyspector.verify.engine import VerificationEngine
     from pyspector.verify.models import ControlSpec, ExploitPlan, SinkTarget
 
@@ -482,6 +482,9 @@ def test_a_replay_names_the_record_its_own_setup_created():
 
         def request(self, spec):
             params = (spec.json or {}).get("params") or {}
+            if spec.path == "/web/session/authenticate":
+                return response(200, {"jsonrpc": "2.0", "id": 1, "result": {"uid": 5}},
+                                cookies=["session_id=attacker-cookie; Path=/; HttpOnly"])
             if params.get("model") == "x.chat.session":
                 self.sessions.append(len(self.sessions) + 1)
                 return response(200, {"jsonrpc": "2.0", "id": 1, "result": self.sessions[-1]})
@@ -490,16 +493,19 @@ def test_a_replay_names_the_record_its_own_setup_created():
 
     create = call_kw("x.chat.session", "create", [{"user_id": 5, "name": "New chat"}])
     create.result_into = "session_id"
+    signin = login("pyspector", "pyspector-attacker", "p")
     stored = ExploitPlan(
         plan_id="p", finding_id="f", family="redos", verifier="redos", framework="odoo",
         sink=SinkTarget(sink_id="s", file="x/models/session.py", line=264, call="re.sub"),
         request=rpc("/x/sessions/save", {"session_id": 2, "messages": "x"}),
         controls=[ControlSpec(name="negative", kind="negative",
                               request=rpc("/x/sessions/save", {"session_id": 2, "messages": "y"}))],
-        setup=[create])
+        setup=[signin, create])
     stored = ExploitPlan.from_dict(stored.to_dict())                # what the fix proof replays, in another sandbox
     fresh, engine = FreshDatabase(), VerificationEngine(Path("."))
     engine._drop_carried_session(stored)
     engine._carry_session(stored, engine._run_setup(stored.setup, fresh))
     assert stored.request.json["params"]["session_id"] == 1 == stored.controls[0].request.json["params"]["session_id"]
     assert json.loads(fresh.request(stored.request).body)["result"] == {"status": "ok"}
+    # Odoo's own session cookie is named session_id too: the record's id never replaces it (run 20: "Session Expired")
+    assert stored.request.cookies["session_id"] == "attacker-cookie" == stored.controls[0].request.cookies["session_id"]

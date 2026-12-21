@@ -105,7 +105,7 @@ from pyspector.verify.recipes_runtime import (
     RequestRecipe,
     UnknownOperatorError,
     apply_hint,
-    set_input,
+    set_data_input,
 )
 from pyspector.verify.adapters.environment import (
     apply_declared_environment,
@@ -1692,9 +1692,9 @@ class VerificationEngine:
             _session_over_placeholders(control.request, session, tokens)
         for name, value in session.inputs.items():
             # the record a setup step created (a replay's database numbers it anew): the exploit and its controls name it
-            set_input(plan.request, name, value)
+            set_data_input(plan.request, name, value)
             for control in plan.controls:
-                set_input(control.request, name, value)
+                set_data_input(control.request, name, value)
         recorded = getattr(plan, "session", None) or {}
         carried = {"headers": set(recorded.get("headers") or []), "cookies": set(recorded.get("cookies") or [])}
         carried["headers"] |= {h for h in session.headers

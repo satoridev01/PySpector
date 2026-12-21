@@ -939,6 +939,11 @@ class PreconditionOdoo:
             return answer({"jsonrpc": "2.0", "id": 1, "result": {"uid": uid}}, cookie=sid)
         model, method, args, kwargs = params["model"], params["method"], params["args"], params.get("kwargs") or {}
         uid = self.sessions.get(spec.cookies.get("session_id", ""))
+        # Odoo validates the fields before a record rule refuses the record (the online run's order)
+        unknown = [f for f in (args[0] if method == "create" else {}) if f.endswith("_data")]
+        if unknown:
+            return answer({"jsonrpc": "2.0", "id": 1, "error": {"data": {
+                "name": "builtins.ValueError", "message": "Invalid field %r on model %r" % (unknown[0], model)}}})
         if method == "create" and model in self.owner_only and uid != args[0].get("user_id"):
             return answer({"jsonrpc": "2.0", "id": 1, "error": {"data": {
                 "name": "odoo.exceptions.AccessError", "message": "Uh-oh! ... doesn't have 'create' access to"}}})
@@ -1167,3 +1172,20 @@ def test_a_record_the_addon_allows_once_per_user_is_the_attackers_own_when_it_ex
     assert again["siblings"] == {"session_id": "103"}
     assert [s["path"].rsplit("/", 2)[-2] for s in again["setup"] if s["path"].endswith("/create")] == [
         "x.mcp.user", "x.chat.session"]
+
+
+
+def test_a_record_with_a_field_its_model_has_not_fails_even_when_the_attacker_has_one(tmp_path):
+    """The form of an online run: a suggestion stored the session's history under a field the model has not
+    (``messages_data``); the create failed, and the attacker's session another suggestion had made was taken for "the
+    one the addon allows", so the reproduction created nothing usable."""
+    from pyspector.verify.adapters.odoo import OdooRpcError
+
+    app, route = granted_app(tmp_path)
+    odoo = PreconditionOdoo(owner_only=("x.chat.session",), once_per_user=("x.mcp.user",))
+    ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    invented = {"records": [{"model": "x.chat.session", "as": "session",
+                             "values": {"user_id": "{{ATTACKER}}", "messages_data": "[]"}}],
+                "siblings_from": {"session_id": "session"}}
+    with pytest.raises(OdooRpcError, match="Invalid field"):
+        ADAPTER.apply_preconditions(app, route, odoo, invented)

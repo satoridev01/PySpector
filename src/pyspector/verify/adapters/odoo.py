@@ -1115,12 +1115,15 @@ class OdooAdapter(FrameworkAdapter):
                     created = attacker_client.call(model, "create", [values], record=True)
                     by, creation = by_attacker, attacker_client.sent[-1]
                 else:
-                    # the addon refuses a second record of the kind for the attacker ("An MCP record already exists
-                    # for this user": an earlier hint created it in this sandbox): the attacker's own is used, and
-                    # the creation stays a setup step for a replay's fresh database
+                    # the addon's own rule refuses a second record of the kind for the attacker (a UserError: "An MCP
+                    # record already exists for this user", an earlier hint created it in this sandbox): the
+                    # attacker's own is used, and the creation stays a setup step for a replay's fresh database.
+                    # Any other refusal (a field the model has not: "Invalid field") fails the preconditions
                     owner = [[name, "=", uid] for name, value in record["values"].items()
                              if value == ATTACKER_PLACEHOLDER]
-                    found = admin.call(model, "search", [owner], {"order": "id desc", "limit": 1}) if owner else []
+                    if not exc.name.endswith(".UserError") or not owner:
+                        raise
+                    found = admin.call(model, "search", [owner], {"order": "id desc", "limit": 1})
                     if not found:
                         raise
                     created, creation = found[0], call_kw(model, "create", [values])
@@ -1803,7 +1806,7 @@ def _setup_lines(base_url: str, prepared: Sequence[RequestSpec],
 def _naming(spec: RequestSpec, variables: Dict[str, str], build: Any) -> str:
     """``build(spec)`` (a ``curl`` command) with each input a setup step's record fills (``variables``) written as its
     shell variable: ``"session_id":'"$SESSION_ID"'`` inside the quoted JSON."""
-    from pyspector.verify.recipes_runtime import set_input
+    from pyspector.verify.recipes_runtime import set_data_input
 
     if not variables:
         return build(spec)
@@ -1811,7 +1814,7 @@ def _naming(spec: RequestSpec, variables: Dict[str, str], build: Any) -> str:
     markers = {}
     for name, variable in variables.items():
         marker = "@@PYSPECTOR_%s@@" % variable
-        if set_input(marked, name, marker):
+        if set_data_input(marked, name, marker):
             markers[marker] = variable
     command = build(marked)
     for marker, variable in markers.items():
