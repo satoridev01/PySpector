@@ -1056,15 +1056,44 @@ class OdooAdapter(FrameworkAdapter):
         """As the database's administrator: grant the attacker the groups (of the install's own addons, never one that
         makes it an administrator, :data:`ADMIN_GROUPS`) and create the records (of models the install's own addons
         created, ``{{ATTACKER}}`` the attacker's id, ``{{RECORD:alias}}`` an earlier record's); the calls made become
-        setup steps between the administrator's and the attacker's sign-in, sent again before every attempt."""
+        setup steps between the administrator's and the attacker's sign-in, sent again before every attempt.  What the
+        administrator's calls gave the attacker stays in the database, so it becomes every later plan's setup too
+        (``setup_requests``: the attacker's ``kept`` steps, this hint's plans included), recorded even when a later
+        step fails."""
         from pyspector.verify.adapters.base import PreconditionRefused
-        from pyspector.verify.ai_exploit import ATTACKER_PLACEHOLDER
 
         attacker = route.extras.get("odoo_attacker")
         if not isinstance(attacker, dict):
             raise PreconditionRefused("no signed-in attacker calls this route")
-        modules = install_addons(app)
         admin = _Client(running)
+        kept = attacker.get("kept")
+        earlier = list(attacker.get("kept_notes") or [])
+        try:
+            applied = self._apply_preconditions(app, running, attacker, admin, preconditions)
+        finally:
+            if isinstance(kept, list):
+                kept.extend(s.to_dict() for s in admin.sent if not s.result_into)
+        if isinstance(kept, list):
+            # the hint's own plans get the administrator's part from ``setup_requests`` like every later plan
+            own = [s for s in admin.sent if s.result_into]
+            applied["setup"] = (([login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in own] if own else [])
+                                + applied.pop("attacker_setup"))
+            if applied.get("granted"):
+                attacker["kept_notes"].append(applied["granted"])
+            if earlier:
+                applied["summary"] = "%s; the attacker also keeps what earlier hints gave it in this database (%s)" % (
+                    applied["summary"], "; ".join(earlier))
+        else:
+            applied.pop("attacker_setup")
+        applied.pop("granted", None)
+        return applied
+
+    def _apply_preconditions(self, app: AppModel, running: Any, attacker: Dict[str, Any], admin: "_Client",
+                             preconditions: Dict[str, Any]) -> Dict[str, Any]:
+        from pyspector.verify.adapters.base import PreconditionRefused
+        from pyspector.verify.ai_exploit import ATTACKER_PLACEHOLDER
+
+        modules = install_addons(app)
         admin.login(*ADMIN)
         found = admin.call("res.users", "search_read", [[["login", "=", attacker["login"]]]],
                            {"fields": ["id"], "limit": 1})
@@ -1088,6 +1117,7 @@ class OdooAdapter(FrameworkAdapter):
             now = set(admin.call("res.users", "read", [[uid], [effective]])[0].get(effective) or [])
             if admins & now:
                 admin.call("res.users", "write", [[uid], {field: [[3, g] for g in granted]}])
+                admin.sent.pop()                      # taken back: nothing the attacker keeps
                 raise PreconditionRefused("the groups would make the attacker an administrator")
         ids: Dict[str, int] = {}
         made: List[str] = []            # what the administrator created for the attacker
@@ -1149,9 +1179,9 @@ class OdooAdapter(FrameworkAdapter):
         siblings = {name: str(ids[alias]) for name, alias in (preconditions.get("siblings_from") or {}).items()}
         for name, alias in (preconditions.get("siblings_from") or {}).items():
             created_by[alias].result_into = name      # a replay names the record its own setup created
-        setup = ([login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in admin.sent]
-                 + [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()]
-                 + [s.to_dict() for s in (attacker_client.sent if attacker_client is not None else [])])
+        mine = [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()] + [
+            s.to_dict() for s in (attacker_client.sent if attacker_client is not None else [])]
+        setup = [login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in admin.sent] + mine
         granted = []
         if preconditions.get("groups"):
             granted.append("granted the attacker %s" % ", ".join(preconditions["groups"]))
@@ -1165,7 +1195,8 @@ class OdooAdapter(FrameworkAdapter):
             parts.append("the attacker already had %s (the addon allows one)" % ", ".join(reused))
         if siblings:
             parts.append("the request names %s" % ", ".join("%s=%s" % kv for kv in sorted(siblings.items())))
-        return {"siblings": siblings, "setup": setup,
+        return {"siblings": siblings, "setup": setup, "attacker_setup": mine,
+                "granted": parts[0] if granted else "",
                 "summary": "; ".join(parts) + " (an access the application itself offers, before the attack)"}
 
     # -- start ---------------------------------------------------------------------------------
@@ -1448,6 +1479,10 @@ class OdooAdapter(FrameworkAdapter):
             return []
         steps = [login(DATABASE, *ADMIN)]
         steps.extend(RequestSpec.from_dict(r) for r in attacker.get("prepared") or [] if isinstance(r, dict))
+        # what earlier preconditions gave the attacker in this database: a plan that relies on it sends it too, so its
+        # replay on a fresh database (a fix proof's) and its reproduction do (an online run verified a hint that asked
+        # for a session only, on the access an earlier finding's hint had granted, and its reproduction left it out)
+        steps.extend(RequestSpec.from_dict(r) for r in attacker.get("kept") or [] if isinstance(r, dict))
         steps.append(login(DATABASE, str(attacker["login"]), str(attacker["password"])))
         return steps
 
@@ -1482,9 +1517,14 @@ class OdooAdapter(FrameworkAdapter):
             return 0
         attacker = _attacker(admin, running)
         created = list(admin.sent)
+        # what preconditions give this attacker (its groups, the records the administrator creates for it) stays in the
+        # database: every later plan for it sends those steps too (``setup_requests``), one list for all its routes
+        kept: List[Dict[str, Any]] = []
+        notes: List[str] = []
         for route in signed_in:
             route.extras["odoo_attacker"] = {"login": attacker["login"], "password": attacker["password"],
-                                             "prepared": [r.to_dict() for r in created]}
+                                             "prepared": [r.to_dict() for r in created], "kept": kept,
+                                             "kept_notes": notes}
         if signed_in:
             app.notes.append("odoo: %d route(s) that need a signed-in user are called by %s, an internal user with "
                              "nothing but the base user group" % (len(signed_in), attacker["login"]))

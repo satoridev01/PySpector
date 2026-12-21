@@ -1247,3 +1247,40 @@ def test_a_findings_own_addon_comes_first_in_the_installs_context(tmp_path):
     assert len(models) == 25 and "res.partner" not in models                 # extended, not created by the install
     assert len(context["other_models"]) == 51 and "x.mcp.user" in context["other_models"]
     assert odoo.calls <= 7                                                    # not two calls per model
+
+
+def test_what_a_hint_gave_the_attacker_is_every_later_plans_setup(tmp_path):
+    """The form of an online run: one finding's hint had the administrator grant the attacker the addon's group and
+    create its API-key record; a later finding's hint asked for a session only and was verified on that access, and
+    its reproduction and every fix proof's fresh database lacked it ("Chatboo access denied")."""
+    from types import SimpleNamespace
+
+    from pyspector.verify.adapters.odoo import OdooRpcError
+
+    app, _public = granted_app(tmp_path)
+    route = next(r for r in app.routes if r.path == "/example/read")
+    kept: List[Dict[str, Any]] = []
+    route.extras["odoo_attacker"] = {"login": "pyspector-attacker", "password": "p", "prepared": [], "kept": kept,
+                                     "kept_notes": []}
+    odoo = PreconditionOdoo(owner_only=("x.chat.session",), once_per_user=("x.mcp.user",))
+    first = ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    assert [s["path"].rsplit("/", 2)[-2] for s in kept] == ["res.users", "res.users", "x.mcp.user"]
+    assert all(s["path"] != "/web/session/authenticate" for s in first["setup"][1:])   # the attacker's own part only
+    descriptor = SimpleNamespace(finding_id="pys1-" + "f" * 16)
+    later = ADAPTER.setup_requests(app, route, descriptor)
+    assert [s.path.rsplit("/", 2)[-2] for s in later[1:-1]] == ["res.users", "res.users", "x.mcp.user"]
+    assert later[-1].json["params"]["login"] == "pyspector-attacker"
+    session_only = {"records": [{"model": "x.chat.session", "as": "session",
+                                 "values": {"user_id": "{{ATTACKER}}", "messages": "[]"}}],
+                    "siblings_from": {"session_id": "session"}}
+    second = ADAPTER.apply_preconditions(app, route, odoo, session_only)
+    assert second["summary"].endswith("the attacker also keeps what earlier hints gave it in this database (the "
+                                      "database's administrator granted the attacker x_mcp.group_ai_conversational "
+                                      "and created x.mcp.user 101 for it)")
+    # a hint that fails after its grant still leaves the grant in the database, and in every later plan's setup
+    invented = {"groups": ["x_mcp.group_ai_conversational"],
+                "records": [{"model": "x.chat.session", "as": "session",
+                             "values": {"user_id": "{{ATTACKER}}", "messages_data": "[]"}}]}
+    with pytest.raises(OdooRpcError, match="Invalid field"):
+        ADAPTER.apply_preconditions(app, route, odoo, invented)
+    assert [s["path"].rsplit("/", 2)[-2] for s in kept][-2:] == ["res.users", "res.users"]

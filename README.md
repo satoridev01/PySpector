@@ -797,7 +797,9 @@ report; a record the application lets only its owner create (a record rule refus
 attacker itself, after its sign-in, and one the addon allows once per user that the attacker already has is reused.
 A request names a record a precondition created by the id the setup's own `create` answers, so a replay in a fresh
 sandbox (a fix proof's) and the reproduction script (`SESSION_ID=$(curl ... | sed ...)`) name the record they
-created. Odoo is the framework that supports it: only groups and models of the install's
+created. What the administrator granted or created for the attacker stays in the sandbox's database, so every later
+plan for that attacker sends those steps too (another finding's hint may rely on them without asking): each plan's
+setup holds everything its exploit relies on. Odoo is the framework that supports it: only groups and models of the install's
 own addons (outside the official image), never a group that makes the attacker an administrator (`base.group_system`,
 `base.group_erp_manager`, checked after granting); the model sees the install's groups and models with their stored
 fields, read from the running registry once per server (the finding's own addon's models first, then the install's
