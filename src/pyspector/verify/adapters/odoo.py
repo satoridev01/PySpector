@@ -891,7 +891,8 @@ class OdooAdapter(FrameworkAdapter):
         lanes = ["alternative"] + (["rescue"] if getattr(advisor, "lane_enabled", lambda _l: False)("rescue") else [])
         tried: List[Any] = []
         for lane in lanes:
-            answer = locate(missing, needed_by, series, repository, manifest or {}, lane=lane)
+            answer = locate(missing, needed_by, series, repository, manifest or {}, lane=lane,
+                            refusal=" ".join(found.group(0).split()))
             fresh = [src for src in answer.sources if src not in tried]
             events.emit("verify.start.ai_addon", lane=lane, model=answer.model, missing=missing,
                         needed_by=needed_by, sources=len(fresh), notes=answer.notes[:5],

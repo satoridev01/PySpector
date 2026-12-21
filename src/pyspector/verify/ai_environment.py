@@ -30,8 +30,10 @@ ADDON_NAME = re.compile(r"^[A-Za-z0-9_]{1,100}$")
 
 SYSTEM_PROMPT = (
     "You help a security scanner start Odoo addons in a disposable sandbox, so that its findings can be verified "
-    "against a running server. You answer with exactly one JSON object and nothing else. You never guess: a source "
-    "you are not confident holds the addon is left out, and an empty list is a good answer."
+    "against a running server. You answer with exactly one JSON object and nothing else. Every source you name is "
+    "cloned and checked before it is used (the addon's manifest must be there, installable, for the same series), so "
+    "a wrong one costs nothing: name the most plausible sources even when you are not certain, and leave the list "
+    "empty only when nothing plausible comes to mind."
 )
 
 
@@ -61,9 +63,9 @@ def public_repository(url: Optional[str]) -> Optional[str]:
 
 
 def build_prompt(missing: str, needed_by: str, series: Optional[str], repository: Optional[str],
-                 manifest: Dict[str, Any]) -> str:
-    """The user prompt (one JSON document): the addon Odoo lacks, the addon that depends on it with what its manifest
-    says about its origin, the repository being verified and the series."""
+                 manifest: Dict[str, Any], refusal: Optional[str] = None) -> str:
+    """The user prompt (one JSON document): Odoo's refusal as its log says it, the addon Odoo lacks, the addon that
+    depends on it with what its manifest says about its origin, the repository being verified and the series."""
     facts = {key: manifest[key] for key in ("name", "version", "author", "website", "depends", "license")
              if isinstance(manifest.get(key), (str, list))}
     return json.dumps({
@@ -71,6 +73,7 @@ def build_prompt(missing: str, needed_by: str, series: Optional[str], repository
                  "repository being verified. Name the public GitHub repositories that hold the addon `%s` "
                  "(a directory with this exact name and its __manifest__.py) for Odoo %s."
                  % (needed_by, missing, missing, series or "of the same series")),
+        "odoo_log": refusal,
         "missing_addon": missing,
         "needed_by": {"addon": needed_by, "manifest": facts},
         "repository_being_verified": repository,
@@ -82,11 +85,12 @@ def build_prompt(missing: str, needed_by: str, series: Optional[str], repository
                                                "repository root is the addon"}]},
         "rules": [
             "At most %d sources, the most likely first." % MAX_SOURCES,
-            "Only repositories you know hold an addon with exactly this technical name; the author of the addon "
-            "that depends on it often publishes it in another repository of theirs.",
-            "An empty list when you do not know: the scanner then reports that the addon does not install.",
+            "The author of the addon that depends on it often publishes the dependency in another repository of "
+            "theirs, named after the addon (the owner of the repository being verified, the author or website its "
+            "manifest names).",
             "Each source is cloned without credentials and used only when the addon's manifest is there, declares "
-            "the same series, and Odoo then starts.",
+            "the same series, and Odoo then starts; an empty list makes the scanner report that the addon does not "
+            "install.",
         ],
     }, indent=1, sort_keys=True)
 

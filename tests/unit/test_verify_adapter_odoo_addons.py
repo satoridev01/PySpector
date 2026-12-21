@@ -679,14 +679,17 @@ class AddonAdvisor:
         self.sources = {lane: [AddonSource(*s) for s in found] for lane, found in sources.items()}
         self.rescue = rescue
         self.asked = []
+        self.refusals = []
 
     def lane_enabled(self, lane):
         return lane == "alternative" or (lane == "rescue" and self.rescue)
 
-    def locate_addon_sources(self, missing, needed_by, series, repository, manifest, lane="alternative"):
+    def locate_addon_sources(self, missing, needed_by, series, repository, manifest, lane="alternative",
+                             refusal=None):
         from pyspector.verify.ai_exploit import AddonAnswer
 
         self.asked.append((lane, missing, needed_by, series, manifest.get("name")))
+        self.refusals.append(refusal)
         return AddonAnswer(sources=list(self.sources.get(lane, [])), model="model-" + lane)
 
 
@@ -734,6 +737,8 @@ def test_an_addon_the_repository_lacks_is_fetched_from_the_source_the_ai_lane_na
                for c in launch.install_commands)
     assert note.startswith("odoo: fetched x_base, which example_addon depends on") and "example/x_base" in note
     assert advisor.asked == [("alternative", "x_base", "example_addon", "19.0", "example_addon")]
+    assert advisor.refusals == ['You try to install module "example_addon" that depends on module "x_base". '
+                                'But the latter module is not available in your system.']
     assert ADAPTER.repair_start(app, launch, copy_dir, MISSING_DEPENDENCY_LOG, advisor, NullEventLog()) is None
 
 
