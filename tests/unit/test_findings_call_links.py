@@ -1,7 +1,9 @@
 """The real scanner on calls between functions: taint crosses a call only into the functions the call runs (its own
 module's, those it imports, the methods of the class or Odoo model its receiver is), never into another function
-that merely shares the name, and a scan says the same thing every time.  The forms are those of the framework
-fixtures and of an online run's addon repositories (the code is invented)."""
+that merely shares the name, and a scan says the same thing every time.  An argument reaches the parameter Python
+binds it to (by position or by name), a construction reaches ``__init__``, and ``self.attr`` is shared by the classes
+an object can be an instance of.  The forms are those of the framework fixtures, of an online run's addon
+repositories and of Odoo's own addons (the code is invented)."""
 from __future__ import annotations
 
 from typing import Dict, List, Set, Tuple
@@ -434,3 +436,260 @@ def test_an_override_returning_what_its_caller_passes_taints_no_other_caller():
              "x_guard/controllers/__init__.py": "from . import main\n", "x_guard/controllers/main.py": TICKETS}
     found = sinks(scan(files))
     assert ("x_guard/controllers/main.py", line_of(files, "x_guard/controllers/main.py", "# other search sink")) not in found
+
+
+SHAPES = """
+    import os
+
+    from odoo import http
+
+
+    class ShapeController(http.Controller):
+
+        @http.route('/x_shape/render', type='http', auth='public')
+        def render(self, name='', **kwargs):
+            self._convert(speed=1, svg=name)
+            return ''
+
+        def _convert(self, speed, svg):
+            os.system('convert ' + svg)  # keyword sink
+"""
+
+
+def test_a_keyword_argument_reaches_the_parameter_of_its_name():
+    """``self._convert(speed=1, svg=name)``: the handler's input reaches ``svg``."""
+    files = {"x_shape/__init__.py": "from . import controllers\n", "x_shape/controllers/__init__.py": "from . import shape\n",
+             "x_shape/controllers/shape.py": SHAPES}
+    found = sinks(scan(files))
+    assert ("x_shape/controllers/shape.py", line_of(files, "x_shape/controllers/shape.py", "# keyword sink")) in found
+
+
+VALIDATOR = """
+    import requests
+
+
+    class KeyValidator:
+        def __init__(self, host, timeout=5):
+            self.keys_url = 'https://' + host + '/keys'
+            self.timeout = timeout
+
+        def fetch_keys(self):
+            return requests.get(self.keys_url, timeout=self.timeout)  # constructor sink
+"""
+CHECKS = """
+    from odoo import http
+
+    from ..tools.validator import KeyValidator
+
+
+    class Checks(http.Controller):
+
+        @http.route('/x_check/keys', type='http', auth='public')
+        def keys(self, host='', **kwargs):
+            validator = KeyValidator(host)
+            validator.fetch_keys()
+            return ''
+"""
+
+
+def test_a_construction_passes_its_arguments_to_init_and_the_attributes_it_sets():
+    """``KeyValidator(host)`` runs ``__init__``, which keeps a URL built from ``host`` in ``self``: the method that
+    requests it reads the handler's input."""
+    files = {"x_check/__init__.py": "from . import controllers, tools\n",
+             "x_check/controllers/__init__.py": "from . import checks\n", "x_check/controllers/checks.py": CHECKS,
+             "x_check/tools/__init__.py": "from . import validator\n", "x_check/tools/validator.py": VALIDATOR}
+    found = sinks(scan(files))
+    assert ("x_check/tools/validator.py", line_of(files, "x_check/tools/validator.py", "# constructor sink")) in found
+
+
+FEED_ROUTE = """
+    from odoo import http
+    from odoo.http import request
+
+
+    class Feed(http.Controller):
+
+        @http.route('/x_feed/push', type='http', auth='public', csrf=False)
+        def push(self, summary='', **kwargs):
+            request.env['x.item'].sudo().browse(1)._apply_feed({'summary': summary})
+            return ''
+"""
+FEED_ITEM = """
+    from odoo import models
+
+
+    class Item(models.Model):
+        _inherit = 'x.item'
+
+        def _apply_feed(self, info):
+            self.summary = info['summary']
+"""
+ITEM = """
+    import os
+
+    from odoo import fields, models
+
+
+    class Item(models.Model):
+        _name = 'x.item'
+
+        summary = fields.Char()
+
+        def _publish(self):
+            os.system('publish ' + self.summary)  # field sink
+"""
+
+
+def test_a_field_one_addon_sets_is_read_by_the_classes_of_the_same_model_in_another():
+    """An addon extending ``x.item`` sets ``self.summary`` from the request; the model's own class, in another addon,
+    reads it: one record, whichever class's method runs."""
+    files = {"x_feed/__init__.py": "from . import controllers, models\n",
+             "x_feed/controllers/__init__.py": "from . import feed\n", "x_feed/controllers/feed.py": FEED_ROUTE,
+             "x_feed/models/__init__.py": "from . import item\n", "x_feed/models/item.py": FEED_ITEM,
+             "x_item/__init__.py": "from . import models\n", "x_item/models/__init__.py": "from . import item\n",
+             "x_item/models/item.py": ITEM}
+    found = sinks(scan(files))
+    assert ("x_item/models/item.py", line_of(files, "x_item/models/item.py", "# field sink")) in found
+
+
+BOOKING_ROUTES = """
+    from odoo import http
+    from odoo.http import request
+
+
+    class Booking(http.Controller):
+
+        @http.route('/x_book/<string:slug>', type='http', auth='public')
+        def page(self, slug, tz='UTC', **kwargs):
+            kind = self._get_kind(slug)
+            return self._render(kind, tz)
+
+        @http.route('/x_book/move/<string:token>', type='http', auth='public')
+        def move(self, token, tz='UTC', **kwargs):
+            booking = request.env['x.booking'].sudo().search([('token', '=', token)], limit=1)
+            return self._render(booking.kind_id, tz)
+
+        def _get_kind(self, slug):
+            Kind = request.env['x.kind'].sudo()
+            return Kind.search([('slug', '=', slug)], limit=1)
+
+        def _render(self, kind, tz):
+            return kind._slots(tz)
+"""
+KINDS = """
+    import os
+
+    from odoo import fields, models
+
+
+    class Kind(models.Model):
+        _name = 'x.kind'
+
+        slug = fields.Char()
+
+        def _slots(self, tz):
+            os.system('cal --tz ' + tz)  # typed parameter sink
+
+
+    class Booking(models.Model):
+        _name = 'x.booking'
+
+        token = fields.Char()
+        kind_id = fields.Many2one('x.kind', required=True)
+
+
+    class Room(models.Model):
+        _name = 'x.room'
+
+        def _slots(self, tz):
+            os.system('rooms --tz ' + tz)  # other model sink
+"""
+
+
+def test_a_parameter_holds_the_records_every_caller_passes_it():
+    """``_render(kind, tz)`` gets records of ``x.kind`` from both its callers (what ``_get_kind`` returns, a booking's
+    ``kind_id`` field): ``kind._slots(tz)`` runs that model's method, not another model's of the same name."""
+    files = {"x_book/__init__.py": "from . import controllers, models\n",
+             "x_book/controllers/__init__.py": "from . import booking\n",
+             "x_book/controllers/booking.py": BOOKING_ROUTES,
+             "x_book/models/__init__.py": "from . import kinds\n", "x_book/models/kinds.py": KINDS}
+    found = sinks(scan(files))
+    assert ("x_book/models/kinds.py", line_of(files, "x_book/models/kinds.py", "# typed parameter sink")) in found
+    assert ("x_book/models/kinds.py", line_of(files, "x_book/models/kinds.py", "# other model sink")) not in found
+
+
+SEARCH_WEBSITE = """
+    import os
+
+    from odoo import models
+
+
+    class Website(models.Model):
+        _inherit = 'website'
+
+        def _search_terms(self, kind, term):
+            os.system('grep ' + term)  # website sink
+"""
+JOBS = """
+    from odoo import http
+
+
+    class Jobs(http.Controller):
+
+        @http.route('/x_jobs', type='http', auth='public', website=True)
+        def jobs(self, search='', **kwargs):
+            self.env.website._search_terms('jobs', search)
+            return ''
+"""
+
+
+def test_the_current_website_is_a_record_of_the_website_model():
+    """``self.env.website`` (Odoo's ``Environment.website``) runs the ``website`` model's methods."""
+    files = {"x_jobs/__init__.py": "from . import controllers, models\n",
+             "x_jobs/controllers/__init__.py": "from . import jobs\n", "x_jobs/controllers/jobs.py": JOBS,
+             "x_jobs/models/__init__.py": "from . import website\n", "x_jobs/models/website.py": SEARCH_WEBSITE}
+    found = sinks(scan(files))
+    assert ("x_jobs/models/website.py", line_of(files, "x_jobs/models/website.py", "# website sink")) in found
+
+
+AUDIT_LOG = """
+    import os
+
+    from odoo import SUPERUSER_ID, api, models
+
+
+    class AuditLog(models.Model):
+        _name = 'x.audit.log'
+
+        def _write_separately(self, registry, vals_list):
+            with registry.cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                env[self._name].create(vals_list)
+
+        @api.model_create_multi
+        def create(self, vals_list):
+            os.system('audit ' + str(vals_list))  # own model create sink
+            return super().create(vals_list)
+"""
+AUDIT_ROUTE = """
+    from odoo import http
+    from odoo.http import request
+
+
+    class Audit(http.Controller):
+
+        @http.route('/x_audit/note', type='http', auth='public', csrf=False)
+        def note(self, note='', **kwargs):
+            request.env['x.audit.log'].sudo()._write_separately(request.env.registry, [{'note': note}])
+            return ''
+"""
+
+
+def test_the_environment_indexed_by_a_record_s_own_name_is_its_model():
+    """``env[self._name].create(...)`` creates records of the model ``self`` belongs to."""
+    files = {"x_audit/__init__.py": "from . import controllers, models\n",
+             "x_audit/controllers/__init__.py": "from . import audit\n", "x_audit/controllers/audit.py": AUDIT_ROUTE,
+             "x_audit/models/__init__.py": "from . import audit_log\n", "x_audit/models/audit_log.py": AUDIT_LOG}
+    found = sinks(scan(files))
+    assert ("x_audit/models/audit_log.py",
+            line_of(files, "x_audit/models/audit_log.py", "# own model create sink")) in found

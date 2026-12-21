@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use super::enrich::ProbeMap;
 use super::provenance::{holds_odoo_domain, is_source_call, merge_preds, odoo_key, FlowCx, FnEnv, FuncProvOut, GlobalProv, ProbeRecord};
 use super::sem::astutil::{const_str, fstr, function_params, subscript_key, walk};
-use super::sem::calls::CallResolver;
+use super::sem::calls::{CallResolver, ParamLayout};
 use super::sem::flow::shape_of;
 use super::sem::models;
 use super::sem::payload::{self, SinkSite, TaintFinding};
@@ -155,17 +155,17 @@ pub(super) struct FunctionSummary {
     pub(super) returns_external_taint: bool,
     /// True if the function returns a value the request-object model taints (`TaintOrigin::ReqInput`), its own reads
     pub(super) returns_req_input: bool,
-    /// Bit `i`: the function returns a value derived from its positional argument `i` (`TaintOrigin::Param`), so a
-    /// call's result carries the taint of that call's own argument `i`
+    /// Bit `i`: the function returns a value derived from the parameter in slot `i` of its `ParamLayout`
+    /// (`TaintOrigin::Param`), so a call's result carries the taint of the argument that call binds to it
     pub(super) returns_params: u64,
 }
 
-/// The most positional arguments whose flow to a `return` a summary records.
+/// The most parameters (`ParamLayout` slots) whose flow to a `return` a summary records.
 const MAX_SUMMARY_PARAMS: usize = 64;
 
 /// The taint the result of `call` carries by the summaries of the functions it can run (`sem::calls`): their own
 /// returned taint, and the taint of the call's own arguments they return. `None` when the call runs no function of
-/// the project.
+/// the project, or constructs an instance (its value is the instance, not what `__init__` returns).
 pub(super) fn call_result_origins(
     call: &AstNode,
     state: &TaintState,
@@ -174,9 +174,11 @@ pub(super) fn call_result_origins(
     global_ctx: &GlobalTaintContext,
     file: u32,
 ) -> Option<HashSet<TaintOrigin>> {
+    if global_ctx.calls.is_construction(file, call) {
+        return None;
+    }
     let mut resolved = false;
     let mut out: HashSet<TaintOrigin> = HashSet::new();
-    let args = call.children.get("args").map(|a| a.as_slice()).unwrap_or(&[]);
     for callee in global_ctx.calls.targets(file, call) {
         resolved = true;
         let summary = match global_ctx.summaries.get(callee) {
@@ -189,9 +191,13 @@ pub(super) fn call_result_origins(
         if summary.returns_req_input {
             out.insert(TaintOrigin::ReqInput);
         }
-        if summary.returns_params != 0 {
-            for (i, arg) in args.iter().enumerate().take(MAX_SUMMARY_PARAMS) {
-                if summary.returns_params & (1u64 << i) != 0 {
+        let layout = match global_ctx.calls.layout(callee) {
+            Some(l) if summary.returns_params != 0 => l,
+            _ => continue,
+        };
+        for slot in 0..layout.names.len().min(MAX_SUMMARY_PARAMS) {
+            if summary.returns_params & (1u64 << slot) != 0 {
+                if let Some(arg) = layout.argument(call, slot) {
                     for name in extract_names(arg, rq) {
                         if let Some(o) = state.get(&name) {
                             out.extend(o.iter().cloned());
@@ -203,6 +209,22 @@ pub(super) fn call_result_origins(
         }
     }
     if resolved { Some(out) } else { None }
+}
+
+/// The classes whose methods assigned `self.<attr>` a value with an origin `keep` accepts (sorted).
+fn classes_with_attr(attrs: &HashMap<(u32, String), HashSet<TaintOrigin>>, keep: impl Fn(&TaintOrigin) -> bool) -> Vec<u32> {
+    let mut out: Vec<u32> = attrs.iter().filter(|(_, o)| o.iter().any(|x| keep(x))).map(|((c, _), _)| *c).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Does the function with id `func_id` read through `self` an attribute a method of one of `writers` assigned?
+fn reads_attr_of(calls: &CallResolver, func_id: &str, writers: &[u32]) -> bool {
+    match calls.self_class(func_id) {
+        Some(c) => writers.iter().any(|w| calls.shares_self(c, *w)),
+        None => false,
+    }
 }
 
 /// Global context for inter-procedural analysis
@@ -217,8 +239,9 @@ pub(super) struct GlobalTaintContext<'s, 'a> {
     /// conditions of an Odoo search domain handed to a local callback).
     call_site_taints: HashMap<String, Vec<HashSet<TaintOrigin>>>,
 
-    /// Class attribute taint: maps (file_prefix, attr_name) → taint origins.
-    class_attr_taints: HashMap<(String, String), HashSet<TaintOrigin>>,
+    /// Class attribute taint: (class number, attribute) → the origins a method of that class assigned `self.attr`
+    /// (read by the methods of the classes sharing its `self`, `CallResolver::shares_self`).
+    class_attr_taints: HashMap<(u32, String), HashSet<TaintOrigin>>,
 
     /// CFG cache: pre-built control flow graphs for all functions.
     /// build_cfg() is expensive (AST traversal + graph construction).
@@ -379,16 +402,8 @@ pub fn analyze_program_for_taint(
         // (`rule` below); taint that only the request model knows (`ReqInput`) triggers the analysis too,
         // but such a function ("req-only") may only contribute `ReqInput` information to the global
         // state, so the established part of the state evolves exactly as it always did.
-        let files_with_rule_class_attr: std::collections::HashSet<&str> = global_ctx.class_attr_taints
-            .iter()
-            .filter(|(_, origins)| origins.iter().any(|o| *o != TaintOrigin::ReqInput))
-            .map(|((file, _), _)| file.as_str())
-            .collect();
-        let files_with_req_class_attr: std::collections::HashSet<&str> = global_ctx.class_attr_taints
-            .iter()
-            .filter(|(_, origins)| origins.contains(&TaintOrigin::ReqInput))
-            .map(|((file, _), _)| file.as_str())
-            .collect();
+        let classes_with_rule_attr = classes_with_attr(&global_ctx.class_attr_taints, |o| *o != TaintOrigin::ReqInput);
+        let classes_with_req_attr = classes_with_attr(&global_ctx.class_attr_taints, |o| *o == TaintOrigin::ReqInput);
         let rule_trigger = |func_id: &str, func_node: &AstNode| -> bool {
             let file_path = func_id.split("::").next().unwrap_or("");
             let content = call_graph.file_contents.get(file_path).map(|c| c.as_str());
@@ -398,17 +413,16 @@ pub fn analyze_program_for_taint(
                 || !odoo_route_params(global_ctx.sem, file_path, content, func_node).is_empty()
                 || global_ctx.call_site_taints.get(func_id).map_or(false, |s| has_rule_origin(s))
                 || global_ctx.call_site_taints.get(&callback_key(func_id)).map_or(false, |s| has_rule_origin(s))
-                || files_with_rule_class_attr.contains(file_path)
+                || reads_attr_of(calls, func_id, &classes_with_rule_attr)
         };
         let req_trigger = |func_id: &str, _func_node: &AstNode| -> bool {
-            let file_path = func_id.split("::").next().unwrap_or("");
             global_ctx.call_site_taints.get(func_id).map_or(false, |s| has_req_origin(s))
-                || files_with_req_class_attr.contains(file_path)
+                || reads_attr_of(calls, func_id, &classes_with_req_attr)
         };
 
         let iter_results: Vec<(String, FunctionSummary,
                                 HashMap<String, Vec<HashSet<TaintOrigin>>>,
-                                HashMap<(String, String), HashSet<TaintOrigin>>,
+                                HashMap<(u32, String), HashSet<TaintOrigin>>,
                                 FuncProvOut,
                                 bool)> =
             call_graph.functions
@@ -524,11 +538,7 @@ pub fn analyze_program_for_taint(
 
     let t_final_start = std::time::Instant::now();
     let parallel_issues: Vec<(Vec<Issue>, Vec<ProbeRecord>)> = if use_file_filter {
-        let files_with_req_class_attr: std::collections::HashSet<&str> = global_ctx.class_attr_taints
-            .iter()
-            .filter(|(_, origins)| origins.contains(&TaintOrigin::ReqInput))
-            .map(|((file, _), _)| file.as_str())
-            .collect();
+        let classes_with_req_attr = classes_with_attr(&global_ctx.class_attr_taints, |o| *o == TaintOrigin::ReqInput);
         // (function, additive_only): functions the established filter keeps are analysed as always; the
         // ones only the request model keeps report additive findings only
         let final_func_ids: Vec<(&String, bool)> = call_graph.functions
@@ -553,7 +563,7 @@ pub fn analyze_program_for_taint(
                 }
                 if request_active_files.contains(file_path)
                     || call_sites.map_or(false, |s| has_req_origin(s))
-                    || files_with_req_class_attr.contains(file_path)
+                    || reads_attr_of(calls, func_id, &classes_with_req_attr)
                 {
                     return Some((func_id, true));
                 }
@@ -649,8 +659,8 @@ pub fn analyze_program_for_taint(
 
 /// Return type: (summary, call_site_taints, class_attr_taints, issues)
 /// - call_site_taints: Map<callee id, Vec<taint_per_param>> — collected at each call site, for each function the
-///   call can run (`sem::calls`)
-/// - class_attr_taints: Map<(file, attr), origins> — from `self.attr = tainted` assignments
+///   call can run (`sem::calls`), in the slots of the callee's `ParamLayout`
+/// - class_attr_taints: Map<(class number, attr), origins> — from `self.attr = tainted` assignments
 fn analyze_function_taint(
     cfg: &ControlFlowGraph,
     func_id: &str,
@@ -662,7 +672,7 @@ fn analyze_function_taint(
     emit: bool,
     additive_only: bool,
     summary_mode: bool,
-) -> (FunctionSummary, HashMap<String, Vec<HashSet<TaintOrigin>>>, HashMap<(String, String), HashSet<TaintOrigin>>, Vec<Issue>, FuncProvOut) {
+) -> (FunctionSummary, HashMap<String, Vec<HashSet<TaintOrigin>>>, HashMap<(u32, String), HashSet<TaintOrigin>>, Vec<Issue>, FuncProvOut) {
     let mut ctx = TaintContext::new();
     let mut env = FnEnv::new(global_ctx.sem, file_path, func_node, ruleset, emit, if emit { global_ctx.probe_lines.get(file_path) } else { None });
     env.additive_only = additive_only;
@@ -670,7 +680,8 @@ fn analyze_function_taint(
         // nothing in this function reads the request and nothing seeds it: unless request-model taint
         // reaches it from outside there is nothing to report
         let from_callers = global_ctx.call_site_taints.get(func_id).map_or(false, |s| has_req_origin(s));
-        let from_class = global_ctx.class_attr_taints.iter().any(|((f, _), o)| f == file_path && o.contains(&TaintOrigin::ReqInput));
+        let from_class = reads_attr_of(global_ctx.calls, func_id,
+            &classes_with_attr(&global_ctx.class_attr_taints, |o| *o == TaintOrigin::ReqInput));
         if !from_callers && !from_class {
             return (FunctionSummary::default(), HashMap::new(), HashMap::new(), Vec::new(), FuncProvOut::default());
         }
@@ -680,8 +691,6 @@ fn analyze_function_taint(
     let mut initial_prov = ProvMap::new();
     let param_nodes: HashMap<&str, &AstNode> = function_params(func_node).into_iter().collect();
     
-    // Extract parameters and initialize taint state
-    let params = extract_function_params(func_node);
     let mut initial_state = TaintState::new();
     
     // Seed 1: decorator-detected entry-point parameters.
@@ -759,21 +768,17 @@ fn analyze_function_taint(
     // Seed 2: inter-procedural call-site taint — if callers passed tainted args,
     // seed the matching parameters with their accumulated taint.
     //
-    // Self-offset: for methods where params[0] is "self" or "cls", call-site args
-    // are indexed without self (caller writes `obj.method(arg0)`, not `method(self, arg0)`).
-    // Shift recorded arg indices by 1 to align with the method's param list.
-    let self_offset = params.first().map(|p| p == "self" || p == "cls").unwrap_or(false) as usize;
+    // Call-site taint is recorded in the slots of the function's `ParamLayout`: the positional parameters (a method's
+    // `self`/`cls` left out: the caller writes `obj.method(arg0)`), then the keyword-only ones.
+    let layout = ParamLayout::of(func_node);
     // the calls that can run this function, and the tainted object that hands its conditions to this function as a
     // local callback (`domain.map_conditions(adapt_condition)`, see `map_conditions_callback`)
     let own_key = callback_key(func_id);
     if summary_mode {
-        // the summary is the function's, whoever calls it: its parameters hold the markers of their positions, and
+        // the summary is the function's, whoever calls it: its parameters hold the markers of their slots, and
         // what its callers pass them is theirs to apply (`call_result_origins`)
-        for (idx, name) in params.iter().enumerate().skip(self_offset) {
-            let i = idx - self_offset;
-            if i < MAX_SUMMARY_PARAMS {
-                initial_state.entry(name.clone()).or_insert_with(HashSet::new).insert(TaintOrigin::Param(i as u16));
-            }
+        for (i, name) in layout.names.iter().enumerate().take(MAX_SUMMARY_PARAMS) {
+            initial_state.entry(name.clone()).or_insert_with(HashSet::new).insert(TaintOrigin::Param(i as u16));
         }
     }
     let seed_keys: &[&str] = if summary_mode { &[] } else { &[func_id, own_key.as_str()] };
@@ -785,8 +790,7 @@ fn analyze_function_taint(
         let seed_cx = FlowCx::new(&env, ProvMap::new());
         for (i, origins) in param_taints.iter().enumerate() {
             if !origins.is_empty() {
-                let param_idx = i + self_offset;
-                if let Some(param_name) = params.get(param_idx) {
+                if let Some(param_name) = layout.names.get(i) {
                     let entry = initial_state.entry(param_name.clone()).or_insert_with(HashSet::new);
                     entry.extend(origins.iter().cloned());
                     if let Some(arg) = param_nodes.get(param_name.as_str()) {
@@ -800,17 +804,12 @@ fn analyze_function_taint(
         }
     }
 
-    // Seed 3: class attribute taint — if any method of this class (same file)
-    // assigned `self.attr = tainted` AND this function was seeded by call-site
-    // taint (i.e. it's in the taint chain), propagate those attributes here.
-    //
-    // Seed class attribute taints — always seed for same-file methods.
-    // Class attributes represent shared state within a class. Any method that could
-    // access these attributes should see their taint, regardless of whether it has
-    // initial_state. Scope guard was removed because cross-file FPs are caused by
-    // inter-proc arg propagation, not class_attr_taints seeding.
-    for ((attr_file, attr_name), origins) in &global_ctx.class_attr_taints {
-        if attr_file == file_path && !origins.is_empty() {
+    // Seed 3: class attribute taint — a method of a class that shares this function's `self` (the class, its
+    // bases, its subclasses, an Odoo model's classes: `CallResolver::shares_self`) assigned `self.attr = tainted`,
+    // in any file: this function reads it through `self`, whatever called it.
+    let own_class = global_ctx.calls.self_class(func_id);
+    for ((writer, attr_name), origins) in &global_ctx.class_attr_taints {
+        if own_class.map_or(false, |c| global_ctx.calls.shares_self(c, *writer)) && !origins.is_empty() {
             let key = format!("self.{}", attr_name);
             let entry = initial_state.entry(key).or_insert_with(HashSet::new);
             entry.extend(origins.iter().cloned());
@@ -818,7 +817,7 @@ fn analyze_function_taint(
             let entry2 = initial_state.entry(attr_name.clone()).or_insert_with(HashSet::new);
             entry2.extend(origins.iter().cloned());
             let seed_cx = FlowCx::new(&env, ProvMap::new());
-            let chain = global_ctx.gprov.class_attrs.get(&(attr_file.clone(), attr_name.clone()));
+            let chain = global_ctx.gprov.class_attrs.get(&(*writer, attr_name.clone()));
             let seeded = seed_cx.field_seed(chain, attr_name, func_node);
             offer(&mut initial_prov, &format!("self.{}", attr_name), seeded.clone());
             offer(&mut initial_prov, attr_name, seeded);
@@ -909,8 +908,8 @@ fn analyze_function_taint(
     let mut summary = FunctionSummary::default();
     // call_site_taints: callee_func_name → per-arg taint origins
     let mut call_site_taints: HashMap<String, Vec<HashSet<TaintOrigin>>> = HashMap::new();
-    // class_attr_taints: (file, attr_name) → origins from `self.attr = tainted`
-    let mut class_attr_taints: HashMap<(String, String), HashSet<TaintOrigin>> = HashMap::new();
+    // class_attr_taints: (class number, attr_name) → origins from `self.attr = tainted`
+    let mut class_attr_taints: HashMap<(u32, String), HashSet<TaintOrigin>> = HashMap::new();
 
     for block in cfg.blocks.values() {
         let entry_state = ctx.entry_states.get(&block.id).cloned().unwrap_or_default();
@@ -953,7 +952,7 @@ fn analyze_function_taint(
                                 .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
                                 .map(|s| s == "self")
                                 .unwrap_or(false);
-                            if is_self && !attr_name.is_empty() {
+                            if let (true, false, Some(writer)) = (is_self, attr_name.is_empty(), own_class) {
                                 // Get the value being assigned and check if it's tainted
                                 if let Some(val) = stmt.children.get("value").and_then(|v| v.get(0)) {
                                     let val_names = extract_names(val, &env.rq);
@@ -965,7 +964,7 @@ fn analyze_function_taint(
                                     }
                                     if !origins.is_empty() {
                                         class_attr_taints
-                                            .entry((file_path.to_string(), attr_name.to_string()))
+                                            .entry((writer, attr_name.to_string()))
                                             .or_insert_with(HashSet::new)
                                             .extend(origins.iter().cloned());
                                         // provenance: how the assigned value became tainted
@@ -973,9 +972,9 @@ fn analyze_function_taint(
                                         let chain = explained.map(|c| {
                                             c.push(cx.step(StepKind::Field, stmt, &format!("`self.{}` assigned a tainted value", attr_name)))
                                         });
-                                        let slot = prov_out.class_attrs.remove(&(file_path.to_string(), attr_name.to_string()));
+                                        let slot = prov_out.class_attrs.remove(&(writer, attr_name.to_string()));
                                         if let Some(best) = best_of(slot, chain) {
-                                            prov_out.class_attrs.insert((file_path.to_string(), attr_name.to_string()), best);
+                                            prov_out.class_attrs.insert((writer, attr_name.to_string()), best);
                                         }
                                     }
                                 }
@@ -992,38 +991,49 @@ fn analyze_function_taint(
             for call_node in call_nodes {
                 let lookup_names: Vec<&str> = global_ctx.calls.targets(env.file, call_node).collect();
 
-                if let (false, Some(args)) = (lookup_names.is_empty(), call_node.children.get("args")) {
-                    let mut param_taints: Vec<HashSet<TaintOrigin>> = Vec::new();
-                    let mut arg_chains: Vec<Option<Chain>> = Vec::new();
-                    for (i, arg) in args.iter().enumerate() {
+                if !lookup_names.is_empty() {
+                    // each argument's taint: the positional ones by position, the keyword ones by name (`**mapping`
+                    // binds no parameter the call names)
+                    let mut tainted_args: Vec<(Option<usize>, Option<&str>, HashSet<TaintOrigin>, Option<Chain>)> = Vec::new();
+                    let positional = call_node.children.get("args").map(|a| a.as_slice()).unwrap_or(&[]);
+                    let keywords = call_node.children.get("keywords").map(|a| a.as_slice()).unwrap_or(&[]);
+                    let bound = positional.iter().enumerate().map(|(i, a)| (Some(i), None, a)).chain(keywords.iter().filter_map(|k| {
+                        let name = fstr(k, "arg")?;
+                        k.children.get("value").and_then(|v| v.get(0)).map(|v| (None, Some(name), v))
+                    }));
+                    for (index, keyword, arg) in bound {
                         let mut origins: HashSet<TaintOrigin> = inline_source_origins(arg, &env.rq, ruleset);
                         for name in extract_names(arg, &env.rq) {
                             if let Some(o) = running_state.get(&name) {
                                 origins.extend(o.iter().filter(|o| o.is_attacker_controlled()).cloned());
                             }
                         }
-                        arg_chains.push(if origins.is_empty() {
-                            None
-                        } else {
-                            cx.call_arg_chain(call_node, i, arg, &running_state, ruleset, global_ctx)
-                        });
-                        param_taints.push(origins);
+                        if !origins.is_empty() {
+                            let chain = cx.call_arg_chain(call_node, index.unwrap_or(0), keyword, arg, &running_state, ruleset, global_ctx);
+                            tainted_args.push((index, keyword, origins, chain));
+                        }
                     }
-                    if param_taints.iter().any(|o| !o.is_empty()) {
-                        for key in &lookup_names {
-                            let entry = call_site_taints
-                                .entry(key.to_string())
-                                .or_insert_with(Vec::new);
-                            let needed = param_taints.len();
-                            if entry.len() < needed { entry.resize(needed, HashSet::new()); }
-                            for (i, origins) in param_taints.iter().enumerate() {
-                                entry[i].extend(origins.iter().cloned());
-                            }
+                    for key in &lookup_names {
+                        let layout = match global_ctx.calls.layout(key) {
+                            Some(l) => l,
+                            None => continue,
+                        };
+                        for (index, keyword, origins, chain) in &tainted_args {
+                            let slot = match (index, keyword) {
+                                (Some(i), _) => layout.positional_slot(*i),
+                                (None, Some(k)) => layout.keyword_slot(k),
+                                _ => None,
+                            };
+                            let slot = match slot {
+                                Some(s) => s,
+                                None => continue,
+                            };
+                            let entry = call_site_taints.entry(key.to_string()).or_insert_with(Vec::new);
+                            if entry.len() <= slot { entry.resize(slot + 1, HashSet::new()); }
+                            entry[slot].extend(origins.iter().cloned());
                             let pentry = prov_out.call_sites.entry(key.to_string()).or_default();
-                            if pentry.len() < needed { pentry.resize(needed, None); }
-                            for (i, c) in arg_chains.iter().enumerate() {
-                                pentry[i] = best_of(pentry[i].take(), c.clone());
-                            }
+                            if pentry.len() <= slot { pentry.resize(slot + 1, None); }
+                            pentry[slot] = best_of(pentry[slot].take(), chain.clone());
                         }
                     }
                 }
@@ -2532,20 +2542,6 @@ fn get_subscript_base_names(node: &AstNode, rq: &ReqView) -> Vec<String> {
     } else {
         Vec::new()
     }
-}
-
-fn extract_function_params(func_node: &AstNode) -> Vec<String> {
-    let mut params = Vec::new();
-    if let Some(args_node) = func_node.children.get("args").and_then(|v| v.get(0)) {
-        if let Some(args_list) = args_node.children.get("args") {
-            for arg in args_list {
-                if let Some(name) = arg.fields.get("arg").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
-                    params.push(name.to_string());
-                }
-            }
-        }
-    }
-    params
 }
 
 /// Every identifier mentioned anywhere in `node`, plus the synthetic `REQ_NAME` for each read of

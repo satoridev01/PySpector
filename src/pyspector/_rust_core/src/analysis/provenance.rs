@@ -36,8 +36,8 @@ pub struct GlobalProv {
     pub call_sites: HashMap<String, Vec<Option<Chain>>>,
     /// function id -> best chain from the source to a `return` of that function.
     pub returns: HashMap<String, Chain>,
-    /// (file, attribute) -> best chain ending at the `self.attr = ...` assignment.
-    pub class_attrs: HashMap<(String, String), Chain>,
+    /// (class number, attribute) -> best chain ending at the `self.attr = ...` assignment.
+    pub class_attrs: HashMap<(u32, String), Chain>,
 }
 
 /// Taint evidence for a call found by an AST/pattern rule: collected by observing the taint state at
@@ -56,7 +56,7 @@ pub struct ProbeRecord {
 pub struct FuncProvOut {
     pub call_sites: HashMap<String, Vec<Option<Chain>>>,
     pub ret: Option<Chain>,
-    pub class_attrs: HashMap<(String, String), Chain>,
+    pub class_attrs: HashMap<(u32, String), Chain>,
     pub probes: Vec<ProbeRecord>,
 }
 
@@ -442,7 +442,10 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         let mut best: Option<Chain> = None;
         for c in calls {
             let mut returned: Option<Chain> = None;
-            let args = c.children.get("args").map(|a| a.as_slice()).unwrap_or(&[]);
+            // a construction's value is the new instance, not what `__init__` returns
+            if g.calls.is_construction(self.env.file, c) {
+                continue;
+            }
             for callee in g.calls.targets(self.env.file, c) {
                 let summary = match g.summaries.get(callee) {
                     Some(s) => s,
@@ -451,9 +454,13 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
                 if summary.returns_external_taint || summary.returns_req_input {
                     returned = best_of(returned, g.gprov.returns.get(callee).cloned());
                 }
-                for (i, arg) in args.iter().enumerate().take(64) {
-                    if summary.returns_params & (1u64 << i) != 0 {
-                        returned = best_of(returned, self.explain_expr(arg, state, ruleset, g));
+                if let Some(layout) = g.calls.layout(callee) {
+                    for slot in 0..layout.names.len().min(64) {
+                        if summary.returns_params & (1u64 << slot) != 0 {
+                            if let Some(arg) = layout.argument(c, slot) {
+                                returned = best_of(returned, self.explain_expr(arg, state, ruleset, g));
+                            }
+                        }
                     }
                 }
             }
@@ -646,11 +653,16 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         }
     }
 
-    /// Chain explaining the taint of call argument `arg` of `call` (used for call-site seeding).
-    pub fn call_arg_chain(&self, call: &AstNode, index: usize, arg: &AstNode, state: &TaintState, ruleset: &RuleSet, g: &GlobalTaintContext) -> Option<Chain> {
+    /// Chain explaining the taint of call argument `arg` of `call` (used for call-site seeding): the positional
+    /// argument at `index`, or the keyword argument `keyword`.
+    pub fn call_arg_chain(&self, call: &AstNode, index: usize, keyword: Option<&str>, arg: &AstNode, state: &TaintState, ruleset: &RuleSet, g: &GlobalTaintContext) -> Option<Chain> {
         let base = self.explain_expr(arg, state, ruleset, g)?;
         let name = get_full_call_name(call);
-        Some(base.push(self.step(StepKind::CallArg, call, &format!("tainted argument {} passed to `{}`", index, name))))
+        let what = match keyword {
+            Some(k) => format!("tainted argument `{}=` passed to `{}`", k, name),
+            None => format!("tainted argument {} passed to `{}`", index, name),
+        };
+        Some(base.push(self.step(StepKind::CallArg, call, &what)))
     }
 }
 

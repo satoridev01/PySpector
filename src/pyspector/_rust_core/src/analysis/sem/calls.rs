@@ -5,8 +5,10 @@
 //!
 //! * `f(...)`: the `f` its scope defines (a nested `def` of an enclosing function, then the module's own), else the one
 //!   its module imports under that name from a module of the project (`from pkg.mod import g as f`, a star import,
-//!   through the modules that re-export it). A builtin, a class (its construction) or a name from outside the project
-//!   runs none.
+//!   through the modules that re-export it). A builtin or a name from outside the project runs none.
+//! * `C(...)` with `C` a class of the project (by name, through a module, a module-level alias): `C.__init__` as `C`
+//!   resolves it, which the call's arguments reach; the value of the call is the new instance, never what `__init__`
+//!   returns (`CallResolver::is_construction`).
 //! * `self.m(...)` / `cls.m(...)` in a method of class `C`: `m` as `C` resolves it (its own, else the first of its
 //!   bases in the project that defines it) and the overrides of `m` in `C`'s subclasses. On an Odoo model also every
 //!   class of the project that defines or extends the model, of the models it inherits (`_inherit`), of `base` (the
@@ -18,9 +20,12 @@
 //!   records of the same model (`sudo()`, `browse(...)`, `search(...)`, `with_context(...)`, ...): the classes of that
 //!   model. A recordset method on `self` keeps `self`'s model.
 //! * `x.m(...)` where `x` holds an instance of a class `C` of the project or records of a model: a local variable every
-//!   binding of which says so (`x = C(...)`, `x = env['model'].browse(...)`, `for x in records:`), a class attribute
-//!   bound to `C(...)` (`Entry.objects` after `objects = Manager()`), or what a function of the project returns when
-//!   all its `return`s agree (`signer = self._signer(...)`).
+//!   binding of which says so (`x = C(...)`, `x = env['model'].browse(...)`, `for x in records:`), a parameter every
+//!   call of the function that the project makes passes one (`self._render(booking.type_id)`), a class attribute
+//!   bound to `C(...)` (`Entry.objects` after `objects = Manager()`), what a function of the project returns when all
+//!   its `return`s agree (`signer = self._signer(...)`), a relational field of records (`self.partner_id`, declared
+//!   `fields.Many2one('res.partner')` by a class of the model or of a model it inherits), `env[self._name]` (the
+//!   records' own model) or `env.website` (Odoo's current website, records of `website`).
 //! * `mod.m(...)` with `mod` a module of the project (`from . import mod`, `import pkg.mod`, `pkg.mod` after
 //!   `import pkg.mod`): that module's `m`; `C.m(...)` with `C` a class of the project, or a module-level alias of one
 //!   (`AbstractModel = BaseModel`): `m` as `C` resolves it.
@@ -30,6 +35,13 @@
 //!
 //! A call is addressed by its file and source span: the control flow graph the engine walks holds copies of the
 //! statements, so the span, not the node, is what both share.
+//!
+//! An argument reaches the parameter Python binds it to (`ParamLayout`): a positional one the parameter at its
+//! position, a keyword one the parameter of its name.
+//!
+//! `self.attr` is the same attribute for the methods of every class an object can be an instance of while one of them
+//! runs (`CallResolver::shares_self`): the class, its bases, its subclasses, and on an Odoo model the classes of the
+//! records `self` can be (the classes `self.m(...)` reaches).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -54,15 +66,76 @@ const BASE_MODEL: &str = "base";
 const MAX_REEXPORT: usize = 4;
 /// How many classes deep a method is looked up through bases or subclasses.
 const MAX_CLASS_DEPTH: usize = 16;
-/// How many calls deep the value a function returns is followed (`signer = self._signer(...)` when `_signer` returns
-/// what another of its calls returned, ...).
-const RETURN_ROUNDS: usize = 3;
+/// How many calls deep the value a function returns, and the value its callers pass a parameter, are followed
+/// (`signer = self._signer(...)` when `_signer` returns what another of its calls returned, a parameter passed on to
+/// another function, ...).
+const TYPE_ROUNDS: usize = 3;
+/// The Odoo field types whose value is records of the model they name (`comodel_name`, or their first argument).
+const RELATIONAL_FIELDS: [&str; 3] = ["Many2one", "One2many", "Many2many"];
 
 /// A call's file (`SemIndex` index) and source span.
 type Span4 = (u32, i32, i32, i32, i32);
 
 fn span_of(file: usize, node: &AstNode) -> Span4 {
     (file as u32, node.lineno as i32, node.col_offset as i32, node.end_lineno as i32, node.end_col_offset as i32)
+}
+
+/// The parameters a call's arguments bind, in the order of the slots call-site taint is recorded in: the positional
+/// ones (`posonlyargs`, `args`; a method's `self`/`cls` left out, the call names it through its receiver), then the
+/// keyword-only ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParamLayout {
+    pub names: Vec<String>,
+    /// how many of `names` take a positional argument
+    pub positional: usize,
+    /// how many of `names` take a positional argument only (no keyword binds them)
+    pub posonly: usize,
+}
+
+impl ParamLayout {
+    pub fn of(func: &AstNode) -> ParamLayout {
+        let args = match child(func, "args") {
+            Some(a) => a,
+            None => return ParamLayout::default(),
+        };
+        let posonly: Vec<&str> = children(args, "posonlyargs").iter().filter_map(|a| fstr(a, "arg")).collect();
+        let mut positional: Vec<&str> = posonly.clone();
+        positional.extend(children(args, "args").iter().filter_map(|a| fstr(a, "arg")));
+        let mut posonly = posonly.len();
+        if matches!(positional.first(), Some(&"self") | Some(&"cls")) {
+            positional.remove(0);
+            posonly = posonly.saturating_sub(1);
+        }
+        let count = positional.len();
+        let mut names: Vec<String> = positional.into_iter().map(|n| n.to_string()).collect();
+        names.extend(children(args, "kwonlyargs").iter().filter_map(|a| fstr(a, "arg")).map(|n| n.to_string()));
+        ParamLayout { names, positional: count, posonly }
+    }
+
+    /// The slot of the `i`-th positional argument (none past the positional parameters: `*args` takes it).
+    pub fn positional_slot(&self, i: usize) -> Option<usize> {
+        if i < self.positional { Some(i) } else { None }
+    }
+
+    /// The slot of the keyword argument `name` (none for a positional-only parameter, or a name `**kwargs` takes).
+    pub fn keyword_slot(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name).filter(|k| *k >= self.posonly)
+    }
+
+    /// The argument of `call` its parameter in `slot` receives: the positional one at its position, else the keyword
+    /// one of its name.
+    pub fn argument<'n>(&self, call: &'n AstNode, slot: usize) -> Option<&'n AstNode> {
+        if slot < self.positional {
+            if let Some(a) = children(call, "args").get(slot) {
+                return Some(a);
+            }
+        }
+        if slot < self.posonly {
+            return None;
+        }
+        let name = self.names.get(slot)?;
+        children(call, "keywords").iter().find(|k| fstr(k, "arg") == Some(name.as_str())).and_then(|k| child(k, "value"))
+    }
 }
 
 /// The project functions each call of the analysed functions can run.
@@ -78,6 +151,14 @@ pub struct CallResolver {
     numbers: HashMap<String, u32>,
     /// Function number -> the functions with a call that can run it (sorted).
     callers: Vec<Box<[u32]>>,
+    /// Function number -> the parameters its calls' arguments bind.
+    layouts: Vec<ParamLayout>,
+    /// The calls that construct an instance of a class of the project (their targets are its `__init__`).
+    constructions: HashSet<Span4>,
+    /// Function number -> the class whose instance its `self` is (a method, or a function nested in one).
+    self_class: Vec<Option<u32>>,
+    /// Class number -> the classes whose methods can run on the same object as its own (sorted, itself included).
+    related: Vec<Box<[u32]>>,
 }
 
 impl CallResolver {
@@ -108,6 +189,27 @@ impl CallResolver {
         self.by_func.get(&(file as usize, func)).map(|i| self.ids[*i as usize].as_str())
     }
 
+    /// The parameters the arguments of a call to the function with id `id` bind.
+    pub fn layout(&self, id: &str) -> Option<&ParamLayout> {
+        self.numbers.get(id).map(|n| &self.layouts[*n as usize])
+    }
+
+    /// Does `call` construct an instance of a class of the project (`C(...)`)? Its value is that instance.
+    pub fn is_construction(&self, file: u32, call: &AstNode) -> bool {
+        let key = (file, call.lineno as i32, call.col_offset as i32, call.end_lineno as i32, call.end_col_offset as i32);
+        self.constructions.contains(&key)
+    }
+
+    /// The class whose instance `self` is in the function with id `id`.
+    pub fn self_class(&self, id: &str) -> Option<u32> {
+        self.numbers.get(id).and_then(|n| self.self_class[*n as usize])
+    }
+
+    /// Can a method of class `reader` read through `self` an attribute a method of class `writer` sets on `self`?
+    pub fn shares_self(&self, reader: u32, writer: u32) -> bool {
+        self.related.get(reader as usize).map_or(false, |r| r.binary_search(&writer).is_ok())
+    }
+
     pub fn build(sem: &SemIndex, functions: &[FuncEntry], root: &str) -> CallResolver {
         let mut ids = Vec::with_capacity(functions.len());
         let mut by_func = HashMap::with_capacity(functions.len());
@@ -116,28 +218,40 @@ impl CallResolver {
             by_func.insert((f.file, f.func), n as u32);
         }
         let mut project = Project::build(sem, &by_func, root);
-        // what each function returns, followed `RETURN_ROUNDS` calls deep
+        project.layouts = functions.iter().map(|f| ParamLayout::of(sem.index(f.file).funcs[f.func].node)).collect();
+        // what each function returns and what its callers pass its parameters, followed `TYPE_ROUNDS` calls deep
         project.rets = vec![Sym::Unknown; functions.len()];
-        for _ in 0..RETURN_ROUNDS {
+        for _ in 0..TYPE_ROUNDS {
             let rets: Vec<Sym> = functions.par_iter().map(|f| project.returns_of(f.file, f.func)).collect();
-            if rets == project.rets {
+            let passed: Vec<Vec<(u32, usize, Sym)>> =
+                functions.par_iter().map(|f| project.arguments_of(f.file, f.func)).collect();
+            let params = agreed_params(passed.into_iter().flatten(), &project.layouts);
+            if rets == project.rets && params == project.params {
                 break;
             }
             project.rets = rets;
+            project.params = params;
         }
-        let resolved: Vec<(u32, Span4, Box<[u32]>)> = functions
-            .par_iter()
-            .enumerate()
-            .flat_map_iter(|(n, f)| project.calls_of(f.file, f.func).into_iter().map(move |(span, t)| (n as u32, span, t)))
-            .collect();
-        let mut targets = HashMap::with_capacity(resolved.len());
+        let per_function: Vec<(Option<usize>, Vec<(Span4, Box<[u32]>, bool)>)> =
+            functions.par_iter().map(|f| project.calls_of(f.file, f.func)).collect();
+        let mut targets = HashMap::new();
+        let mut constructions = HashSet::new();
         let mut callers: Vec<Vec<u32>> = vec![Vec::new(); ids.len()];
-        for (caller, span, t) in resolved {
-            for callee in t.iter() {
-                callers[*callee as usize].push(caller);
+        let mut self_class = Vec::with_capacity(ids.len());
+        for (caller, (receiver, calls)) in per_function.into_iter().enumerate() {
+            self_class.push(receiver.map(|c| c as u32));
+            for (span, t, construction) in calls {
+                for callee in t.iter() {
+                    callers[*callee as usize].push(caller as u32);
+                }
+                if construction {
+                    constructions.insert(span);
+                }
+                targets.insert(span, t);
             }
-            targets.insert(span, t);
         }
+        let related = (0..project.classes.len()).into_par_iter().map(|c| project.related(c)).collect();
+        let layouts = std::mem::take(&mut project.layouts);
         let callers = callers
             .into_iter()
             .map(|mut c| {
@@ -147,7 +261,7 @@ impl CallResolver {
             })
             .collect();
         let numbers = ids.iter().enumerate().map(|(n, id)| (id.clone(), n as u32)).collect();
-        CallResolver { ids, by_func, targets, numbers, callers }
+        CallResolver { ids, by_func, targets, numbers, callers, layouts, constructions, self_class, related }
     }
 }
 
@@ -226,6 +340,13 @@ struct Project<'s, 'a> {
     /// function number -> what it returns (`Sym::SelfOf` for its receiver's records or instance: `return self`,
     /// `return self.browse()`), `Sym::Unknown` when its returns disagree
     rets: Vec<Sym>,
+    /// function number -> the parameters its calls' arguments bind
+    layouts: Vec<ParamLayout>,
+    /// function number -> what each of its parameters (`ParamLayout` slots) holds when every call of it the project
+    /// makes passes the same: records of a model, an instance or a class (`Sym::Unknown` otherwise)
+    params: HashMap<u32, Vec<Sym>>,
+    /// (class number, field) -> the model of the records an Odoo relational field the class declares holds
+    rel_fields: HashMap<(usize, String), String>,
 }
 
 impl<'s, 'a> Project<'s, 'a> {
@@ -296,6 +417,9 @@ impl<'s, 'a> Project<'s, 'a> {
             class_attrs: HashMap::new(),
             heirs: HashMap::new(),
             rets: Vec::new(),
+            layouts: Vec::new(),
+            params: HashMap::new(),
+            rel_fields: HashMap::new(),
         };
         // top-level classes by name
         for i in 0..n {
@@ -394,6 +518,9 @@ impl<'s, 'a> Project<'s, 'a> {
                     by_model.entry(model.clone()).or_default().push(no);
                     project.classes[no].model = Some(model);
                     project.classes[no].inherits = inherited_models(info.node);
+                    for (field, comodel) in project.relational_fields(i, info.node) {
+                        project.rel_fields.insert((no, field), comodel);
+                    }
                 }
             }
         }
@@ -462,6 +589,88 @@ impl<'s, 'a> Project<'s, 'a> {
         }
         project.heirs = heirs;
         project
+    }
+
+    /// The relational fields an Odoo model class declares (`partner_id = fields.Many2one('res.partner', ...)`, with
+    /// `fields` imported from `odoo`): (field, the model of the records it holds).
+    fn relational_fields(&self, file: usize, class: &AstNode) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for stmt in children(class, "body") {
+            let targets = children(stmt, "targets");
+            if stmt.node_type != "Assign" || targets.len() != 1 || targets[0].node_type != "Name" {
+                continue;
+            }
+            let call = match child(stmt, "value") {
+                Some(v) if v.node_type == "Call" => v,
+                _ => continue,
+            };
+            let func = match child(call, "func") {
+                Some(f) if f.node_type == "Attribute" && RELATIONAL_FIELDS.contains(&fstr(f, "attr").unwrap_or("")) => f,
+                _ => continue,
+            };
+            let from_odoo = child(func, "value").and_then(|v| fstr(v, "id")).and_then(|n| self.modules[file].imports.get(n))
+                .map_or(false, |imp| imp.level == 0 && imp.module == "odoo" && imp.name.as_deref() == Some("fields"));
+            if !from_odoo {
+                continue;
+            }
+            let comodel = children(call, "keywords").iter()
+                .find(|k| fstr(k, "arg") == Some("comodel_name"))
+                .and_then(|k| child(k, "value"))
+                .or_else(|| children(call, "args").first())
+                .and_then(const_str);
+            if let (Some(field), Some(comodel)) = (fstr(&targets[0], "id"), comodel) {
+                out.push((field.to_string(), comodel.to_string()));
+            }
+        }
+        out
+    }
+
+    /// The model of the records the relational field `field` of records of `model` holds: as a class of the model or
+    /// of a model it inherits declares it.
+    fn field_model(&self, model: &str, field: &str) -> Option<String> {
+        let family = self.families.get(model)?;
+        family.iter().find_map(|c| self.rel_fields.get(&(*c, field.to_string())).cloned())
+    }
+
+    /// What the calls in the own body of function `func` of `file` pass the parameters of the functions they can run:
+    /// (callee, `ParamLayout` slot, what the argument holds, as a parameter keeps it).
+    fn arguments_of(&self, file: usize, func: usize) -> Vec<(u32, usize, Sym)> {
+        let scope = Scope::new(self, file, func);
+        let mut out = Vec::new();
+        let node = self.sem.index(file).funcs[func].node;
+        walk(node, &mut |n| {
+            if std::ptr::eq(n, node) {
+                return true;
+            }
+            if matches!(n.node_type.as_str(), "FunctionDef" | "AsyncFunctionDef" | "ClassDef") {
+                return false;
+            }
+            if n.node_type == "Call" {
+                for callee in scope.call_targets(n) {
+                    let layout = &self.layouts[callee as usize];
+                    for slot in 0..layout.names.len() {
+                        if let Some(arg) = layout.argument(n, slot) {
+                            out.push((callee, slot, self.as_param(scope.value_symbol(arg))));
+                        }
+                    }
+                }
+            }
+            true
+        });
+        out
+    }
+
+    /// What a parameter holds when it is passed `sym`: records of a model, an instance or a class (the receiver of a
+    /// method passed on: its model's records, else an instance of its class).
+    fn as_param(&self, sym: Sym) -> Sym {
+        match sym {
+            s @ (Sym::Model(_) | Sym::Instance(_) | Sym::Class(_)) => s,
+            Sym::SelfOf(c) => match &self.classes[c].model {
+                Some(m) => Sym::Model(m.clone()),
+                None => Sym::Instance(c),
+            },
+            _ => Sym::Unknown,
+        }
     }
 
     /// Is `base` (a base class expression written in `file`) one of the ORM's model classes?
@@ -746,8 +955,9 @@ impl<'s, 'a> Project<'s, 'a> {
         }
     }
 
-    /// The spans of the calls in the own body of function `func` of `file`, each with the functions it can run.
-    fn calls_of(&self, file: usize, func: usize) -> Vec<(Span4, Box<[u32]>)> {
+    /// The class whose instance `self` is in function `func` of `file`, and the spans of the calls in its own body,
+    /// each with the functions it can run and whether it constructs an instance of a class of the project.
+    fn calls_of(&self, file: usize, func: usize) -> (Option<usize>, Vec<(Span4, Box<[u32]>, bool)>) {
         let scope = Scope::new(self, file, func);
         let mut out = Vec::new();
         let node = self.sem.index(file).funcs[func].node;
@@ -759,16 +969,56 @@ impl<'s, 'a> Project<'s, 'a> {
                 return false;
             }
             if n.node_type == "Call" {
+                let construction = scope.constructed(n).is_some();
                 let mut t = scope.call_targets(n);
                 if !t.is_empty() {
                     t.sort_unstable();
                     t.dedup();
-                    out.push((span_of(file, n), t.into_boxed_slice()));
+                    out.push((span_of(file, n), t.into_boxed_slice(), construction));
                 }
             }
             true
         });
-        out
+        (scope.receiver.as_ref().map(|(_, c)| *c), out)
+    }
+
+    /// The classes whose methods can run on the same object as a method of class `c` (`self.m(...)` reaches their
+    /// methods): `c`, its bases and its subclasses at any depth, and on an Odoo model the classes of the records
+    /// `self` can be (the model's family and its heirs). Sorted.
+    fn related(&self, c: usize) -> Box<[u32]> {
+        let mut out: Vec<u32> = vec![c as u32];
+        let mut walk_up: VecDeque<(usize, usize)> = VecDeque::from([(c, 0)]);
+        let mut walk_down: VecDeque<(usize, usize)> = VecDeque::from([(c, 0)]);
+        let mut seen: HashSet<usize> = HashSet::from([c]);
+        while let Some((k, depth)) = walk_up.pop_front() {
+            if depth < MAX_CLASS_DEPTH {
+                for b in &self.classes[k].bases {
+                    if seen.insert(*b) {
+                        out.push(*b as u32);
+                        walk_up.push_back((*b, depth + 1));
+                    }
+                }
+            }
+        }
+        let mut seen_down: HashSet<usize> = HashSet::from([c]);
+        while let Some((k, depth)) = walk_down.pop_front() {
+            if depth < MAX_CLASS_DEPTH {
+                for s in &self.subclasses[k] {
+                    if seen_down.insert(*s) {
+                        out.push(*s as u32);
+                        walk_down.push_back((*s, depth + 1));
+                    }
+                }
+            }
+        }
+        if let Some(model) = &self.classes[c].model {
+            let family = self.families.get(model).map(|v| v.as_slice()).unwrap_or(&[]);
+            let heirs = self.heirs.get(model).map(|v| v.as_slice()).unwrap_or(&[]);
+            out.extend(family.iter().chain(heirs).map(|k| *k as u32));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.into_boxed_slice()
     }
 }
 
@@ -812,8 +1062,21 @@ impl<'p, 's, 'a> Scope<'p, 's, 'a> {
             shadowed.extend(params);
             cur = f.parent;
         }
+        // what every call of this function the project makes passes a parameter (`Project::params`)
+        let mut typed: HashMap<String, Sym> = HashMap::new();
+        if let Some(no) = p.by_func.get(&(file, func)) {
+            if let (Some(slots), Some(layout)) = (p.params.get(no), p.layouts.get(*no as usize)) {
+                for (slot, sym) in slots.iter().enumerate() {
+                    if *sym != Sym::Unknown {
+                        if let Some(name) = layout.names.get(slot) {
+                            typed.insert(name.clone(), sym.clone());
+                        }
+                    }
+                }
+            }
+        }
         for (name, _) in function_params(idx.funcs[func].node) {
-            scope.locals.insert(name.to_string(), Sym::Unknown);
+            scope.locals.insert(name.to_string(), typed.get(name).cloned().unwrap_or(Sym::Unknown));
         }
         if let Some((r, c)) = &scope.receiver {
             scope.locals.insert(r.clone(), Sym::SelfOf(*c));
@@ -906,13 +1169,16 @@ impl<'p, 's, 'a> Scope<'p, 's, 'a> {
                 }
                 true
             });
+            let rebound: HashSet<String> = bound.keys().cloned().collect();
             for (name, sym) in bound {
                 scope.locals.insert(name, sym);
             }
-            // parameters stay unknown, whatever the body binds them to
+            // a parameter holds what its callers pass (when they agree, and the body never binds it again), whatever
+            // the body binds it to
             for (name, _) in function_params(idx.funcs[func].node) {
                 if scope.receiver.as_ref().map_or(true, |(r, _)| r != name) {
-                    scope.locals.insert(name.to_string(), Sym::Unknown);
+                    let sym = if rebound.contains(name) { None } else { typed.get(name).cloned() };
+                    scope.locals.insert(name.to_string(), sym.unwrap_or(Sym::Unknown));
                 }
             }
         }
@@ -962,6 +1228,9 @@ impl<'p, 's, 'a> Scope<'p, 's, 'a> {
         if let Some(model) = env_model(base) {
             return Sym::Model(model.to_string());
         }
+        if let Some(model) = self.env_own_model(base) {
+            return Sym::Model(model);
+        }
         if through_recordset {
             // only records keep their model through a recordset method
             return match self.value_symbol(base) {
@@ -986,9 +1255,17 @@ impl<'p, 's, 'a> Scope<'p, 's, 'a> {
                     }
                 }
                 match (child(node, "value"), fstr(node, "attr")) {
+                    // Odoo's current website (`Environment.website`: `self['website'].browse(...)`)
+                    (Some(v), Some("website")) if is_env(v) => Sym::Model("website".to_string()),
                     (Some(v), Some(a)) => match self.value_symbol(v) {
                         s @ Sym::Module(_) => self.p.member(s, a),
                         Sym::Class(c) => self.p.class_attr(c, a, 0),
+                        // a relational field of records: records of the model it names
+                        Sym::Model(m) => self.p.field_model(&m, a).map_or(Sym::Unknown, Sym::Model),
+                        Sym::SelfOf(c) => match &self.p.classes[c].model {
+                            Some(m) => self.p.field_model(m, a).map_or(Sym::Unknown, Sym::Model),
+                            None => Sym::Unknown,
+                        },
                         _ => Sym::Unknown,
                     },
                     _ => Sym::Unknown,
@@ -1012,6 +1289,25 @@ impl<'p, 's, 'a> Scope<'p, 's, 'a> {
                 self.returned(node, func)
             }
             _ => Sym::Unknown,
+        }
+    }
+
+    /// `env[self._name]`, `self.env[records._name]`: the model of the records whose `_name` names it.
+    fn env_own_model(&self, node: &AstNode) -> Option<String> {
+        if node.node_type != "Subscript" || !child(node, "value").map_or(false, is_env) {
+            return None;
+        }
+        let mut key = child(node, "slice")?;
+        if key.node_type == "Index" {
+            key = child(key, "value")?;
+        }
+        if key.node_type != "Attribute" || fstr(key, "attr") != Some("_name") {
+            return None;
+        }
+        match self.value_symbol(child(key, "value")?) {
+            Sym::Model(m) => Some(m),
+            Sym::SelfOf(c) => self.p.classes[c].model.clone(),
+            _ => None,
         }
     }
 
@@ -1040,12 +1336,27 @@ impl<'p, 's, 'a> Scope<'p, 's, 'a> {
         out.unwrap_or(Sym::Unknown)
     }
 
+    /// The class of the project `call` constructs an instance of (`C(...)`, `mod.C(...)`).
+    fn constructed(&self, call: &AstNode) -> Option<usize> {
+        let func = child(call, "func").filter(|f| matches!(f.node_type.as_str(), "Name" | "Attribute"))?;
+        match self.value_symbol(func) {
+            Sym::Class(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// The functions a call can run.
     fn call_targets(&self, call: &AstNode) -> Vec<u32> {
         let func = match child(call, "func") {
             Some(f) => f,
             None => return Vec::new(),
         };
+        // `C(...)`: `C.__init__` as `C` resolves it
+        if let Some(c) = self.constructed(call) {
+            let mut out = Vec::new();
+            self.p.mro(c, "__init__", 0, &mut out);
+            return out;
+        }
         match func.node_type.as_str() {
             "Name" => match self.name_symbol(fstr(func, "id").unwrap_or("")) {
                 Sym::Funcs(fs) => fs,
@@ -1080,17 +1391,48 @@ fn env_model(node: &AstNode) -> Option<&str> {
     if node.node_type != "Subscript" {
         return None;
     }
-    let value = child(node, "value")?;
-    let is_env = match value.node_type.as_str() {
-        "Attribute" => fstr(value, "attr") == Some("env"),
-        "Name" => fstr(value, "id") == Some("env"),
-        _ => false,
-    };
-    if is_env {
+    if child(node, "value").map_or(false, is_env) {
         subscript_key(node)
     } else {
         None
     }
+}
+
+/// An Odoo environment: `env`, `self.env`, `request.env`.
+fn is_env(node: &AstNode) -> bool {
+    match node.node_type.as_str() {
+        "Attribute" => fstr(node, "attr") == Some("env"),
+        "Name" => fstr(node, "id") == Some("env"),
+        _ => false,
+    }
+}
+
+/// What the parameters of the functions the project calls hold when every call passes them the same (`Sym::Unknown`
+/// where two calls disagree or one passes something no call can be resolved through): function number -> one entry
+/// per `ParamLayout` slot.
+fn agreed_params(passed: impl Iterator<Item = (u32, usize, Sym)>, layouts: &[ParamLayout]) -> HashMap<u32, Vec<Sym>> {
+    let mut agreed: HashMap<(u32, usize), Option<Sym>> = HashMap::new();
+    for (callee, slot, sym) in passed {
+        let sym = if sym == Sym::Unknown { None } else { Some(sym) };
+        match agreed.get_mut(&(callee, slot)) {
+            None => {
+                agreed.insert((callee, slot), sym);
+            }
+            Some(prev) => {
+                if *prev != sym {
+                    *prev = None;
+                }
+            }
+        }
+    }
+    let mut out: HashMap<u32, Vec<Sym>> = HashMap::new();
+    for ((callee, slot), sym) in agreed {
+        if let Some(sym) = sym {
+            let slots = out.entry(callee).or_insert_with(|| vec![Sym::Unknown; layouts[callee as usize].names.len()]);
+            slots[slot] = sym;
+        }
+    }
+    out
 }
 
 fn bind(bound: &mut HashMap<String, Sym>, name: &str, sym: Sym) {
@@ -1241,4 +1583,69 @@ fn family(classes: &[Class], by_model: &HashMap<String, Vec<usize>>, model: &str
 
 fn common_prefix(a: &str, b: &str) -> usize {
     a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(json: &str) -> AstNode {
+        serde_json::from_str(json).expect("test AST")
+    }
+
+    fn arg(name: &str) -> String {
+        format!(r#"{{"node_type":"arg","lineno":1,"col_offset":0,"fields":{{"arg":"{}"}}}}"#, name)
+    }
+
+    fn def(posonly: &[&str], args: &[&str], vararg: Option<&str>, kwonly: &[&str]) -> AstNode {
+        let list = |names: &[&str]| names.iter().map(|n| arg(n)).collect::<Vec<_>>().join(",");
+        let vararg = vararg.map(|v| format!(r#","vararg":[{}]"#, arg(v))).unwrap_or_default();
+        node(&format!(
+            r#"{{"node_type":"FunctionDef","lineno":1,"col_offset":0,"fields":{{"name":"f"}},"children":{{"args":[
+                {{"node_type":"arguments","lineno":1,"col_offset":0,"children":{{"posonlyargs":[{}],"args":[{}],
+                "kwonlyargs":[{}]{}}}}}]}}}}"#,
+            list(posonly), list(args), list(kwonly), vararg))
+    }
+
+    fn name(id: &str) -> String {
+        format!(r#"{{"node_type":"Name","lineno":1,"col_offset":0,"fields":{{"id":"{}"}}}}"#, id)
+    }
+
+    /// `f(<positional names>, <keyword>=<name>, ...)`
+    fn call(positional: &[&str], keywords: &[(&str, &str)]) -> AstNode {
+        let args = positional.iter().map(|p| name(p)).collect::<Vec<_>>().join(",");
+        let kws = keywords.iter()
+            .map(|(k, v)| format!(r#"{{"node_type":"keyword","lineno":1,"col_offset":0,"fields":{{"arg":"{}"}},
+                "children":{{"value":[{}]}}}}"#, k, name(v)))
+            .collect::<Vec<_>>().join(",");
+        node(&format!(r#"{{"node_type":"Call","lineno":1,"col_offset":0,"children":{{"func":[{}],"args":[{}],
+            "keywords":[{}]}}}}"#, name("f"), args, kws))
+    }
+
+    #[test]
+    fn a_method_s_receiver_takes_no_slot_and_keyword_only_parameters_follow_the_positional_ones() {
+        let layout = ParamLayout::of(&def(&[], &["self", "speed", "svg"], None, &["mode"]));
+        assert_eq!(layout.names, vec!["speed", "svg", "mode"]);
+        assert_eq!((layout.positional, layout.posonly), (2, 0));
+        assert_eq!(layout.positional_slot(1), Some(1));
+        assert_eq!(layout.positional_slot(2), None);          // past the positional parameters: `*args` would take it
+        assert_eq!(layout.keyword_slot("svg"), Some(1));
+        assert_eq!(layout.keyword_slot("mode"), Some(2));
+        assert_eq!(layout.keyword_slot("self"), None);
+        assert_eq!(layout.keyword_slot("other"), None);       // a name only `**kwargs` would take
+    }
+
+    #[test]
+    fn an_argument_is_the_one_python_binds_to_the_parameter() {
+        let layout = ParamLayout::of(&def(&["key"], &["value"], Some("rest"), &["mode"]));
+        assert_eq!(layout.names, vec!["key", "value", "mode"]);
+        assert_eq!((layout.positional, layout.posonly), (2, 1));
+        assert_eq!(layout.keyword_slot("key"), None);         // positional-only
+        let c = call(&["a"], &[("value", "b"), ("mode", "c")]);
+        let bound = |slot| layout.argument(&c, slot).and_then(|n| fstr(n, "id"));
+        assert_eq!((bound(0), bound(1), bound(2)), (Some("a"), Some("b"), Some("c")));
+        let by_position = call(&["a", "b"], &[]);
+        assert_eq!(layout.argument(&by_position, 1).and_then(|n| fstr(n, "id")), Some("b"));
+        assert!(layout.argument(&by_position, 2).is_none());
+    }
 }
