@@ -242,8 +242,10 @@ class SatoriClient:
             raise SatoriError("status update of %s failed: %s" % (issue_id, message or "exit %d" % done.returncode),
                               code)
 
-    def local_sync(self, stage: Path, repository: str, tags: Sequence[Tuple[str, str]]) -> str:
-        args = ["--json", "local", str(stage), "--repo", repository, "--visibility", "private"]
+    def local_sync(self, stage: Path, repository: Optional[str], tags: Sequence[Tuple[str, str]]) -> str:
+        args = ["--json", "local", str(stage), "--visibility", "private"]
+        if repository:
+            args += ["--repo", repository]
         for key, value in tags:
             args += ["--tag", key, value]
         args.append("--sync")
@@ -365,7 +367,8 @@ def approved_findings(findings: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
     return out
 
 
-def sync_key(repository: str, revision: str, findings: Sequence[Mapping[str, Any]]) -> str:
+def sync_key(repository: str, revision: str, findings: Sequence[Mapping[str, Any]], *,
+             source_kind: str = "git", source_url: Optional[str] = None) -> str:
     """Stable idempotency key for exactly this reviewed evidence."""
     evidence = []
     for finding in sorted(findings, key=lambda f: str(f.get("fingerprint"))):
@@ -378,8 +381,11 @@ def sync_key(repository: str, revision: str, findings: Sequence[Mapping[str, Any
             "decision": review.get("decision"),
             "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest() if isinstance(diff, str) else None,
         })
-    value = json.dumps({"repository": repository.casefold(), "revision": revision, "policy": PEER_REVIEW_POLICY,
-                        "findings": evidence}, sort_keys=True, separators=(",", ":"))
+    identity: Dict[str, Any] = {"repository": repository.casefold(), "revision": revision,
+                                "policy": PEER_REVIEW_POLICY, "findings": evidence}
+    if source_kind != "git":
+        identity.update({"source_kind": source_kind, "source_url": source_url})
+    value = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -465,9 +471,10 @@ class SyncResult:
 # the synchronization
 # --------------------------------------------------------------------------------------------
 
-def _materialized(issues: Sequence[Mapping[str, Any]], repository: str, expected: int) -> bool:
+def _materialized(issues: Sequence[Mapping[str, Any]], repository: Optional[str], expected: int) -> bool:
     return len(issues) == expected and all(
-        i.get("source") == "TOOL" and i.get("repository") == repository for i in issues)
+        i.get("source") == "TOOL" and (i.get("repository") == repository if repository else
+                                          not i.get("repository")) for i in issues)
 
 
 def _exploitable(issue: Mapping[str, Any]) -> bool:
@@ -563,6 +570,7 @@ def _acquire(lock: threading.RLock, wait: bool, cancelled: Callable[[], bool]) -
 def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any]], *, repository: str,
                 revision: str, client: SatoriClient, state: SyncState, checkout: Optional[Path] = None,
                 ref: Optional[str] = None,
+                source_kind: str = "git", source_url: Optional[str] = None,
                 extra_tags: Sequence[Tuple[str, str]] = (), materialize_timeout_s: float = 180.0,
                 confirm_timeout_s: float = 60.0, poll_s: float = 3.0,
                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
@@ -582,9 +590,18 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         return SyncResult(success=False, error=str(exc))
     if not approved:
         return SyncResult(success=True)
-    if not repository or not revision:
-        return SyncResult(success=False, error="a repository and a pinned revision are required")
-    key = sync_key(repository, revision, approved)
+    if source_kind == "git":
+        if not repository or not revision:
+            return SyncResult(success=False, error="a repository and a pinned revision are required")
+    elif source_kind == "odoo_apps":
+        if (repository or not isinstance(source_url, str)
+                or not re.fullmatch(r"https://apps\.odoo\.com/apps/modules/(?:19|20)\.0/"
+                                    r"[A-Za-z][A-Za-z0-9_]*", source_url)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", revision) or ref):
+            return SyncResult(success=False, error="an Odoo Apps listing and pinned ZIP SHA-256 are required")
+    else:
+        return SyncResult(success=False, error="unsupported source kind %r" % source_kind)
+    key = sync_key(repository, revision, approved, source_kind=source_kind, source_url=source_url)
     lock = _key_lock(key)
     if not _acquire(lock, wait, cancelled):
         return SyncResult(success=False, key=key, pending=True, error="cancelled" if cancelled() else BUSY)
@@ -593,7 +610,9 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
             state.forget([key])
             return SyncResult(success=True, key=key, duplicate=True, issues=len(approved))
         fingerprints = sorted(str(f.get("fingerprint")) for f in approved)
-        entry = state.queue(key, {"repository": repository, "revision": revision, "fingerprints": fingerprints},
+        entry = state.queue(key, {"repository": repository, "revision": revision,
+                                  "source_kind": source_kind, "source_url": source_url,
+                                  "fingerprints": fingerprints},
                             {"document": {k: v for k, v in document.items() if k not in _REPORT_ONLY},
                              "findings": approved, "checkout": str(checkout) if checkout is not None else None,
                              "ref": ref, "extra_tags": [[str(k), str(v)] for k, v in extra_tags]})
@@ -603,10 +622,13 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
                               error="skipped: Satori refused the account earlier in this run (%s)"
                                     % (getattr(refusal, "reason", "") or "refused"))
         report = sync_report(document, approved, checkout)
+        if source_kind == "odoo_apps":
+            report["source"] = {"kind": source_kind, "url": source_url, "sha256": revision[7:]}
         result = SyncResult(success=False, key=key)
         status: Optional[int] = None
         try:
-            _deliver(report, approved, key=key, repository=repository, revision=revision, client=client, state=state,
+            _deliver(report, approved, key=key, repository=repository or None, revision=revision,
+                     source_kind=source_kind, source_url=source_url, client=client, state=state,
                      ref=ref, extra_tags=extra_tags, materialize_timeout_s=materialize_timeout_s,
                      confirm_timeout_s=confirm_timeout_s, poll_s=poll_s, sleep=sleep, clock=clock,
                      cancelled=cancelled, result=result)
@@ -614,6 +636,7 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
             result.error, result.account_refused, status = str(exc), exc.account_refused, exc.status
         if result.error is None:
             state.finish(key, "synced", {"repository": repository, "revision": revision,
+                                         "source_kind": source_kind, "source_url": source_url,
                                          "execution_id": result.execution_id, "fingerprints": fingerprints,
                                          "confirmed_status": "TP",
                                          "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
@@ -625,7 +648,7 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
             # sync of the run reaches Satori any more
             refuse = getattr(refusal, "refuse", None)
             if callable(refuse):
-                refuse(result.error, status, repository)
+                refuse(result.error, status, repository or source_url or "")
             else:
                 refusal.set()
         left = state.failed_attempt(key, result.error, counted=counted)
@@ -637,8 +660,9 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         lock.release()
 
 
-def _deliver(report: Mapping[str, Any], approved: Sequence[Mapping[str, Any]], *, key: str, repository: str,
-             revision: str, client: SatoriClient, state: SyncState, ref: Optional[str],
+def _deliver(report: Mapping[str, Any], approved: Sequence[Mapping[str, Any]], *, key: str,
+             repository: Optional[str], revision: str, source_kind: str, source_url: Optional[str],
+             client: SatoriClient, state: SyncState, ref: Optional[str],
              extra_tags: Sequence[Tuple[str, str]], materialize_timeout_s: float, confirm_timeout_s: float,
              poll_s: float, sleep: Callable[[float], None], clock: Callable[[], float], cancelled: Callable[[], bool],
              result: SyncResult) -> None:
@@ -647,8 +671,14 @@ def _deliver(report: Mapping[str, Any], approved: Sequence[Mapping[str, Any]], *
     if existing:
         result.resumed = True
     else:
-        tags = [("campaign", CAMPAIGN), ("tool", "pyspector"), ("repo", repository), ("revision", revision),
-                ("sync_key", key), ("peer_review_policy", PEER_REVIEW_POLICY)] + list(extra_tags)
+        tags = [("campaign", CAMPAIGN), ("tool", "pyspector"), ("sync_key", key),
+                ("peer_review_policy", PEER_REVIEW_POLICY)] + list(extra_tags)
+        if repository:
+            tags += [("repo", repository), ("revision", revision)]
+        else:
+            tags += [("source_kind", source_kind), ("source_sha256", revision[7:])]
+            if source_url:
+                tags.append(("source_url_sha256", hashlib.sha256(source_url.encode("utf-8")).hexdigest()))
         if ref:
             tags.append(("ref", ref))
         state.creating(key, True)
@@ -700,7 +730,8 @@ def _deliver(report: Mapping[str, Any], approved: Sequence[Mapping[str, Any]], *
     while not cancelled():
         current = client.issues(execution_id)
         if {i.get("id") for i in current if i.get("status") == "TP" and _exploitable(i)
-                and i.get("source") == "TOOL" and i.get("repository") == repository} >= ids:
+                and i.get("source") == "TOOL" and (i.get("repository") == repository if repository else
+                                                    not i.get("repository"))} >= ids:
             return
         if clock() >= deadline:
             result.error = "Satori did not confirm the TP status in time"
@@ -730,7 +761,9 @@ def resume_pending(state: SyncState, client: SatoriClient, *, due_only: bool = F
         else:
             try:
                 if sync_key(str(entry.get("repository") or ""), str(entry.get("revision") or ""),
-                            approved_findings(findings)) != key:
+                            approved_findings(findings),
+                            source_kind=str(entry.get("source_kind") or "git"),
+                            source_url=entry.get("source_url")) != key:
                     problem = "the pending sync's findings do not match its key"
             except SatoriError as exc:
                 problem = "the pending sync's findings cannot be synchronized: %s" % exc
@@ -742,8 +775,10 @@ def resume_pending(state: SyncState, client: SatoriClient, *, due_only: bool = F
         checkout = payload.get("checkout")
         tags = [(str(t[0]), str(t[1])) for t in payload.get("extra_tags") or []
                 if isinstance(t, (list, tuple)) and len(t) == 2]
-        result = synchronize(payload["document"], findings, repository=str(entry["repository"]),
+        result = synchronize(payload["document"], findings, repository=str(entry.get("repository") or ""),
                              revision=str(entry["revision"]), client=client, state=state,
+                             source_kind=str(entry.get("source_kind") or "git"),
+                             source_url=entry.get("source_url"),
                              checkout=Path(checkout) if isinstance(checkout, str) and checkout else None,
                              ref=payload.get("ref") if isinstance(payload.get("ref"), str) else None,
                              extra_tags=tags, cancelled=cancelled, refusal=refusal, wait=False, **options)

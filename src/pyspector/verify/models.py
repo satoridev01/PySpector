@@ -123,6 +123,9 @@ class RequestSpec:
     #: id this step's JSON-RPC answer returns, so a replay names the record it created (a fresh database numbers it
     #: differently)
     result_into: Optional[str] = None
+    #: An Odoo HTTP POST gets the CSRF token of this page in the same session before it is sent.  The page is
+    #: fetched anew for a fix replay; a token from a previous sandbox must never be reused.
+    csrf_page: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -147,6 +150,7 @@ class RequestSpec:
             route=str(data.get("route") or ""),
             socketio=dict(data["socketio"]) if isinstance(data.get("socketio"), dict) else None,
             result_into=str(data["result_into"]) if data.get("result_into") else None,
+            csrf_page=str(data["csrf_page"]) if data.get("csrf_page") else None,
         )
 
     def socketio_packet(self) -> str:

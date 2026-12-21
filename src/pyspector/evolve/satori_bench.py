@@ -21,8 +21,10 @@ As JSSpector's ``build-regression-manifest`` and recipe backtest, on PySpector's
   (``<out>/fix-examples``, :mod:`pyspector.fix.examples`): a later backfill of the same finding on the same file bytes
   tries it first, under the same proof and review.
 
-The manifest and every result name third-party repositories and findings: they are private (directories 0700, files
-0600) and live under a git-ignored directory (``corpus/regressions/satori``), never published.
+The manifest can also hold pinned Odoo Apps ZIP cases imported from completed online runs via
+:mod:`pyspector.evolve.odoo_bench`.  The manifest and every result name third-party sources and findings: they are
+private (directories 0700, files 0600) and live under a git-ignored directory (``corpus/regressions/satori``), never
+published.
 
 Python 3.9 compatible.
 """
@@ -248,7 +250,7 @@ def select(manifest: Mapping[str, Any], *, partition: str = "all", case: Optiona
         if missing_fixes and c.get("expected_fix"):
             continue
         out.append(c)
-    out.sort(key=lambda c: (c.get("family") or "", c["repository"].casefold(), c["case_id"]))
+    out.sort(key=lambda c: (c.get("family") or "", str(c.get("repository") or "").casefold(), c["case_id"]))
     return out[:limit] if limit > 0 else out
 
 
@@ -267,6 +269,10 @@ def _git(args: Sequence[str], cwd: Optional[Path] = None, timeout: float = 600.0
 def hydrate(case: Mapping[str, Any], cache: Path, runner: Optional[Runner] = None) -> Path:
     """The case's repository checked out at its revision under ``cache/repos`` (reused when already there): a
     partial clone without blobs, the one revision fetched, a detached checkout."""
+    if case.get("source_kind") == "odoo_apps":
+        from pyspector.evolve.odoo_bench import hydrate as hydrate_archive
+
+        return hydrate_archive(case, cache)
     name = case["repository"].replace("/", "__")
     dest = Path(cache) / "repos" / ("%s@%s" % (name, case["revision"][:12]))
     done = dest / ".pyspector-hydrated"
@@ -709,7 +715,10 @@ def backfill(manifest: Mapping[str, Any], out_dir: Path, cache: Path, *, client:
 
     check_out = hydrator or hydrate
     store = fix_examples if fix_examples is not None else FixExampleStore(Path(out_dir) / "fix-examples")
-    chosen = select(manifest, partition=partition, case=case, repository=repository, limit=limit, missing_fixes=True)
+    chosen = [c for c in select(manifest, partition=partition, case=case, repository=repository,
+                                missing_fixes=True) if c.get("satori_issue_id")]
+    if limit > 0:
+        chosen = chosen[:limit]
     results: List[Dict[str, Any]] = []
     for index, c in enumerate(chosen):
         previous = Path(out_dir) / c["case_id"] / "result.json"

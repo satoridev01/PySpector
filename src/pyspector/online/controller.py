@@ -75,6 +75,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from pyspector.online.delivery import AccountRefusal
 from pyspector.online.discover import (Coverage, DiscoveryOptions, RepoCandidate, discover_github, discovery_query,
                                        import_repos_file)
+from pyspector.online.odoo_apps import AppsSourceError, acquire as acquire_odoo_app, import_urls as import_odoo_urls
 from pyspector.online.estimate import Estimate, estimate, load_history
 from pyspector.online.github import GitHubClient, get_token, terminate_live_commands
 from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_WAIT_PHASES, EvolutionPlan,
@@ -82,7 +83,7 @@ from pyspector.online.pipeline import (REVIEW_RETRIES, SYNC_STATE, VERIFICATION_
                                        process_repo, scan_path_hazards)
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
-from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
+from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, read_repo_result, write_repo_result
 from pyspector.online.network_health import DEGRADED_LEASE_MAX_KB, SLOW_CLONE_PHASE, CloneHealth
 from pyspector.online.governor import (DISK_WAIT_PHASE, DiskFloor, Governor, UsageReader, VerificationControl,
                                        buildkit_cache_usage, governed_ceiling)
@@ -211,7 +212,7 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
     }, probes)
     add = report.checks.append
     env = probes.env()
-    if not options.local_only and not options.analyze_uncontactable:
+    if not options.local_only and not options.analyze_uncontactable and not options.odoo_apps_file:
         add(Check("contacts", OK, "repositories whose maintainers publish no contact channel are skipped")
             if get_token(env) else
             Check("contacts", FAIL, "the contact check of each repository needs a GitHub token (GraphQL)",
@@ -306,6 +307,9 @@ def online_estimate(options: OnlineOptions, *, plan: Optional[ResourcePlan] = No
         if queue_path.exists():
             queue = RepoQueue(queue_path)
             stats = queue.stats()
+        if options.odoo_apps_file and (stats is None or stats.get("remaining", 0) == 0):
+            listings, _ = import_odoo_urls(Path(options.odoo_apps_file))
+            stats = {"remaining": min(len(listings), options.limit) if options.limit else len(listings)}
         if options.repos_file and (stats is None or stats.get("remaining", 0) == 0):
             parsed = import_repos_file(options.repos_file, allow_local=options.local_only)
             todo = 0
@@ -649,7 +653,7 @@ class OnlineController:
                 self._run_janitor(events)
             discovery: Optional[threading.Thread] = None
             box: Dict[str, Any] = {}
-            if opts.dry_run or opts.repos_file:
+            if opts.dry_run or opts.repos_file or opts.odoo_apps_file:
                 counts.update(self._discover_and_enqueue(queue, events, notes))
             else:
                 # GitHub discovery can take many minutes: it streams into the queue while the workers run
@@ -722,7 +726,35 @@ class OnlineController:
             events.emit("discover.batch", found=len(batch), enqueued=n, total=streamed["enqueued"])
         candidates: List[RepoCandidate] = []
         detail: Dict[str, Any] = {}
-        if opts.repos_file:
+        if opts.odoo_apps_file:
+            listings, errors = import_odoo_urls(Path(opts.odoo_apps_file))
+            for number, reason in errors:
+                notes.append("Odoo Apps file line %d ignored: %s" % (number, reason))
+            blocked = 0
+            for listing in listings[:opts.limit or None]:
+                try:
+                    artifact = acquire_odoo_app(
+                        listing, Path(opts.state_dir).expanduser() / "artifacts" / "odoo-apps",
+                        archive_dir=Path(opts.odoo_archive_dir) if opts.odoo_archive_dir else None)
+                except AppsSourceError as exc:
+                    blocked += 1
+                    notes.append("Odoo Apps %s acquisition %s: %s" % (
+                        listing.url, "blocked" if exc.blocked else "failed", exc))
+                    events.emit("discover.odoo_app_blocked", url=listing.url, blocked=exc.blocked,
+                                reason=str(exc)[:200])
+                    continue
+                if artifact.size_kb > opts.max_size_kb:
+                    blocked += 1
+                    notes.append("Odoo Apps %s archive exceeds --max-size-kb" % listing.url)
+                    continue
+                candidates.append(RepoCandidate(
+                    full_name=listing.full_name, url=listing.url, revision=artifact.revision,
+                    size_kb=artifact.size_kb, language="Python", web_hint=3, source_kind="odoo_apps"))
+            if blocked and not candidates:
+                raise OnlineOptionsError("all Odoo Apps acquisitions failed or require the browser/account "
+                                         "download; supply authorized ZIPs with --odoo-archive-dir")
+            detail = {"source": "odoo-apps", "errors": len(errors), "blocked": blocked}
+        elif opts.repos_file:
             parsed = import_repos_file(opts.repos_file, allow_local=opts.local_only)
             candidates = list(parsed.candidates)
             for number, text, reason in parsed.errors:
@@ -1134,7 +1166,7 @@ class OnlineController:
     @staticmethod
     def _persist_result(run_dir: RunDir, row: RepoRow, result: RepoResult) -> None:
         try:
-            write_repo_result(run_dir.repo_dir(row.full_name, create=True), result)
+            write_repo_result(run_dir.source_dir(row.full_name, row.revision, row.source_kind, create=True), result)
         except (OSError, ValueError):
             pass
 
@@ -1254,7 +1286,7 @@ class OnlineController:
         for _key, entry, result in resume_pending(state, client, due_only=due_only, refusal=self._satori_refusal,
                                                   cancelled=cancelled, stop=stop):
             name = str(entry.get("repository") or "")
-            if result.success and self._reported is not None:
+            if result.success and self._reported is not None and entry.get("source_kind", "git") == "git":
                 self._reported.add(name)
             self._note_sync(events, name, result, "resume")
 
@@ -1315,11 +1347,14 @@ class OnlineController:
             self._note_review(events, name, outcome, decision=run.verdict.decision, attempts=entry.get("attempts"))
             if approved and opts.satori_sync:
                 report = Path(str(payload.get("report") or ""))
+                stored = read_repo_result(report.parent)
                 synced = sync_approved(opts, run_dir, name, str(entry.get("revision") or ""),
                                        Path(str(payload.get("checkout") or "")),
                                        read_json(report.parent / "contacts.json", None),
                                        read_json(report, None) or {}, approved, cancelled=cancelled,
-                                       refusal=self._satori_refusal, reported=self._reported)
+                                       refusal=self._satori_refusal, reported=self._reported,
+                                       source_kind=stored.source_kind if stored is not None else "git",
+                                       source_url=stored.source_url if stored is not None else None)
                 if synced is not None:
                     self._note_sync(events, name, synced, "review-retry")
 

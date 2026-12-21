@@ -16,7 +16,7 @@ from pyspector.findings.model import (EntryContext, FindingDescriptor, Location,
                                       SinkInfo, SourceInfo, TraceStep)
 from pyspector.verify.adapters.base import Detection
 from pyspector.verify.adapters.environment import declared_environment
-from pyspector.verify.adapters.odoo import ADAPTER, controller_reproduction, login, scan_tree
+from pyspector.verify.adapters.odoo import ADAPTER, controller_reproduction, controller_routes, login, scan_tree
 from pyspector.verify.models import ControlSpec, ExploitPlan, OracleSpec, RequestSpec, SinkTarget
 from tests.unit.test_verify_adapter_odoo import FakeOdoo, answer
 
@@ -109,6 +109,162 @@ def test_a_module_version_without_its_series_declares_none_and_nothing_can_start
     assert tree.series is None and all(info.series is None for info in tree.addons.values())
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
     assert app.unlaunchable and "declares no Odoo series" in app.unlaunchable
+
+
+def _marketplace_metadata(root: Path, series: str = "20.0", module: str = "example_addon") -> None:
+    (root / ".pyspector-odoo-source.json").write_text(json.dumps({
+        "source_kind": "odoo_apps", "series": series,
+        "technical_name": module,
+        "listing_url": "https://apps.odoo.com/apps/modules/%s/%s" % (series, module),
+        "sha256": "a" * 64,
+    }))
+
+
+def test_an_apps_listing_supplies_only_a_missing_manifest_series_and_selects_its_module(tmp_path):
+    root = repository(tmp_path, {"example_addon": "1.0", "example_extra": "2.0.0"})
+    _marketplace_metadata(root)
+    tree = scan_tree(root)
+    assert tree is not None and tree.addons["example_addon"].series == "20.0"
+    assert tree.addons["example_extra"].series is None
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
+    assert app.entry == "example_addon" and app.unlaunchable is None
+    runtime = declared_environment(root, ".").runtime
+    assert runtime.image == "odoo:20.0"
+    assert runtime.declared.source == ".pyspector-odoo-source.json:1"
+
+
+def test_an_apps_listing_conflicting_with_the_manifest_is_unlaunchable(tmp_path):
+    root = repository(tmp_path)
+    _marketplace_metadata(root)
+    tree = scan_tree(root)
+    assert tree is not None and tree.addons["example_addon"].series == "19.0"
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
+    assert "manifest declares series 19.0" in str(app.unlaunchable)
+
+
+def test_invalid_apps_source_metadata_cannot_supply_a_series(tmp_path):
+    root = repository(tmp_path, {"example_addon": "1.0", "example_extra": "2.0.0"})
+    _marketplace_metadata(root)
+    data = json.loads((root / ".pyspector-odoo-source.json").read_text())
+    data["listing_url"] = "https://example.com/apps/modules/20.0/example_addon"
+    (root / ".pyspector-odoo-source.json").write_text(json.dumps(data))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9))
+    assert "invalid Odoo Apps source metadata" in str(app.unlaunchable)
+
+
+def test_a_pathless_route_override_inherits_the_route_of_a_scanned_dependency(tmp_path):
+    root = repository(tmp_path)
+    base = root / "example_addon" / "controllers" / "main.py"
+    base.write_text(base.read_text() + "\nclass BaseController(http.Controller):\n"
+                    "    @http.route(route='/example/inherited', type='http', auth='public', methods=['POST'], csrf=False)\n"
+                    "    def submit(self, value):\n        return value\n")
+    extra = root / "example_extra" / "controllers"
+    extra.mkdir()
+    (extra / "__init__.py").write_text("from . import main\n")
+    (extra / "main.py").write_text(
+        "from odoo import http\n"
+        "from odoo.addons.example_addon.controllers.main import BaseController\n"
+        "class Extension(BaseController):\n"
+        "    @http.route(auth='user')\n"
+        "    def submit(self, value):\n        return value\n")
+    routes = controller_routes(root, scan_tree(root).addons["example_extra"])
+    assert len(routes) == 1
+    route = routes[0]
+    assert route.path == "/example/inherited" and route.methods == ["POST"]
+    assert route.extras["odoo_inherited_path"] is True and route.extras["odoo_csrf"] is False
+    assert route.extras["odoo_auth"] == "user" and route.handler_qualname == "Extension.submit"
+
+
+def test_a_protected_http_post_fetches_a_fresh_odoo_token_in_its_proof_and_reproduction(tmp_path):
+    root = repository(tmp_path)
+    controller = root / "example_addon" / "controllers" / "main.py"
+    controller.write_text(controller.read_text() + "\nclass Protected(http.Controller):\n"
+                          "    @http.route('/example/protected', type='http', auth='public', methods=['POST'])\n"
+                          "    def submit(self, **kw):\n        return kw.get('value')\n")
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    route = next(r for r in app.routes if r.path == "/example/protected")
+    assert route.extras["odoo_csrf"] is True
+    found = descriptor("Protected.submit", "/example/protected", "http-form", "value", methods=["POST"])
+    request = ADAPTER.build_request(app, route, found, "attack", "form")
+    assert request.method == "POST" and request.csrf_page == "/web/login"
+    assert request.form == {"value": ["attack"]}
+    request.form["csrf_token"] = ["sandbox-bound-token"]
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="command-injection", verifier="command", framework="odoo",
+                       sink=SinkTarget(sink_id="s", file="example_addon/controllers/main.py", line=1, call="open"),
+                       request=request, controls=[ControlSpec(name="negative", kind="negative", request=RequestSpec(
+                           method="POST", path="/example/protected", form={"value": ["control"],
+                                                                           "csrf_token": ["sandbox-bound-token"]}))],
+                       oracle=OracleSpec(kind="canary-file"))
+    script = controller_reproduction("http://localhost:8069", plan)
+    assert "CSRF_TOKEN=$(curl" in script and 'csrf_token="$CSRF_TOKEN"' in script
+    assert "sandbox-bound-token" not in script and script.count('csrf_token="$CSRF_TOKEN"') == 2
+
+
+@pytest.mark.parametrize("body_kind", ["form", "json", "raw"])
+def test_a_csrf_reproduction_sends_the_fresh_token_and_cookie_for_both_requests(tmp_path, body_kind):
+    import shutil
+    import subprocess
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    if shutil.which("curl") is None:
+        pytest.skip("curl is unavailable")
+    token, cookie = "token-from-this-server-123", "session-from-this-server"
+    received = []
+
+    class Server(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            assert self.path == "/web/login"
+            body = ('<input type="hidden" name="csrf_token" value="%s">' % token).encode()
+            self.send_response(200)
+            self.send_header("Set-Cookie", "session_id=%s; Path=/" % cookie)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if body_kind == "form":
+                sent = urllib.parse.parse_qs(body.decode()).get("csrf_token")
+            elif body_kind == "json":
+                assert json.loads(body) in ({"value": "attack"}, {"value": "control"})
+                sent = query.get("csrf_token")
+            else:
+                sent = query.get("csrf_token")
+            received.append((self.path, self.headers.get("Cookie"), sent))
+            self.send_response(200 if sent == [token] else 403)
+            self.end_headers()
+
+    def request(value):
+        options = ({"form": {"value": [value]}} if body_kind == "form" else
+                   {"json": {"value": value}} if body_kind == "json" else {"body": value})
+        return RequestSpec(method="POST", path="/protected", csrf_page="/web/login", **options)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        plan = ExploitPlan(plan_id="p", finding_id="f", family="command-injection", verifier="command",
+                           framework="odoo", sink=SinkTarget(sink_id="s", file="app.py", line=1, call="open"),
+                           request=request("attack"), controls=[ControlSpec(name="negative", kind="negative",
+                                                                              request=request("control"))],
+                           oracle=OracleSpec(kind="canary-file"))
+        script = controller_reproduction("http://127.0.0.1:%d" % server.server_port, plan)
+        completed = subprocess.run(["sh", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True,
+                                   timeout=10)
+        assert completed.returncode == 0, completed.stderr
+        assert len(received) == 2
+        assert all(cookie in (sent_cookie or "") and sent_token == [token]
+                   for _path, sent_cookie, sent_token in received)
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
 
 
 def test_the_addons_of_one_branch_run_on_the_series_each_one_declares(tmp_path):

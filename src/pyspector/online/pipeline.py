@@ -43,6 +43,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -53,7 +54,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -118,6 +119,8 @@ class OnlineOptions:
     max_size_kb: int = 100 * 1024
     language: str = "Python"
     repos_file: Optional[str] = None
+    odoo_apps_file: Optional[str] = None
+    odoo_archive_dir: Optional[str] = None
     # resources and budgets
     concurrency: Optional[int] = None
     parallel_ai: Optional[int] = None           # workers of the AI lane (Sonnet exploit lanes); default 2 when on
@@ -275,6 +278,13 @@ class OnlineOptions:
             raise OnlineOptionsError("--satori-sync conflicts with --dry-run")
         if self.satori_profile and not self.satori_sync:
             raise OnlineOptionsError("--satori-profile only applies together with --satori-sync")
+        if self.repos_file and self.odoo_apps_file:
+            raise OnlineOptionsError("--repos and --odoo-apps are separate source lists")
+        if self.odoo_archive_dir and not self.odoo_apps_file:
+            raise OnlineOptionsError("--odoo-archive-dir needs --odoo-apps")
+        if self.local_only and self.odoo_apps_file:
+            raise OnlineOptionsError("--odoo-apps conflicts with --local-only; use --odoo-archive-dir for "
+                                     "authorized offline archives without disabling AI")
         if self.include_candidates and not self.recipes:
             raise OnlineOptionsError("--include-candidates needs recipes (conflicts with --no-recipes)")
         if for_run and not (self.preflight or self.estimate):
@@ -598,6 +608,7 @@ def repository_facts(root: Union[str, Path], *, max_files: int = 300, max_bytes:
         if orm in text:
             facts["orm"] = orm
             break
+    facts.update(_odoo_structural_facts(base, max_files=max_files, max_bytes=max_bytes))
     seen = 0
     for dirpath, dirnames, filenames in os.walk(str(base)):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
@@ -615,6 +626,74 @@ def repository_facts(root: Union[str, Path], *, max_files: int = 300, max_bytes:
                 if not facts[key] and pattern.search(content):
                     facts[key] = True
     return facts
+
+
+def _odoo_structural_facts(base: Path, *, max_files: int, max_bytes: int) -> Dict[str, Any]:
+    """Small, anonymous Odoo architecture features for independent recipe shapes.
+
+    Names, versions, route paths and model names are used only while calculating
+    booleans and buckets; none become recipe data.  A package version is never a
+    new shape by itself.
+    """
+    try:
+        addons = sorted(p for p in base.iterdir() if p.is_dir() and (p / "__manifest__.py").is_file()
+                        and (p / "__init__.py").is_file())
+    except OSError:
+        return {}
+    if not addons:
+        return {}
+    names = {p.name for p in addons}
+    dependencies = 0
+    for addon in addons[:max_files]:
+        try:
+            manifest = ast.parse((addon / "__manifest__.py").read_text(encoding="utf-8")[:max_bytes])
+            value = manifest.body[0].value if manifest.body and isinstance(manifest.body[0], ast.Expr) else None
+            data = ast.literal_eval(value)
+            dependencies += len(data.get("depends") or []) if isinstance(data, dict) else 0
+        except (OSError, SyntaxError, ValueError, TypeError):
+            continue
+    http_route = json_route = extension = new_model = cross_import = False
+    seen = 0
+    for addon in addons:
+        for path in addon.rglob("*.py"):
+            seen += 1
+            if seen > max_files:
+                break
+            try:
+                if path.stat().st_size > max_bytes:
+                    continue
+                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    parts = node.module.split(".")
+                    imported_addon = parts[2] if len(parts) > 2 and parts[:2] == ["odoo", "addons"] else parts[0]
+                    if imported_addon in names and imported_addon != addon.name:
+                        cross_import = True
+                elif isinstance(node, ast.ClassDef):
+                    for body in node.body:
+                        if not isinstance(body, ast.Assign):
+                            continue
+                        keys = [target.id for target in body.targets if isinstance(target, ast.Name)]
+                        extension |= "_inherit" in keys
+                        new_model |= "_name" in keys
+                elif isinstance(node, ast.Call) and "controllers" in path.parts \
+                        and isinstance(node.func, ast.Attribute) and node.func.attr == "route":
+                    route_type = next((kw.value.value for kw in node.keywords if kw.arg == "type"
+                                       and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)),
+                                      "http")
+                    if route_type in ("json", "jsonrpc"):
+                        json_route = True
+                    else:
+                        http_route = True
+        if seen > max_files:
+            break
+    routes = "mixed" if http_route and json_route else "json" if json_route else "http" if http_route else "none"
+    models = "mixed" if extension and new_model else "extension" if extension else "new" if new_model else "none"
+    return {"odoo_layout": "single" if len(addons) == 1 else "bundle",
+            "odoo_routes": routes, "odoo_models": models, "odoo_cross_addon": cross_import,
+            "odoo_dependencies": "none" if dependencies == 0 else "few" if dependencies <= 3 else "many"}
 
 
 # --------------------------------------------------------------------------------------------
@@ -1246,6 +1325,24 @@ def _short(text: Any, limit: int = 300) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
 
 
+def _odoo_target_issue(issue: Any, checkout: Path, technical_name: str) -> bool:
+    """Attribute a marketplace finding to the listed addon's reported sink file.
+
+    The complete bundle is scanned, so cross-addon calls remain visible, but a
+    sibling dependency's own finding is not filed against this listing.
+    """
+    raw = getattr(issue, "file_path", None)
+    if not isinstance(raw, str) or not raw:
+        return False
+    path = Path(raw)
+    candidate = (path if path.is_absolute() else checkout / path).resolve()
+    try:
+        candidate.relative_to((checkout / technical_name).resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def _budget_decisions(pr: Any) -> Dict[str, int]:
     """What the time budgets decided in one verification (``verify.budget``), for the dashboard: the findings whose
     deadline their first sink signal extended (``extended``) and how many of those were verified
@@ -1392,11 +1489,14 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
     """Run the whole pipeline for one queue row (see the module docstring).  Never raises for repository trouble."""
     started = time.monotonic()
     name = str(repo.full_name)
+    source_kind = str(getattr(repo, "source_kind", "git") or "git")
     opts = ctx.options
-    repo_dir = ctx.run_dir.repo_dir(name, create=True)
+    repo_dir = ctx.run_dir.source_dir(name, str(getattr(repo, "revision", "") or ""), source_kind, create=True)
     checkout = repo_dir / "checkout"
     work = repo_dir / "work"
-    result = RepoResult(repo=name, attempt=int(getattr(repo, "attempts", ctx.attempt) or ctx.attempt), lane=ctx.lane)
+    result = RepoResult(repo=name, attempt=int(getattr(repo, "attempts", ctx.attempt) or ctx.attempt), lane=ctx.lane,
+                        source_kind=source_kind,
+                        source_url=str(repo.url) if source_kind == "odoo_apps" else "")
     rlog = EventLog(repo_dir / "events.jsonl", component="pyspector.online.repo", base_fields={"repo": name})
 
     def check() -> None:
@@ -1408,53 +1508,81 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             shutil.rmtree(str(leftover), ignore_errors=True)
         check()
         # ---- already reported ---------------------------------------------------------------
-        if ctx.reported is not None and ctx.reported.contains(name):
+        if source_kind != "odoo_apps" and ctx.reported is not None and ctx.reported.contains(name):
             result.outcome, result.retryable = "skipped", False
             result.reason = "already in Satori: an issue or advisory names this repository"
             return result
-        # ---- clone --------------------------------------------------------------------------
+        # ---- acquire immutable source -------------------------------------------------------
         _wait_for_disk(ctx, check)
-        clone_timeout = float(ctx.plan.phase_timeouts.get("clone", DEFAULT_CLONE_TIMEOUT))
-        slow_network = ctx.clone_health is not None and ctx.clone_health.degraded()
         t0 = time.monotonic()
-        try:
-            # a degraded network gives the clone more time: what a timed-out clone received is lost, and its retry
-            # starts again from zero
-            ctx.phase = SLOW_CLONE_PHASE if slow_network else "clone"
-            with rlog.phase("clone") as extra:
-                extra["slow_network"] = slow_network
-                cloned = ctx.clone(
-                    str(repo.url), checkout, revision=(getattr(repo, "revision", "") or None),
-                    timeout=ctx.budget.phase_timeout(max(clone_timeout, DEGRADED_CLONE_TIMEOUT_S) if slow_network
-                                                     else clone_timeout),
-                    max_size_kb=opts.max_size_kb, size_kb=getattr(repo, "size_kb", None), allow_local=opts.local_only,
-                    size_lookup=_size_lookup(ctx, name), runner=ctx.runner)
-        except CloneError as err:
-            result.outcome, result.retryable = _classify_clone_error(err)
-            result.reason = "clone %s: %s" % (err.kind, _short(err.detail, 200))
-            # a clone the network failed under (it broke off, the host did not resolve) is the network's failure as
-            # much as one that ran out of time
-            if err.kind in ("timeout", "network") and ctx.clone_health is not None \
-                    and ctx.clone_health.record(timed_out=True):
-                # the run's other clones run out of their time too: the network is degraded, not this repository
-                result.retry_after_s = NETWORK_RETRY_S
-                result.reason += " (the run's network is degraded: retried later without spending an attempt)"
-                ctx.clone_health.note_deferred()
-            return result
-        if ctx.clone_health is not None:
-            # a clone that needed more than the clone phase's own time would have run out of it
-            ctx.clone_health.record(timed_out=time.monotonic() - t0 > clone_timeout)
+        if source_kind == "odoo_apps":
+            from pyspector.online.odoo_apps import AppsSourceError, materialize, parse_listing_url
+
+            ctx.phase = "materialize"
+            try:
+                listing = parse_listing_url(str(repo.url))
+                revision = str(getattr(repo, "revision", ""))
+                if listing.full_name != name or not revision.startswith("sha256:"):
+                    raise AppsSourceError("queue identity does not match Apps listing")
+                with rlog.phase("materialize"):
+                    materialize(listing, revision[7:], ctx.run_dir.root / "artifacts" / "odoo-apps", checkout)
+                result.revision = revision
+                result.artifact_path = str(ctx.run_dir.root / "artifacts" / "odoo-apps" / "sha256" /
+                                           (revision[7:] + ".zip"))
+                try:
+                    private_source = json.loads((checkout / ".pyspector-odoo-source.json").read_text(encoding="utf-8"))
+                    result.publisher_id = str(private_source.get("publisher_id") or "")
+                except (OSError, ValueError, TypeError):
+                    pass
+            except AppsSourceError as err:
+                result.outcome, result.retryable = "failed", False
+                result.reason = "Odoo Apps source invalid: %s" % _short(err, 200)
+                return result
+        else:
+            clone_timeout = float(ctx.plan.phase_timeouts.get("clone", DEFAULT_CLONE_TIMEOUT))
+            slow_network = ctx.clone_health is not None and ctx.clone_health.degraded()
+            try:
+                # a degraded network gives the clone more time: what a timed-out clone received is lost, and its retry
+                # starts again from zero
+                ctx.phase = SLOW_CLONE_PHASE if slow_network else "clone"
+                with rlog.phase("clone") as extra:
+                    extra["slow_network"] = slow_network
+                    cloned = ctx.clone(
+                        str(repo.url), checkout, revision=(getattr(repo, "revision", "") or None),
+                        timeout=ctx.budget.phase_timeout(max(clone_timeout, DEGRADED_CLONE_TIMEOUT_S) if slow_network
+                                                         else clone_timeout),
+                        max_size_kb=opts.max_size_kb, size_kb=getattr(repo, "size_kb", None), allow_local=opts.local_only,
+                        size_lookup=_size_lookup(ctx, name), runner=ctx.runner)
+            except CloneError as err:
+                result.outcome, result.retryable = _classify_clone_error(err)
+                result.reason = "clone %s: %s" % (err.kind, _short(err.detail, 200))
+                if err.kind in ("timeout", "network") and ctx.clone_health is not None \
+                        and ctx.clone_health.record(timed_out=True):
+                    result.retry_after_s = NETWORK_RETRY_S
+                    result.reason += " (the run's network is degraded: retried later without spending an attempt)"
+                    ctx.clone_health.note_deferred()
+                return result
+            if ctx.clone_health is not None:
+                ctx.clone_health.record(timed_out=time.monotonic() - t0 > clone_timeout)
+            result.revision = str(getattr(cloned, "sha", "") or "")
         result.timings["clone_s"] = round(time.monotonic() - t0, 4)
-        result.revision = str(getattr(cloned, "sha", "") or "")
         check()
-        duplicate = ctx.duplicate_source_of(checkout, name)
+        duplicate = ctx.duplicate_source_of(checkout, name) if source_kind != "odoo_apps" else None
         if duplicate is not None:
             result.outcome, result.retryable = "skipped", False
             result.reason = "exact source tree already processed as %s" % duplicate
             return result
         # ---- contacts -----------------------------------------------------------------------
         gate_contacts = None
-        if not opts.analyze_uncontactable and ctx.github is not None and _GITHUB_NAME.match(name):
+        if not opts.analyze_uncontactable and source_kind == "odoo_apps":
+            from pyspector.online.odoo_apps import artifact_contacts
+
+            gate_contacts = artifact_contacts(checkout)
+            if not gate_contacts.reachable:
+                result.outcome, result.retryable = "skipped", False
+                result.reason = "no contact channel in the published addon archive"
+                return result
+        elif not opts.analyze_uncontactable and ctx.github is not None and _GITHUB_NAME.match(name):
             ctx.phase = "contacts"
             with rlog.phase("contact_check") as extra:
                 gate_contacts, uncontactable = _contact_skip(ctx, checkout, name)
@@ -1479,6 +1607,15 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             return result
         result.timings["scan_s"] = round(time.monotonic() - t0, 4)
         result.files = scanned.files
+        if source_kind == "odoo_apps":
+            from pyspector.online.odoo_apps import parse_listing_url
+
+            technical_name = parse_listing_url(result.source_url).technical_name
+            all_issues = len(scanned.issues)
+            scanned = replace(scanned, issues=[issue for issue in scanned.issues
+                                               if _odoo_target_issue(issue, checkout, technical_name)])
+            rlog.emit("scan.odoo_target", all_issues=all_issues, target_issues=len(scanned.issues),
+                      sibling_issues=all_issues - len(scanned.issues))
         pre_s = time.monotonic() - started
         check()
         # ---- descriptors + verify + fix -----------------------------------------------------
@@ -1610,9 +1747,15 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 result.timings["sync_s"] = round(time.monotonic() - t0, 4)
         if not opts.no_evolve:
             _record_fix_examples(checkout, descriptors, pr, pipeline_options, review_feedback, rlog)
-        partition = ctx.evolver.partition_of(name) if ctx.evolver is not None else None
-        derived = ctx.evolver.derived_recipes_of(name) if ctx.evolver is not None else set()
-        events = outcome_events(descriptors, pr.verification, pr.fixes, repository=name, shape=result.shape,
+        # One publisher's modules are one independent learning source, including
+        # different 19/20 ZIPs.  Keep the listing identity in private result data;
+        # seller-separated provenance prevents a recipe from teaching itself on
+        # another module by the same author.
+        learning_source = (result.publisher_id or "apps-module:" + name.partition("/")[2]) \
+            if source_kind == "odoo_apps" else name
+        partition = ctx.evolver.partition_of(learning_source) if ctx.evolver is not None else None
+        derived = ctx.evolver.derived_recipes_of(learning_source) if ctx.evolver is not None else set()
+        events = outcome_events(descriptors, pr.verification, pr.fixes, repository=learning_source, shape=result.shape,
                                 run_id=ctx.run_id, partition=partition, skip_recipes=derived,
                                 peer_reviews=review_feedback)
         _write_jsonl(repo_dir / "outcomes.jsonl", [e.to_dict() for e in events])
@@ -1623,10 +1766,10 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         # ---- evolve -------------------------------------------------------------------------
         if ctx.evolver is not None and result.outcome == "done":
             t0 = time.monotonic()
-            ctx.evolver.record_events(events, name)
+            ctx.evolver.record_events(events, learning_source)
             runs = _run_evidence(name, descriptors, pr, result, ctx, partition, repo,
-                                 peer_reviews=review_feedback)
-            result.evolution = ctx.evolver.learn(name, runs, ctx.run_id)
+                                 peer_reviews=review_feedback, learning_source=learning_source)
+            result.evolution = ctx.evolver.learn(learning_source, runs, ctx.run_id)
             result.timings["evolve_s"] = round(time.monotonic() - t0, 4)
         return result
     except _Stopped:
@@ -1801,7 +1944,9 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
                  document: Dict[str, Any], approved: List[Dict[str, Any]]) -> None:
     """Synchronize the peer-approved findings to Satori (:func:`sync_approved`) into ``result.satori``."""
     synced = sync_approved(ctx.options, ctx.run_dir, name, result.revision, checkout, result.contacts, document,
-                           approved, cancelled=ctx.cancelled, refusal=getattr(ctx, "satori_refused", None),
+                           approved, source_kind=getattr(result, "source_kind", "git"),
+                           source_url=getattr(result, "source_url", "") or None,
+                           cancelled=ctx.cancelled, refusal=getattr(ctx, "satori_refused", None),
                            reported=getattr(ctx, "reported", None))
     if synced is not None:
         result.satori = synced.to_dict()
@@ -1809,7 +1954,8 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
 
 def sync_approved(options: Any, run_dir: Any, name: str, revision: str, checkout: Path,
                   contacts: Optional[Mapping[str, Any]], document: Mapping[str, Any], approved: List[Dict[str, Any]],
-                  *, cancelled: Callable[[], bool], refusal: Optional[AccountRefusal] = None,
+                  *, source_kind: str = "git", source_url: Optional[str] = None,
+                  cancelled: Callable[[], bool], refusal: Optional[AccountRefusal] = None,
                   reported: Optional[Any] = None) -> Optional[Any]:
     """Synchronize the peer-approved findings of one repository to Satori (``online.satori``): the
     :class:`~pyspector.online.satori.SyncResult`, or ``None`` when the sync is off.  The sync stays pending in
@@ -1823,10 +1969,12 @@ def sync_approved(options: Any, run_dir: Any, name: str, revision: str, checkout
     if not revision:
         return SyncResult(success=False, error="no pinned revision")
     document, tags = _satori_payload(document, contacts)
-    synced = synchronize(document, approved, repository=name, revision=revision, client=client,
+    synced = synchronize(document, approved, repository=name if source_kind == "git" else "", revision=revision,
+                         source_kind=source_kind, source_url=source_url, client=client,
                          state=SyncState(run_dir.root / SYNC_STATE, backoff_s=getattr(options, "retry_backoff_s", None)),
-                         checkout=checkout, ref=revision, extra_tags=tags, cancelled=cancelled, refusal=refusal)
-    if synced.success and reported is not None:
+                         checkout=checkout, ref=revision if source_kind == "git" else None,
+                         extra_tags=tags, cancelled=cancelled, refusal=refusal)
+    if synced.success and reported is not None and source_kind == "git":
         reported.add(name)
     return synced
 
@@ -1951,6 +2099,13 @@ def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str
     tell them.  ``known`` holds the channels the contact check already found: they stay when GitHub does not answer
     this later lookup."""
     from pyspector.online.contacts import repository_contacts
+
+    if result.source_kind == "odoo_apps":
+        from pyspector.online.odoo_apps import artifact_contacts
+
+        result.contacts = artifact_contacts(checkout).to_dict()
+        atomic_write_json(repo_dir / "contacts.json", result.contacts)
+        return
 
     # GitHub is asked only for a remote GitHub repository (the controller passes its client); otherwise the
     # checkout's metadata alone
@@ -2208,7 +2363,8 @@ def _record_fix_examples(checkout: Path, descriptors: Sequence[Any], pr: Any, op
 
 def _run_evidence(name: str, descriptors: Sequence[Any], pr: Any, result: RepoResult, ctx: RepoContext,
                   partition: Optional[str], repo: Any,
-                  peer_reviews: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[anonymize.RunEvidence]:
+                  peer_reviews: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                  learning_source: Optional[str] = None) -> List[anonymize.RunEvidence]:
     runs: List[anonymize.RunEvidence] = []
     # only identity strings: they are the private terms no recipe may contain (structural facts are vocabulary)
     private_facts = {"repository": name, "url": str(getattr(repo, "url", "")), "revision": result.revision}
@@ -2226,6 +2382,6 @@ def _run_evidence(name: str, descriptors: Sequence[Any], pr: Any, result: RepoRe
             descriptor=d, verification=v,
             fix=(pr.fixes.get(d.finding_id) if peer_reviews is None or decision == "publish_fixed" else None),
             repository_shape=result.shape,
-            framework=result.framework, facts=private_facts, repository=name, partition=partition,
+            framework=result.framework, facts=private_facts, repository=learning_source or name, partition=partition,
             run_id=ctx.run_id))
     return runs

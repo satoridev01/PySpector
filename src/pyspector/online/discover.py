@@ -54,6 +54,7 @@ class RepoCandidate:
     local_path: Optional[str] = None
     shape_hint: Optional[str] = None
     web_hint: int = 0                     # how much name/description/topics suggest a web application (0-3)
+    source_kind: str = "git"              # git, local, or a pinned non-Git artifact source
 
     @property
     def key(self) -> Tuple[str, str]:

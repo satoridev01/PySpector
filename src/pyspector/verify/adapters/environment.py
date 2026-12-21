@@ -655,8 +655,9 @@ def _odoo_declaration(root: Path, app_dir: str, entry: Optional[str] = None) -> 
             addon = next(a for _n, a in sorted(tree.addons.items()) if a.installable and a.series == tree.series)
         else:
             return None
+        declared_by = (base / addon.series_source if addon.series_source else base / addon.path / MANIFEST)
         return Declaration(ODOO_MANIFEST, "%s:%s" % (ODOO_IMAGE, addon.series),
-                           "%s:%d" % (_rel(base / addon.path / MANIFEST, root), addon.version_line or 1))
+                           "%s:%d" % (_rel(declared_by, root), addon.version_line or 1))
     series, line = found
     return Declaration(ODOO_RELEASE, "%s:%s" % (ODOO_IMAGE, series), "%s:%d" % (_rel(base / "odoo" / "release.py", root),
                                                                            line))

@@ -136,6 +136,10 @@ class RepoResult:
     attempt: int = 1
     lane: str = ""                        # "ai" (Sonnet exploit lanes) or "deterministic"
     revision: str = ""                    # the commit actually analysed
+    source_kind: str = "git"               # git or odoo_apps
+    source_url: str = ""                   # private source provenance; never included in a recipe
+    publisher_id: str = ""                 # private publisher independence key for Apps artifacts
+    artifact_path: str = ""                # immutable ZIP in this run's private state
     duration_s: float = 0.0               # wall clock of the whole job
     docker_s: float = 0.0                 # verify + fix time spent in Docker sandboxes
     timings: Dict[str, float] = field(default_factory=dict)       # clone_s, scan_s, verify_s, fix_s, evolve_s

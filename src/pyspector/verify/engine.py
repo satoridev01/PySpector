@@ -745,6 +745,12 @@ class VerificationEngine:
                 raw_effect = bool(getattr(outcome, "raw_effect", None) or outcome.effect_observed)
                 reached_sink = _bound_effect(rebound, outcome, observation)
                 if not reached_sink:
+                    if attempt.error == "odoo-csrf-token-unavailable":
+                        result = VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive",
+                                                    reason="odoo-csrf-token-unavailable", attempts=[attempt],
+                                                    framework=app.framework)
+                        return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, result,
+                                             error="odoo-csrf-token-unavailable")
                     if not controls:  # controls only ran for a reproduced exploit: evaluate them anyway
                         controls = []
                         for control in rebound.controls:
@@ -1476,6 +1482,25 @@ class VerificationEngine:
         session = self._run_setup(plan.setup, running)
         if session:
             self._carry_session(plan, session)
+        if plan.request.csrf_page and plan.request.method.upper() not in ("GET", "HEAD", "OPTIONS", "TRACE"):
+            # Odoo protects HTTP POST routes by default.  Its own page issues a token for this session; fetch it
+            # anew on every run, including a fix proof's fresh database, before sending the exploit and controls.
+            page = running.request(apply_session(RequestSpec(method="GET", path=plan.request.csrf_page), session))
+            session.merge(capture(page))
+            _field, token_value = csrf_token(page, session)
+            if not token_value:
+                why = "odoo-csrf-token-unavailable"
+                attempt = AttemptRecord(strategy=strategy_name(plan), effect_observed=False, sink_observed=False,
+                                        error=why, detail="Odoo's own page did not issue a CSRF token")
+                return attempt, None, EvalOutcome(False, OracleEvidence(kind=plan.oracle.kind, observed=False,
+                                                                         detail=why)), []
+            plan.request = with_csrf(plan.request, "csrf_token", token_value, replace=True,
+                                     include_headers=False)
+            for control in plan.controls:
+                if control.request.method.upper() not in ("GET", "HEAD", "OPTIONS", "TRACE"):
+                    control.request = with_csrf(control.request, "csrf_token", token_value, replace=True,
+                                                include_headers=False)
+            self._carry_session(plan, session)
         token = (plan.oracle.params.get("tokens") or [None])[0]
         pre_ctx = EvalContext(plan=plan, responses=[], run=running, observation=None, events=[])
         stale = verifier.precheck(pre_ctx)
@@ -2103,6 +2128,8 @@ def _infrastructure_reason(attempts: Sequence[AttemptRecord], running: RunningAp
     missing database/service."""
     if not attempts:
         return None
+    if all(a.error == "odoo-csrf-token-unavailable" for a in attempts):
+        return "odoo-csrf-token-unavailable: Odoo's own page did not issue a token for these requests"
     try:
         alive = running.is_running()
     except Exception:  # noqa: BLE001

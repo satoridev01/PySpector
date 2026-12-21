@@ -138,6 +138,53 @@ def test_per_case_coverage_prevents_aggregate_regressions_from_hiding():
     assert "D:case-missing:c1" in missing["reasons"]
 
 
+def test_detection_gate_accepts_only_safe_e_detection_lift():
+    cases = {"positive": POS, "negative": NEG}
+    a = {"positive": {"detected": False}, "negative": {"detected": True, "verified": False}}
+    d = {"positive": {"detected": False}, "negative": {"detected": True, "verified": False}}
+    e = {"positive": {"detected": True}, "negative": {"detected": True, "verified": False}}
+    accepted = G.acceptance({"A": a, "D": d, "E": e}, cases, comparison="E")
+    assert accepted["detection_lift"] and accepted["passed_safety_and_recall"]
+    assert G.decision(accepted)["outcome"] == "promote"
+    unsafe = dict(e, negative={"detected": True, "verified": True})
+    rejected = G.acceptance({"A": a, "D": d, "E": unsafe}, cases, comparison="E")
+    assert "E:false-positive-publication" in rejected["reasons"]
+    assert G.decision(rejected)["outcome"] == "failed"
+    missing_negative = G.acceptance({"A": a, "D": d, "E": {"positive": e["positive"]}},
+                                    cases, comparison="E")
+    assert "E:negative-cases-missing" in missing_negative["reasons"]
+    d_regression = G.acceptance({"A": {"positive": {"detected": True}},
+                                 "D": {"positive": {"detected": False}},
+                                 "E": {"positive": {"detected": True, "verified": True}}},
+                                {"positive": POS}, comparison="E")
+    assert "D:case-detection-regression:positive" in d_regression["reasons"]
+    assert "E:no-negative-cases" in d_regression["reasons"]
+
+
+def test_stable_detection_recipes_run_e_and_imported_negatives_join_gate(tmp_path, monkeypatch):
+    artifact_negative = dict(negative("case-00000000000a"), source_kind="odoo_apps")
+    bench = make_bench(tmp_path, [positive("case-000000000001"), artifact_negative])
+    corpus = make_corpus(tmp_path)
+    monkeypatch.setattr(G.corpus_mod, "load_corpus", lambda path: NS(select=lambda kind: [object()] if
+                        kind == "detection" else []))
+    calls = []
+
+    def evaluate(case, checkout, config, **kw):
+        calls.append((case["case_id"], config))
+        return {"case_id": case["case_id"], "config": config,
+                "detected": config == "E" if case["label"] == "positive" else True,
+                "verified": False}
+
+    record = G.run_gate(bench, corpus_dir=corpus, negatives=[], evaluator=evaluate,
+                        hydrator=lambda case, cache: tmp_path)
+    assert record["outcome"] == "promote"
+    assert list(record["configurations"]) == ["A", "D", "E"]
+    assert record["recipes"] == {"detection": 1, "exploit": 0, "fix": 0}
+    assert set(calls) == {(cid, config) for cid in ("case-000000000001", "case-00000000000a")
+                          for config in ("A", "D", "E")}
+    assert G.require_passing(corpus, bench)["outcome"] == "promote"
+
+
 # --------------------------------------------------------------------------------------------
 # cases
 # --------------------------------------------------------------------------------------------

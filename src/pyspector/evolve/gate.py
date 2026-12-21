@@ -5,13 +5,13 @@ passes (``evaluate-recipe-evolution.py`` deciding over the matrix of ``run-recip
 corpus (``pyspector recipes publish``, ``pyspector online --publish``, both through
 :func:`pyspector.evolve.gitpush.publish_recipe_changes`) only with a passing decision of this gate for that exact corpus:
 
-* **Cases.**  The positive cases of the private benchmark (:mod:`pyspector.evolve.satori_bench`: the findings Satori
-  holds, verified, pinned to their revision) and, as negative cases, the findings the peer review rejected as false
-  positives: every ``delete_false_positive`` verdict of the precedent store the online runs write
-  (:func:`reviewed_negative_cases`), pinned to the revision it was given at and found again by the finding's stable
-  id.  ``limit`` bounds each side.
-* **A/B.**  Every case runs without recipes (A) and with the exploit and fix recipes of the corpus under test (D: the
-  stable ones, which every scan uses), with the same attempt budget in both: as many exploit plans and as many fix
+* **Cases.**  The positive cases of the private benchmark (:mod:`pyspector.evolve.satori_bench`), including pinned
+  Satori revisions and reviewed Odoo Apps ZIPs.  Negative cases are peer-review false positives from the precedent
+  store (:func:`reviewed_negative_cases`) and marketplace findings refuted by completed, sink-reaching real attempts.
+  ``limit`` bounds each side.
+* **Configurations.**  Every case runs without recipes (A) and with the stable exploit and fix recipes of the corpus
+  under test (D).  A corpus with stable detection recipes also runs E (all stable kinds).  Every configuration has
+  the same attempt budget: as many exploit plans and as many fix
   attempts per finding (recipes only reorder or parameterise attempts; the native ones stay the fallback).  No model
   is asked.  Each result is kept privately and reused when the gate runs again on the same corpus, scanner and budget
   (:func:`run_gate`).
@@ -19,8 +19,8 @@ corpus (``pyspector recipes publish``, ``pyspector online --publish``, both thro
   every case failing operationally, publishing a false positive (verifying a negative case), attaching an incorrect
   fix (claimed proven without its whole proof) or breaking a benign control (a fix that broke a legitimate control or
   the project's tests); D detects no fewer findings than A and loses no case A detects, verifies or fixes (each lost
-  case lists the recipes consulted for it).  Lift: D verifies more exploits or proves more fixes than A on the
-  positive cases.
+  case lists the recipes consulted for it).  Lift: D verifies more exploits or proves more fixes than A, or E
+  improves detection, exploit verification or proven fixes without a regression.
 * **Decision** (:func:`decision`): ``promote`` (safe and lifted: publishable), ``held`` (safe, no lift) or ``failed``.
   It is recorded as ``<benchmark>/gate/<corpus sha256>.json``, bound to the corpus (:func:`corpus_digest`: its
   manifest and every recipe file) and to the benchmark manifest it measured.  :func:`require_passing` is what
@@ -174,7 +174,11 @@ def gate_cases(manifest: Mapping[str, Any], negatives: Sequence[Mapping[str, Any
                ) -> List[Dict[str, Any]]:
     """The benchmark's positive cases (:func:`pyspector.evolve.satori_bench.select`) and the negative cases, at most
     ``limit`` of each (0: all)."""
-    chosen = [dict(c) for c in negatives]
+    artifact_negatives = [dict(c) for c in manifest.get("cases") or [] if c.get("label") == "negative"
+                          and c.get("source_kind") == "odoo_apps"]
+    by_id = {str(c["case_id"]): c for c in artifact_negatives}
+    by_id.update((str(c["case_id"]), dict(c)) for c in negatives)
+    chosen = [by_id[cid] for cid in sorted(by_id)]
     return SB.select(manifest, limit=limit) + (chosen[:limit] if limit > 0 else chosen)
 
 
@@ -251,14 +255,15 @@ def acceptance(results: Mapping[str, Mapping[str, Mapping[str, Any]]], cases: Ma
             reasons.append("%s:incorrect-published-fix" % name)
         if m["benign_control_regressions"]:
             reasons.append("%s:benign-control-regression" % name)
-    exploit_lift = fix_lift = False
+    exploit_lift = fix_lift = detection_lift = False
     if baseline in metrics and comparison in metrics:
         before, after = metrics[baseline], metrics[comparison]
         if after["detected"] < before["detected"]:
             reasons.append("%s:static-recall-regressed" % comparison)
         exploit_lift = after["verified"] > before["verified"]
         fix_lift = after["fix_proven"] > before["fix_proven"]
-        if not (exploit_lift or fix_lift):
+        detection_lift = comparison == "E" and after["detected"] > before["detected"]
+        if not (exploit_lift or fix_lift or detection_lift):
             reasons.append("%s:%s" % (comparison, NO_LIFT))
     else:
         reasons.append("matrix-incomplete")
@@ -266,9 +271,28 @@ def acceptance(results: Mapping[str, Mapping[str, Mapping[str, Any]]], cases: Ma
     for reg in regressions:
         what = "missing" if reg["kind"] == "missing" else "%s-regression" % reg["kind"]
         reasons.append("%s:case-%s:%s" % (comparison, what, reg["case_id"]))
+    # A detection recipe is measured in E (all stable recipe kinds).  Keep D as
+    # a safety control, so its existing exploit/fix behavior cannot regress or
+    # verify a rejected finding even when E discovers additional findings.
+    if comparison == "E":
+        if not any(_negative(case) for case in cases.values()):
+            reasons.append("E:no-negative-cases")
+        if "D" not in results:
+            reasons.append("D:matrix-incomplete")
+        else:
+            for reg in case_regressions(results, cases, baseline, "D"):
+                what = "missing" if reg["kind"] == "missing" else "%s-regression" % reg["kind"]
+                reasons.append("D:case-%s:%s" % (what, reg["case_id"]))
+        for name in (baseline, "D", "E"):
+            missing_negatives = [cid for cid, case in cases.items() if _negative(case)
+                                 and cid not in (results.get(name) or {})]
+            if missing_negatives:
+                reasons.append("%s:negative-cases-missing" % name)
     hard = [r for r in reasons if not r.endswith(NO_LIFT)]
-    return {"passed_safety_and_recall": not hard, "yield_lift_observed": exploit_lift or fix_lift,
-            "exploit_lift": exploit_lift, "fix_lift": fix_lift, "baseline": baseline, "comparison": comparison,
+    return {"passed_safety_and_recall": not hard,
+            "yield_lift_observed": exploit_lift or fix_lift or detection_lift,
+            "exploit_lift": exploit_lift, "fix_lift": fix_lift, "detection_lift": detection_lift,
+            "baseline": baseline, "comparison": comparison,
             "reasons": reasons, "regressions": regressions, "metrics": metrics}
 
 
@@ -354,20 +378,22 @@ def run_gate(bench_dir: PathLike, *, corpus_dir: Optional[PathLike] = None,
     root = _private_dir(bench / GATE_DIR)
     run_dir = _private_dir(_private_dir(root / "runs") / key)
     SB.write_private(root / "negative-cases.json", {"schema_version": SCHEMA_VERSION, "cases": list(negatives)})
-    results = SB.evaluate_cases(chosen, run_dir, bench / "cache", configs=(BASELINE, COMPARISON), resume=resume,
+    detection_count = len(live.select("detection"))
+    configs = (BASELINE, COMPARISON, "E") if detection_count else (BASELINE, COMPARISON)
+    results = SB.evaluate_cases(chosen, run_dir, bench / "cache", configs=configs, resume=resume,
                                 alternate=True, evaluator=evaluator, hydrator=hydrator, progress=progress,
                                 corpus_dir=str(corpus), verify_timeout_s=float(verify_timeout_s),
                                 fix_timeout_s=float(fix_timeout_s), attempt_budget=budget["attempt_budget"],
                                 fix_attempt_budget=budget["fix_attempt_budget"])
-    accepted = acceptance(results, cases)
+    accepted = acceptance(results, cases, comparison=configs[-1])
     verdict = decision(accepted)
     record: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION, "kind": RECORD_KIND,
         "corpus_sha256": corpus_sha, "corpus": str(corpus),
         "manifest_sha256": _file_sha256(manifest_path), "benchmark": str(manifest_path),
         "scanner_sha256": scanner_sha, "pyspector_version": _version(),
-        "configurations": {name: CONFIGS[name].label for name in (BASELINE, COMPARISON)},
-        "recipes": {kind: len(live.select(kind)) for kind in ("exploit", "fix")},
+        "configurations": {name: CONFIGS[name].label for name in configs},
+        "recipes": {kind: len(live.select(kind)) for kind in ("detection", "exploit", "fix")},
         "deterministic": True, "limit": int(limit), **budget,
         "cases": {"positive": sorted(cid for cid, c in cases.items() if not _negative(c)),
                   "negative": sorted(cid for cid, c in cases.items() if _negative(c))},
@@ -402,6 +428,8 @@ def require_passing(corpus_dir: PathLike, bench_dir: PathLike) -> Dict[str, Any]
     if record.get("manifest_sha256") != _file_sha256(manifest_path):
         raise GateRefused("gate-stale", "the gate measured another benchmark than %s now holds: run `pyspector "
                                         "evolve gate` again" % manifest_path)
+    if corpus_mod.load_corpus(corpus_dir).select("detection") and "E" not in (record.get("configurations") or {}):
+        raise GateRefused("gate-stale", "this corpus has stable detection recipes but the decision did not measure E")
     if record.get("outcome") != "promote" or record.get("publish") is not True:
         raise GateRefused("gate-not-passed", "the gate %s this corpus: %s" % (record.get("outcome"),
                                                                              record.get("reason")))
@@ -420,19 +448,19 @@ def render(record: Mapping[str, Any]) -> str:
     cases = record.get("cases") or {}
     lines = [
         "recipe gate: %s - %s" % (str(record.get("outcome", "failed")).upper(), record.get("reason", "")),
-        "corpus  %s (sha256 %s): %d stable exploit and %d stable fix recipe(s)" % (
-            record.get("corpus"), str(record.get("corpus_sha256", ""))[:12], recipes.get("exploit", 0),
-            recipes.get("fix", 0)),
+        "corpus  %s (sha256 %s): %d stable detection, %d exploit and %d fix recipe(s)" % (
+            record.get("corpus"), str(record.get("corpus_sha256", ""))[:12], recipes.get("detection", 0),
+            recipes.get("exploit", 0), recipes.get("fix", 0)),
         "cases   %d positive (verified findings), %d negative (peer-review false positives)" % (
             len(cases.get("positive") or []), len(cases.get("negative") or [])),
-        "budget  %s exploit plan(s) and %s fix attempt(s) per finding in both configurations; no model" % (
+        "budget  %s exploit plan(s) and %s fix attempt(s) per finding in every configuration; no model" % (
             record.get("attempt_budget"), record.get("fix_attempt_budget")),
         "",
         "    %-24s %10s %10s %10s %16s %15s %7s" % ("configuration", "detected", "verified", "fixed",
                                                   "false positives", "benign broken", "errors"),
     ]
     labels = record.get("configurations") or {}
-    for name in (BASELINE, COMPARISON):
+    for name in record.get("configurations") or (BASELINE, COMPARISON):
         m = metrics.get(name)
         if not isinstance(m, Mapping):
             continue

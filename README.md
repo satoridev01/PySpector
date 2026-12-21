@@ -1151,8 +1151,8 @@ pyspector online --show sql                  # the verified findings whose rule,
                                              # the exploit's real output, the proven fix, the review, the Satori issue
 ```
 
-**What it needs.** Docker; a GitHub token in `GITHUB_TOKEN` or `GH_TOKEN` (discovery and, above all, the contact
-check: without a token the preflight fails unless `--analyze-uncontactable` or `--local-only` is given); the `claude`
+**What it needs.** Docker; a GitHub token in `GITHUB_TOKEN` or `GH_TOKEN` for GitHub discovery and contact checks
+(the Odoo Apps artifact source does not need one); the `claude`
 command for the AI lanes and the peer review; and the `satori-v2` command with a Satori profile for `--satori-sync`.
 `--preflight` checks all of them, and every pass runs the same checks first (`--skip-preflight` skips them).
 
@@ -1162,6 +1162,12 @@ command for the AI lanes and the peer review; and the `satori-v2` command with a
   `--min-stars`, `--limit`, `--language` (default `Python`) and `--max-size-kb` (default 100 MiB, checked again after
   cloning). The window is split by push date to get past GitHub's limit of 1,000 results per search, and the parts
   already covered are remembered. `--repos FILE` replaces discovery with a list of repositories or local paths.
+- *Odoo Apps without a public repository*: `--odoo-apps FILE` takes one canonical 19.0 or 20.0 Apps module listing
+  URL per line. A ZIP is accepted directly only when the store exposes a same-site download link. When its download
+  needs a browser or account, obtain the ZIP through the store and place it at
+  `DIR/<series>/<technical_name>.zip`, then pass `--odoo-archive-dir DIR`. PySpector never bypasses that download
+  flow. It validates and pins the ZIP by SHA-256 before queueing, retains it for retries, and records an acquisition
+  block explicitly. The target addon or its listing must publish a contact channel to pass the usual contact gate.
 - *Only if the developers can be told*: GitHub's private vulnerability reporting, a security policy GitHub shows for
   the repository (`SECURITY.md`: Satori links it on the issue, so a person reads how the developers take reports when
   no email is found), an email address in a security policy (`SECURITY.md`, `security.txt`), in packaging metadata,
@@ -1373,12 +1379,15 @@ a vocabulary word, such as a word of the code inside `resolved-path-confined-to-
 The fixture benchmark is small and synthetic; `pyspector evolve` also measures the scanner on real vulnerabilities
 and helps it close its blind spots. Its benchmark is built from Satori: the PySpector findings of the advisories Satori
 published and the ones it holds as verified true positives, each pinned to the revision it was verified at and split
-into train and holdout by repository. It names real repositories, so it is written privately (files readable only by
-you) under the git-ignored `corpus/regressions/satori/`. It needs the `satori-v2` command.
+into train and holdout by repository. Completed Odoo Apps online runs can add cases pinned to their downloaded ZIP
+bytes. Those cases split by publisher and technical module identity, so one publisher's modules and versions of a
+module stay on the same side. The benchmark names real sources, so it is written privately (files readable only by
+you) under the git-ignored `corpus/regressions/satori/`. Building the Satori portion needs `satori-v2`.
 
 ```bash
 pyspector evolve manifest                          # build the benchmark from Satori
 pyspector evolve manifest --advisories-only        # only the findings of published advisories
+pyspector evolve import-odoo --state-dir RUN_STATE   # add reviewed and refuted Odoo Apps cases with pinned ZIPs
 pyspector evolve audit --config A --config D       # scan, verify and fix every case without and with recipes
 pyspector evolve gate --corpus src/pyspector/corpus   # the A/B gate a recipe corpus must pass to be published
 pyspector evolve backfill                          # findings without a proven fix: replay, prove, peer-review
@@ -1389,12 +1398,21 @@ pyspector evolve repair --case case-0123456789ab   # let an agent repair a case 
 - **`audit`** replays each case at its pinned revision under the [configurations](#how-pyspector-improves-itself) you
   name. It asks no model and can be resumed. A configuration that loses a case the baseline (A) detects, verifies or
   fixes is not accepted.
+- **`import-odoo`** accepts only a finished run. Peer-approved verified findings become positives. Findings whose
+  complete real attempts reached the planned sink carrying the payload but did not reproduce an effect become
+  finding-specific negatives; inconclusive, budget-cut and no-sink attempts are excluded. ZIPs, listing URLs and
+  publisher identifiers remain private. Reimporting the same run is idempotent; rebuilding the Satori manifest
+  preserves imported cases.
 - **`gate`** decides whether a recipe corpus may be published, with JSSpector's acceptance and decision rules. Every
-  positive case of the benchmark, and as negative cases every finding the peer review rejected as a false positive,
-  runs twice: without recipes (A) and with the corpus's stable exploit and fix recipes (D), with the same attempt
-  budget and no model. The corpus is promoted only if no configuration publishes a false positive, attaches a fix
+  positive case of the benchmark, and as negative cases every finding the peer review rejected as a false positive
+  or a marketplace run refuted with a real attempt,
+  runs without recipes (A) and with the corpus's stable exploit and fix recipes (D), with the same attempt
+  budget and no model. When stable detection recipes are present, it also runs E with all three recipe kinds and
+  accepts detection lift only if A, D and E preserve positive cases and do not verify negatives. The corpus is
+  promoted only if no configuration publishes a false positive, attaches a fix
   claimed proven without its whole proof or breaks a benign control, if D loses no case that A detects, verifies or
-  fixes, and if D verifies more exploits or proves more fixes than A. The outcome is `promote` (exit code 0), `held`
+  fixes, and if the active comparison improves detection, exploit verification or proven fixes. Detection lift is
+  eligible only in E. The outcome is `promote` (exit code 0), `held`
   (safe, but no gain: exit code 2) or `failed` (exit code 1), recorded privately as `<benchmark>/gate/<corpus
   sha256>.json`. `--dir` names the benchmark directory, `--corpus` the corpus to gate (default: the packaged one),
   and `--limit N` keeps at most N positive and N negative cases. Results are reused when the gate runs again on the

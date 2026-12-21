@@ -468,6 +468,74 @@ def test_form_logins_send_back_the_anti_csrf_token_of_the_form_page():
     assert sent[1].headers.get("X-CSRFToken") == "tok123456789abc" and sent[1].cookies.get("csrftoken") == "cookie123456"
 
 
+def test_an_odoo_http_post_refreshes_its_csrf_token_for_each_sandbox():
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.families.command import CommandVerifier
+    from pyspector.verify.models import ControlSpec, ExploitPlan, OracleSpec, SinkTarget
+    from pyspector.verify.options import VerifyOptions
+    from pyspector.verify.oracle.canary import CanaryFactory
+    from tests.unit.test_verify_engine_command import _FakeRunningApp
+
+    class Odoo(_FakeRunningApp):
+        def __init__(self, token):
+            super().__init__()
+            self.token, self.sent = token, []
+
+        def request(self, spec):
+            self.sent.append(spec)
+            if spec.path == "/web/login":
+                return HttpResult(status=200, body=(
+                    '<input type="hidden" name="csrf_token" value="%s">' % self.token).encode(),
+                    header_list=[("Set-Cookie", "session_id=%s; Path=/" % self.token)])
+            assert spec.cookies.get("session_id") == self.token
+            if spec.form is not None:
+                assert spec.form.get("csrf_token") == [self.token]
+            else:
+                assert spec.query.get("csrf_token") == [self.token]
+                assert "csrf_token" not in spec.json
+            return HttpResult(status=200)
+
+    plan = ExploitPlan(plan_id="p", finding_id="f", family="command-injection", verifier="command", framework="odoo",
+                       sink=SinkTarget(sink_id="f", file="app.py", line=1, call="os.system"),
+                       request=RequestSpec(method="POST", path="/protected", form={"value": ["canary"]},
+                                           csrf_page="/web/login"),
+                       controls=[ControlSpec(name="negative", kind="negative", request=RequestSpec(
+                           method="POST", path="/protected", form={"value": ["normal"]}))],
+                       oracle=OracleSpec(kind="canary-file", params={"tokens": ["pyscsrftoken01"],
+                                                                     "marker_path": "/canary/pyscsrftoken01_cmd.txt",
+                                                                     "canary_dir": "/canary"}))
+    engine = VerificationEngine(Path("."), VerifyOptions(oracle_wait_s=0.001))
+    first, second = Odoo("first-token-123456"), Odoo("second-token-12345")
+    engine._run_plan(CommandVerifier(), plan, first, CanaryFactory(seed=1))
+    engine._run_plan(CommandVerifier(), plan, second, CanaryFactory(seed=2))
+    assert [r.path for r in first.sent] == ["/web/login", "/protected"]
+    assert [r.path for r in second.sent] == ["/web/login", "/protected"]
+    assert plan.request.form["csrf_token"] == ["second-token-12345"]
+    assert plan.controls[0].request.form["csrf_token"] == ["second-token-12345"]
+    assert plan.request.cookies["session_id"] == "second-token-12345"
+
+    json_plan = ExploitPlan.from_dict(plan.to_dict())
+    json_plan.request = RequestSpec(method="POST", path="/protected", json={"value": "canary"},
+                                    csrf_page="/web/login")
+    json_plan.controls[0].request = RequestSpec(method="POST", path="/protected", json={"value": "normal"})
+    json_app = Odoo("json-token-1234567")
+    engine._run_plan(CommandVerifier(), json_plan, json_app, CanaryFactory(seed=4))
+    assert json_plan.request.query["csrf_token"] == ["json-token-1234567"]
+    assert json_plan.controls[0].request.query["csrf_token"] == ["json-token-1234567"]
+
+    class NoToken(Odoo):
+        def request(self, spec):
+            self.sent.append(spec)
+            assert spec.path == "/web/login"
+            return HttpResult(status=200, body=b"<html>no token</html>")
+
+    no_token = NoToken("unused")
+    attempt, _observation, _outcome, _controls = engine._run_plan(
+        CommandVerifier(), plan, no_token, CanaryFactory(seed=3))
+    assert attempt.error == "odoo-csrf-token-unavailable"
+    assert [r.path for r in no_token.sent] == ["/web/login"]
+
+
 def test_a_replay_names_the_record_its_own_setup_created():
     """The form of an online run: the attacker's chat session was created as record 2 in the verification sandbox (a
     refused attempt had used number 1), and every fix proof replayed the exploit naming session 2, which the fresh

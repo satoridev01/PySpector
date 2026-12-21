@@ -341,7 +341,8 @@ def leaked_terms(recipe: Mapping[str, Any], terms: Iterable[str], *, allowed: It
 # --------------------------------------------------------------------------------------------
 
 _SHAPE_KEYS = ("framework", "orm", "database", "app_factory", "blueprints", "async", "class_based_views", "package_layout",
-               "python_minor", "auth_style")
+               "python_minor", "auth_style", "odoo_layout", "odoo_routes", "odoo_models",
+               "odoo_cross_addon", "odoo_dependencies")
 
 
 def repository_shape(framework: Optional[str], facts: Optional[Mapping[str, Any]] = None) -> str:

@@ -50,6 +50,16 @@ def manifest_command(out_dir: Path, all_advisories: bool, advisories_only: bool,
                                  holdout_percent=holdout_percent, reported_only=not all_advisories,
                                  include_verified_issues=not advisories_only,
                                  progress=lambda line: click.echo(line, err=True))
+    old_path = out_dir / SB.MANIFEST_NAME
+    if old_path.is_file():
+        old = SB.load_manifest(old_path)
+        imported = [c for c in old["cases"] if c.get("source_kind") == "odoo_apps"]
+        if imported and (str(old.get("seed")) != seed or int(old.get("holdout_percent") or 0) != holdout_percent):
+            raise click.ClickException("existing Odoo Apps cases use another train/holdout split")
+        by_id = {c["case_id"]: c for c in manifest["cases"]}
+        by_id.update((c["case_id"], c) for c in imported)
+        manifest["cases"] = [by_id[cid] for cid in sorted(by_id)]
+        manifest["repositories"] = len({str(c.get("repository") or "").casefold() for c in manifest["cases"]})
     path = SB.write_private(out_dir / SB.MANIFEST_NAME, manifest)
     cases = manifest["cases"]
     holdout = sum(1 for c in cases if c["partition"] == "holdout")
@@ -57,6 +67,27 @@ def manifest_command(out_dir: Path, all_advisories: bool, advisories_only: bool,
         len(cases), manifest["repositories"], manifest["advisories"], holdout, path))
     for why, count in manifest["left_out"].items():
         click.echo("  left out: %d %s" % (count, why))
+
+
+@evolve.command("import-odoo", help="Import reviewed findings from a finished Odoo Apps online run into the "
+                                      "private benchmark.  Pin ZIP bytes and split by publisher identity.")
+@click.option("--state-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), required=True,
+              help="Finished `pyspector online` state directory.")
+@click.option("--dir", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=SB.DEFAULT_DIR,
+              show_default=True, help="Private, git-ignored benchmark directory.")
+@click.option("--seed", default=SB.DEFAULT_SEED, show_default=True)
+@click.option("--holdout-percent", type=click.IntRange(1, 99), default=SB.DEFAULT_HOLDOUT_PERCENT,
+              show_default=True)
+def import_odoo_command(state_dir: Path, out_dir: Path, seed: str, holdout_percent: int) -> None:
+    from pyspector.evolve.odoo_bench import import_run
+
+    try:
+        result = import_run(state_dir, out_dir, seed=seed, holdout_percent=holdout_percent)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("%d reviewed case(s) imported, %d already present, %d skipped; %d pinned ZIP(s); %s" % (
+        result["imported"], result["existing"], result["skipped"], result["artifacts"],
+        out_dir / SB.MANIFEST_NAME))
 
 
 @evolve.command("audit", help="Run the benchmark's cases through scan, verification and fixing under recipe "
@@ -93,13 +124,13 @@ def audit_command(out_dir: Path, configs: Tuple[str, ...], partition: str, case:
         sys.exit(1)
 
 
-@evolve.command("gate", help="The A/B gate a recipe corpus must pass before it is published.  Every positive case of "
-                             "the benchmark and, as negative cases, every finding the peer review rejected as a false "
-                             "positive run without recipes (A) and with the corpus's exploit and fix recipes (D), with "
-                             "the same attempt budget and no model.  The corpus is promoted only if no configuration "
-                             "publishes a false positive, attaches an incorrect fix or breaks a benign control, D "
-                             "loses no case A detects, verifies or fixes, and D verifies more exploits or proves more "
-                             "fixes than A.  The decision is recorded privately for this exact corpus: `pyspector "
+@evolve.command("gate", help="The recipe gate a corpus must pass before it is published. Positive cases and "
+                             "peer-review or real-attempt negative cases run without recipes (A) and with stable "
+                             "exploit/fix recipes (D). Stable detection recipes also run in E. Every configuration "
+                             "uses the same attempt budget and no model. Promotion requires no false positive, "
+                             "incorrect fix, benign regression or lost case, plus detection, exploit or fix lift "
+                             "(detection lift is eligible only in E). The decision is recorded privately for this "
+                             "exact corpus: `pyspector "
                              "recipes publish` and `pyspector online --publish` refuse to push recipes without a "
                              "promoting one.  Resumable.  Exits 0 promote, 2 held (safe, no lift), 1 failed.")
 @click.option("--dir", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=SB.DEFAULT_DIR,

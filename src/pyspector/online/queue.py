@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS repos (
     shape_hint TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'git',
     UNIQUE (full_name, revision)
 );
 CREATE INDEX IF NOT EXISTS repos_status ON repos (status, next_attempt_at, id);
@@ -59,7 +60,7 @@ CREATE INDEX IF NOT EXISTS repos_status ON repos (status, next_attempt_at, id);
 
 _COLUMNS = ("id", "full_name", "url", "revision", "resolved_revision", "language", "stars", "size_kb", "pushed_at",
             "status", "attempts", "lease_owner", "lease_until", "next_attempt_at", "last_error", "result_path",
-            "shape_hint", "created_at", "updated_at")
+            "shape_hint", "created_at", "updated_at", "source_kind")
 
 
 @dataclass
@@ -83,6 +84,7 @@ class RepoRow:
     shape_hint: Optional[str]
     created_at: float
     updated_at: float
+    source_kind: str = "git"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -127,6 +129,11 @@ class RepoQueue:
         for stmt in _SCHEMA.split(";"):
             if stmt.strip():
                 conn.execute(stmt)
+        # Existing run directories predate artifact sources.  Add the column without
+        # changing their queue rows or their unique (name, revision) key.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(repos)")}
+        if "source_kind" not in columns:
+            conn.execute("ALTER TABLE repos ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'git'")
 
     # ------------------------------------------------------------ connections
     def _conn(self) -> sqlite3.Connection:
@@ -180,9 +187,10 @@ class RepoQueue:
                     raise ValueError("candidate without full_name")
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO repos (full_name, url, revision, language, stars, size_kb, pushed_at,"
-                    " shape_hint, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    " shape_hint, created_at, updated_at, source_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (full_name, _get(c, "url") or "", _get(c, "revision") or "", _get(c, "language"),
-                     _get(c, "stars"), _get(c, "size_kb"), _get(c, "pushed_at"), _get(c, "shape_hint"), now, now))
+                     _get(c, "stars"), _get(c, "size_kb"), _get(c, "pushed_at"), _get(c, "shape_hint"), now, now,
+                     _get(c, "source_kind") or "git"))
                 inserted += cur.rowcount
         return inserted
 

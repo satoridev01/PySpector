@@ -181,6 +181,7 @@ _CSRF_INPUT = re.compile(r"<input[^>]+name=[\"'](csrfmiddlewaretoken|csrf_token|
                          r"[\"'][^>]*>", re.I)
 _VALUE = re.compile(r"value=[\"']([^\"']{8,200})[\"']", re.I)
 _CSRF_COOKIES = ("csrftoken", "csrf_token", "XSRF-TOKEN", "_csrf")
+_ODOO_CSRF = re.compile(r"\bcsrf_token\s*[:=]\s*[\x22\x27]([A-Za-z0-9._~-]{16,256})[\x22\x27]", re.I)
 
 
 def csrf_token(response: Any, session: Session) -> Tuple[Optional[str], Optional[str]]:
@@ -195,20 +196,31 @@ def csrf_token(response: Any, session: Session) -> Tuple[Optional[str], Optional
         value = _VALUE.search(found.group(0))
         if value:
             return found.group(1), value.group(1)
+    # Odoo's web client also exposes the session token as a JavaScript value on its own page.
+    scripted = _ODOO_CSRF.search(body)
+    if scripted:
+        return "csrf_token", scripted.group(1)
     for name in _CSRF_COOKIES:
         if session.cookies.get(name):
             return ("csrfmiddlewaretoken" if name == "csrftoken" else name), session.cookies[name]
     return None, None
 
 
-def with_csrf(spec: RequestSpec, field: str, token: str) -> RequestSpec:
+def with_csrf(spec: RequestSpec, field: str, token: str, *, replace: bool = False,
+              include_headers: bool = True) -> RequestSpec:
     out = copy.deepcopy(spec)
     if out.form is not None:
-        out.form.setdefault(field, [token])
+        if replace or field not in out.form:
+            out.form[field] = [token]
+    elif replace:
+        # Odoo's HTTP dispatcher reads CSRF from query/form params, even when the handler reads a JSON body.
+        out.query[field] = [token]
     elif isinstance(out.json, dict):
-        out.json.setdefault(field, token)
-    for header in ("X-CSRFToken", "X-CSRF-Token", "X-XSRF-TOKEN"):
-        out.headers.setdefault(header, token)
+        if replace or field not in out.json:
+            out.json[field] = token
+    if include_headers:
+        for header in ("X-CSRFToken", "X-CSRF-Token", "X-XSRF-TOKEN"):
+            out.headers.setdefault(header, token)
     return out
 
 

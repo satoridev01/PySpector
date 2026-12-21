@@ -55,6 +55,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -130,6 +131,7 @@ BEARER_SESSION_HEADERS = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navig
 #: image's copy ahead of the scanned tree's addons paths, and the server would run the image's code, not the tree's.
 IMAGE_ODOO = "/usr/lib/python3/dist-packages/odoo"
 MANIFEST = "__manifest__.py"
+MARKETPLACE_SOURCE = ".pyspector-odoo-source.json"
 #: The directories of an addon that hold its translation catalogs (``odoo.tools.translate.get_po_paths``).
 CATALOG_DIRS = ("i18n", "i18n_extra")
 _TIMEOUT_S = 60.0
@@ -203,6 +205,7 @@ class Addon:
     installable: bool = True
     series: Optional[str] = None                # the series its manifest's ``version`` declares (an addons repository)
     version_line: Optional[int] = None          # the line of that ``version`` in the manifest
+    series_source: Optional[str] = None          # an explicit Apps listing when the manifest omits its series
     python: List[str] = field(default_factory=list)   # the Python packages it declares (``external_dependencies``)
 
 
@@ -215,6 +218,8 @@ class OdooTree:
     #: ``source``: Odoo's own source tree (``odoo-bin``, the core and its addons); ``addons``: a repository of addons
     #: the official image's Odoo serves
     kind: str = "source"
+    source_module: Optional[str] = None
+    source_error: Optional[str] = None
 
     def addon_of(self, rel_file: str) -> Optional[Addon]:
         """The addon a project-relative file belongs to (the addons directory entry that holds it; a repository of
@@ -259,6 +264,30 @@ def _version_series(manifest: Path) -> Tuple[Optional[str], Optional[int]]:
     return None, None
 
 
+def _marketplace_source(root: Path) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """A pinned Odoo Apps artifact's private provenance, never a series guessed from a directory name."""
+    path = root / MARKETPLACE_SOURCE
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("source_kind") != "odoo_apps":
+            raise ValueError("invalid source kind")
+        series, name, url, digest = (data.get(k) for k in ("series", "technical_name", "listing_url", "sha256"))
+        if series not in ("19.0", "20.0") or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            raise ValueError("invalid series or technical name")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid archive digest")
+        parsed = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        if parsed is None or parsed.scheme != "https" or parsed.hostname != "apps.odoo.com" \
+                or parsed.username or parsed.password or parsed.port or parsed.query or parsed.fragment \
+                or parsed.path.rstrip("/") != "/apps/modules/%s/%s" % (series, name):
+            raise ValueError("listing URL does not name the declared series and module")
+        return {"series": series, "technical_name": name}, None
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, "invalid Odoo Apps source metadata: %s" % exc
+
+
 def _scan_addons(root: Path) -> Optional[OdooTree]:
     """The repository of addons at ``root`` (see the module documentation), or ``None`` when it holds none."""
     tree = OdooTree(root=root, kind="addons")
@@ -284,6 +313,20 @@ def _scan_addons(root: Path) -> Optional[OdooTree]:
             python=[str(p) for p in external.get("python") or [] if isinstance(p, str) and _PACKAGE.match(p)])
     if not tree.addons:
         return None
+    source, error = _marketplace_source(root)
+    tree.source_error = error
+    if source is not None:
+        name, series = source["technical_name"], source["series"]
+        tree.source_module = name
+        target = tree.addons.get(name)
+        if target is None:
+            tree.source_error = "the Odoo Apps archive does not contain its listed addon %s" % name
+        elif target.series is not None and target.series != series:
+            tree.source_error = "the addon manifest declares series %s but its Apps listing declares %s" % (
+                target.series, series)
+        elif target.series is None:
+            target.series = series
+            target.series_source = MARKETPLACE_SOURCE
     tree.addons_dirs = ["."]
     declared = {a.series for a in tree.addons.values() if a.installable and a.series}
     tree.series = declared.pop() if len(declared) == 1 else None
@@ -525,9 +568,90 @@ def _route_type(node: Optional[ast.expr], scope: _Scope) -> Optional[str]:
 def _route_paths(call: ast.Call, scope: _Scope) -> List[str]:
     """The paths a route decorator lists: its first argument, a string or a list of strings (see
     :func:`_resolved_text`); one that cannot be evaluated statically is left out."""
-    first = call.args[0] if call.args else None
+    first = call.args[0] if call.args else _keyword(call, "route")
     items = first.elts if isinstance(first, (ast.List, ast.Tuple)) else [first] if first is not None else []
     return [p for p in (_resolved_text(e, scope) for e in items) if p and p.startswith("/")]
+
+
+def _base_class(base: ast.expr, scope: _Scope) -> Optional[Tuple[ast.ClassDef, _Scope]]:
+    """A controller base in this scanned tree, including a relative or another scanned addon's import."""
+    name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+    if name is None:
+        return None
+    if isinstance(base, ast.Name):
+        local = next((n for n in scope.tree.body if isinstance(n, ast.ClassDef) and n.name == name), None)
+        if local is not None:
+            return local, _Scope(scope.tree, scope.path, local, scope.root, scope.extra_roots)
+    for imported in scope.tree.body:
+        if not isinstance(imported, ast.ImportFrom):
+            continue
+        for alias in imported.names:
+            if isinstance(base, ast.Name) and (alias.asname or alias.name) == base.id:
+                module = (scope.module(imported.level, imported.module or "") if imported.level
+                          else scope.addon_module(imported.module or ""))
+                original = alias.name
+            elif isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name) \
+                    and (alias.asname or alias.name) == base.value.id:
+                dotted = ".".join(p for p in (imported.module, alias.name) if p)
+                module = scope.module(imported.level, dotted) if imported.level else scope.addon_module(dotted)
+                original = base.attr
+            else:
+                continue
+            if module is None:
+                continue
+            found = next((n for n in module.tree.body if isinstance(n, ast.ClassDef) and n.name == original), None)
+            if found is not None:
+                return found, _Scope(module.tree, module.path, found, module.root, module.extra_roots)
+    return None
+
+
+def _merged_route_call(parent: ast.Call, parent_scope: _Scope, child: ast.Call) -> ast.Call:
+    """Odoo combines route options across overrides; the child's explicit options win."""
+    kind = _route_type(_keyword(parent, "type"), parent_scope) or "http"
+    auth = _resolved_text(_keyword(parent, "auth"), parent_scope) or "user"
+    methods_node = _keyword(parent, "methods")
+    methods = [str(m.value) for m in getattr(methods_node, "elts", [])
+               if isinstance(m, ast.Constant) and isinstance(m.value, str)]
+    csrf_node = _keyword(parent, "csrf")
+    csrf = csrf_node.value if isinstance(csrf_node, ast.Constant) and isinstance(csrf_node.value, bool) else kind == "http"
+    inherited = {"type": ast.Constant(kind), "auth": ast.Constant(auth), "csrf": ast.Constant(csrf)}
+    if methods:
+        inherited["methods"] = ast.List(elts=[ast.Constant(m) for m in methods], ctx=ast.Load())
+    child_keywords = {k.arg: k for k in child.keywords if k.arg is not None}
+    keywords = [ast.keyword(arg=name, value=value) for name, value in inherited.items() if name not in child_keywords]
+    keywords.extend(child.keywords)
+    return ast.Call(func=child.func, args=list(child.args) or list(parent.args), keywords=keywords)
+
+
+def _inherited_route(cls: ast.ClassDef, method: str, scope: _Scope, depth: int = 0
+                     ) -> Optional[Tuple[ast.Call, _Scope, List[str]]]:
+    """Find the declared route in a scanned parent. Parents only in the image have no source here to verify."""
+    if depth > 5:
+        return None
+    for base in cls.bases:
+        found = _base_class(base, scope)
+        if found is None:
+            continue
+        ancestor, home = found
+        fn = next((n for n in ancestor.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and n.name == method), None)
+        if fn is None:
+            deeper = _inherited_route(ancestor, method, home, depth + 1)
+            if deeper is not None:
+                return deeper
+            continue
+        imports = _module_imports(home.tree)
+        call = next((d for d in fn.decorator_list if is_route_decorator(imports, d)), None)
+        if call is None:
+            continue                              # an undecorated override unpublishes the route
+        paths = _route_paths(call, home)
+        if paths:
+            return call, home, paths
+        deeper = _inherited_route(ancestor, method, home, depth + 1)
+        if deeper is not None:
+            inherited, origin, paths = deeper
+            return _merged_route_call(inherited, origin, call), home, paths
+    return None
 
 
 def _factory_definition(name: str, scope: _Scope) -> Optional[Tuple[ast.FunctionDef, "_Scope"]]:
@@ -633,7 +757,7 @@ def _controller_route(template: str, call: ast.Call, fn: Any, cls: ast.ClassDef,
     methods = [str(m.value).upper() for m in getattr(methods_node, "elts", [])
                if isinstance(m, ast.Constant) and isinstance(m.value, str)]
     csrf_node = _keyword(call, "csrf")
-    csrf = csrf_node.value if isinstance(csrf_node, ast.Constant) and isinstance(csrf_node.value, bool) else None
+    csrf = csrf_node.value if isinstance(csrf_node, ast.Constant) and isinstance(csrf_node.value, bool) else kind == "http"
     url_vars = {p.name: p.converter for p in C.parse_path_params(template, "flask")}
     takes_get = not methods or "GET" in methods
     location = "json" if kind == "jsonrpc" else ("query" if takes_get else "form")
@@ -687,11 +811,20 @@ def controller_routes(root: Path, addon: Addon, served: bool = True, extra_roots
                                 None)
                 if call is None:
                     continue
-                kind = _route_type(_keyword(call, "type"), scope)
-                for template in _route_paths(call, scope):
-                    route = _controller_route(template, call, fn, cls, rel, addon, served, kind or "http")
+                paths = _route_paths(call, scope)
+                effective = call
+                if not paths:
+                    inherited = _inherited_route(cls, fn.name, scope)
+                    if inherited is not None:
+                        parent, parent_scope, paths = inherited
+                        effective = _merged_route_call(parent, parent_scope, call)
+                kind = _route_type(_keyword(effective, "type"), scope)
+                for template in paths:
+                    route = _controller_route(template, effective, fn, cls, rel, addon, served, kind or "http")
                     if kind is None:
                         route.extras["odoo_type_unresolved"] = True
+                    if effective is not call:
+                        route.extras["odoo_inherited_path"] = True
                     out.append(route)
     return out
 
@@ -885,6 +1018,8 @@ def default_entry(tree: OdooTree) -> str:
     installable addon."""
     if tree.kind != "addons":
         return "base"
+    if tree.source_module in tree.addons:
+        return str(tree.source_module)
     return next((name for name, info in sorted(tree.addons.items()) if info.installable), sorted(tree.addons)[0])
 
 
@@ -917,7 +1052,10 @@ class OdooAdapter(FrameworkAdapter):
         if addon not in tree.addons:
             raise ValueError("no addon %r in the tree" % addon)
         if tree.kind == "addons":
-            return self._discover_addons(root, tree, addon, detection)
+            app = self._discover_addons(root, tree, addon, detection)
+            if tree.source_error:
+                app.unlaunchable = "odoo: %s" % tree.source_error
+            return app
         modules = install_set(tree, addon)
         installed = [tree.addons[m].path for m in modules if not tree.addons[m].path.startswith("odoo/")]
         # a new database lists every addon of the addons paths (base's own data refers to the categories their
@@ -978,7 +1116,8 @@ class OdooAdapter(FrameworkAdapter):
                         launch=launch, health_path="/web/health",
                         databases=[DbInfo(kind="postgres", detail="the official Odoo image's database", external=True)],
                         services_provided=["postgres"], python_version=None, entrypoint=IMAGE_SERVER, notes=notes,
-                        unlaunchable=unlaunchable, entry=getattr(detection, "entry", None), entries=entries,
+                        unlaunchable=unlaunchable, entry=getattr(detection, "entry", None) or tree.source_module,
+                        entries=entries,
                         copy_paths=copy_paths, copy_exclude=catalogs, runtime_dependencies=True)
 
     # -- preconditions -------------------------------------------------------------------------
@@ -1346,8 +1485,8 @@ class OdooAdapter(FrameworkAdapter):
         """The route of the nearest controller handler whose calls reach the function the finding's flow starts in (its
         source's, else its sink's): a helper of a controller that reads the request Odoo binds for every request, a
         model method a handler calls (see ``_odoo_calls``).  The calls are looked for in the addon of that function and
-        in the addons that depend on it (no other can import or call it); a handler whose route declares no path (an
-        override of a route of the image's addons) serves none, and the next nearest is taken."""
+        in the addons that depend on it (no other can import or call it); a pathless override whose parent lives only
+        in the official image has no resolvable path here, and the next nearest handler is taken."""
         start = _flow_start(descriptor)
         if start is None:
             return None
@@ -1446,6 +1585,9 @@ class OdooAdapter(FrameworkAdapter):
         bearer = route.extras.get("odoo_auth") == "bearer"
         if route.extras.get("odoo_route_type") != "jsonrpc":
             spec = C.assemble_request(route, tainted_name=tainted, variant=variant, value=value, path_syntax="flask")
+            if spec.method.upper() not in ("GET", "HEAD", "OPTIONS", "TRACE") and route.extras.get("odoo_csrf"):
+                # The token comes from this sandbox's own Odoo session, also on a fix proof's fresh database.
+                spec.csrf_page = "/web/login"
             if bearer:
                 spec.headers.update(BEARER_SESSION_HEADERS)
             return spec
@@ -1843,6 +1985,33 @@ def _curl_any(base_url: str, spec: RequestSpec, jar: Optional[str]) -> str:
     return command.replace("curl ", "curl -b %s " % _shq(jar), 1) if jar else command
 
 
+_CSRF_EXTRACT = (
+    'import html,re,sys; s=sys.stdin.read(); '
+    'p=re.search(r"<input\\b(?=[^>]*\\bname=[\\x22\\x27]csrf_token[\\x22\\x27])'
+    '(?=[^>]*\\bvalue=[\\x22\\x27]([^\\x22\\x27]+))[^>]*>",s,re.I) or '
+    're.search(r"\\bcsrf_token\\s*[:=]\\s*[\\x22\\x27]([A-Za-z0-9._~-]{16,256})'
+    '[\\x22\\x27]",s,re.I); print(html.unescape(p.group(1)) if p else "",end="")'
+)
+
+
+def _csrf_curl(base_url: str, spec: RequestSpec, jar: Optional[str], needed: bool) -> str:
+    """Write the fresh CSRF token as a shell variable, never the token of a verification sandbox."""
+    if not needed or spec.method.upper() in ("GET", "HEAD", "OPTIONS", "TRACE"):
+        return _curl_any(base_url, spec, jar)
+    marked = RequestSpec.from_dict(spec.to_dict())
+    marker = "PYSPECTORCSRFPLACEHOLDER"
+    if marked.form is not None:
+        marked.form["csrf_token"] = [marker]
+    else:
+        # Odoo's HTTP dispatcher reads query/form fields for CSRF, including a route whose handler reads JSON.
+        marked.query["csrf_token"] = [marker]
+    command = _curl_any(base_url, marked, jar)
+    # RequestSpec.curl leaves an alphanumeric form field unquoted, but quotes a URL with query parameters as one shell
+    # word. Break out of that single-quoted word for expansion, then resume it; otherwise the variable is literal.
+    replacement = '"$CSRF_TOKEN"' if marked.form is not None else "'\"$CSRF_TOKEN\"'"
+    return command.replace(marker, replacement)
+
+
 #: the id a JSON-RPC ``create`` answers (``"result": 7`` or ``[7]``), for ``sed -nE``
 _RESULT_ID_SED = r's/.*"result": *\[?([0-9]+).*/\1/p'
 
@@ -1919,11 +2088,19 @@ def controller_reproduction(base_url: str, plan: ExploitPlan) -> str:
         jar = "user.jar"
     else:
         variables = {}
+    csrf_needed = bool(plan.request.csrf_page)
+    if csrf_needed:
+        jar = jar or "odoo-csrf.jar"
+        page = base_url.rstrip("/") + str(plan.request.csrf_page)
+        lines.append("# get a CSRF token from Odoo for this session, on this database")
+        lines.append("CSRF_TOKEN=$(curl -sS -b %s -c %s %s | python3 -c %s)" % (
+            _shq(jar), _shq(jar), _shq(page), _shq(_CSRF_EXTRACT)))
+        lines.append('test -n "$CSRF_TOKEN" || { echo "Odoo issued no CSRF token" >&2; exit 1; }')
     lines.append("# the exploit")
-    lines.append(_naming(plan.request, variables, lambda spec: _curl_any(base_url, spec, jar)))
+    lines.append(_naming(plan.request, variables, lambda spec: _csrf_curl(base_url, spec, jar, csrf_needed)))
     for control in plan.controls:
         lines.append("# control %s" % control.name)
-        lines.append(_naming(control.request, variables, lambda spec: _curl_any(base_url, spec, jar)))
+        lines.append(_naming(control.request, variables, lambda spec: _csrf_curl(base_url, spec, jar, csrf_needed)))
     return _with_repeat(lines)
 
 

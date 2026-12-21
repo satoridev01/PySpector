@@ -88,6 +88,11 @@ def _echo_err(message: str) -> None:
 @click.option("--repos", "repos_file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
               help="Process these repositories instead of searching GitHub: one owner/repo[@rev], GitHub URL or "
                    "(with --local-only) local directory per line; '#' starts a comment.")
+@click.option("--odoo-apps", "odoo_apps_file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              default=None, help="Process Odoo Apps 19.0/20.0 listing URLs, one per line, instead of GitHub search.")
+@click.option("--odoo-archive-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
+              help="Authorized ZIPs for --odoo-apps: DIR/<series>/<technical_name>.zip. Store downloads that "
+                   "require a browser or account are not bypassed.")
 @click.option("--concurrency", type=click.IntRange(min=1), default=None,
               help="Repositories processed in parallel (default: derived from CPUs/memory and --utilization).")
 @click.option("--utilization", type=click.FloatRange(min=0, max=1, min_open=True), default=0.8, show_default=True,
@@ -285,6 +290,8 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
     return OnlineOptions(
         since=params["since"], until=params.get("until"), limit=params["limit"], min_stars=params["min_stars"],
         max_size_kb=params["max_size_kb"], language=params["language"], repos_file=text(params.get("repos_file")),
+        odoo_apps_file=text(params.get("odoo_apps_file")),
+        odoo_archive_dir=text(params.get("odoo_archive_dir")),
         concurrency=params.get("concurrency"), utilization=params["utilization"], docker_cpus=params.get("docker_cpus"),
         docker_memory=params.get("docker_memory"), pids_limit=params.get("pids_limit"),
         run_minutes=params.get("run_minutes"), drain_minutes=params.get("run_drain_minutes"),

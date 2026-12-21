@@ -416,6 +416,25 @@ class RunDir:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def source_dir(self, full_name: str, revision: str = "", source_kind: str = "git",
+                   *, create: bool = False) -> Path:
+        """Evidence directory for a source revision; legacy Git paths stay unchanged.
+
+        Marketplace listing URLs are stable across ZIP updates.  A full archive digest
+        in the directory name keeps the earlier release's evidence available for
+        independent review and benchmark hydration.
+        """
+        if source_kind == "git":
+            return self.repo_dir(full_name, create=create)
+        if source_kind != "odoo_apps" or not re.fullmatch(r"sha256:[0-9a-f]{64}", revision):
+            raise ValueError("unsafe artifact source identity")
+        path = self.runs_dir / (repo_dirname(full_name) + "__sha256_" + revision[7:])
+        if path.parent != self.runs_dir:
+            raise ValueError("unsafe artifact source path")
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
     # -- state
     def read_state(self) -> Dict[str, Any]:
         data = read_json(self.state_path, None)

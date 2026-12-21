@@ -74,7 +74,7 @@ class FakeSatori:
             tags = {args[i + 1]: args[i + 2] for i, a in enumerate(args) if a == "--tag"}
             rid = "rep-%d" % (len(self.reports) + 1)
             self.reports.append({"id": rid, "tags": tags, "polls": 0})
-            repo = args[args.index("--repo") + 1]
+            repo = args[args.index("--repo") + 1] if "--repo" in args else None
             # Satori's parser locates each issue at its finding's sink
             located = report.get("findings") or []
             self.issues[rid] = [{"id": "%s-i%d" % (rid, n), "source": "TOOL", "repository": repo, "status": "OPEN",
@@ -190,6 +190,54 @@ def test_one_private_execution_is_created_confirmed_as_tp_and_never_duplicated(s
     assert not state.payload_path(out.key).exists()                 # a confirmed sync keeps no payload
     again = sync(fake, state, finding(), finding("fp-2", "publish_unfixed"))
     assert again.success and again.duplicate and len(fake.reports) == 1
+
+
+def test_marketplace_artifact_sync_has_no_git_repository_and_resumes(state):
+    fake = FakeSatori()
+    app_url = "https://apps.odoo.com/apps/modules/20.0/sample_addon"
+    digest = "b" * 64
+    client = SatoriClient(runner=fake, profile="research", env={"PATH": "/bin"})
+    args = dict(repository="", revision="sha256:" + digest, source_kind="odoo_apps",
+                source_url=app_url, client=client, state=state, checkout=Path("/work/checkout"),
+                sleep=lambda s: None)
+    first = synchronize(document(finding()), [finding()], **args)
+    assert first.success and first.issues == 1
+    assert "--repo" not in fake.staged["args"]
+    assert fake.staged["report"]["source"] == {"kind": "odoo_apps", "url": app_url,
+                                                   "sha256": digest}
+    assert fake.reports[0]["tags"]["source_sha256"] == digest
+    assert fake.issues[first.execution_id][0]["repository"] is None
+    again = synchronize(document(finding()), [finding()], **args)
+    assert again.success and again.duplicate and len(fake.reports) == 1
+
+
+def test_marketplace_sync_rejects_noncanonical_listing_identity(state):
+    fake = FakeSatori()
+    client = SatoriClient(runner=fake, env={"PATH": "/bin"})
+    for source_url in ("https://apps.odoo.com.evil.test/apps/modules/20.0/sample_addon",
+                       "https://apps.odoo.com/apps/modules/18.0/sample_addon",
+                       "https://apps.odoo.com/apps/modules/20.0/sample_addon?other=1"):
+        result = synchronize(document(finding()), [finding()], repository="",
+                             revision="sha256:" + "b" * 64, source_kind="odoo_apps",
+                             source_url=source_url, client=client, state=state)
+        assert not result.success and not result.pending
+    assert not fake.reports
+
+
+def test_pending_marketplace_sync_retries_with_artifact_identity(tmp_path):
+    fake = FakeSatori(refuse_local=403)
+    state = SyncState(tmp_path / "satori-sync.json", backoff_s=0)
+    client = SatoriClient(runner=fake, profile="research", env={"PATH": "/bin"})
+    app_url = "https://apps.odoo.com/apps/modules/19.0/sample_addon"
+    first = synchronize(document(finding()), [finding()], repository="", revision="sha256:" + "c" * 64,
+                        source_kind="odoo_apps", source_url=app_url, client=client, state=state,
+                        sleep=lambda s: None)
+    assert first.pending and not first.success
+    fake.refuse_local = None
+    retried = list(resume_pending(state, client, sleep=lambda s: None))
+    assert len(retried) == 1 and retried[0][2].success
+    assert "--repo" not in fake.staged["args"]
+    assert fake.staged["report"]["source"]["url"] == app_url
 
 
 def test_a_sync_creates_no_advisory_and_hands_satori_each_findings_cvss(state):
