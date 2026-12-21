@@ -758,3 +758,91 @@ def test_no_source_is_fetched_outside_the_ai_lane_or_when_none_holds_the_addon(t
     assert ADAPTER.repair_start(app, app.launch, copy_dir, MISSING_DEPENDENCY_LOG, advisor, NullEventLog()) is None
     assert [a[0] for a in advisor.asked] == ["alternative", "rescue"]
     assert not (copy_dir / "x_base").exists()
+
+
+# --------------------------------------------------------------------------------------------
+# routes declared through a decorator factory of the addon
+# --------------------------------------------------------------------------------------------
+
+ROUTE_FACTORY = '''
+import functools
+import json
+
+from odoo import http
+from odoo.http import request
+
+
+def app_route(route, auth='app', methods=('POST',), upload=False):
+    """Declare an app endpoint: `handler(self, payload) -> data`."""
+    def decorator(func):
+        @http.route(route, type='http', auth=auth, methods=list(methods), csrf=False, save_session=False, cors=False)
+        @functools.wraps(func)
+        def wrapper(self, **kwargs):
+            path_args = {k: v for k, v in kwargs.items() if k not in request.httprequest.args}
+            raw = request.httprequest.get_data(as_text=True)
+            payload = json.loads(raw) if raw and raw.strip() else {}
+            return request.make_json_response({'ok': True, 'data': func(self, payload, **path_args)})
+        return wrapper
+    return decorator
+'''
+FACTORY_CONTROLLER = '''
+from odoo import http
+from odoo.http import request
+
+from .utils import app_route
+
+
+class AppController(http.Controller):
+
+    @app_route('/x_app/api/v1/i18n', auth='none', methods=('GET', 'POST'))
+    def i18n(self, payload):
+        lang = payload.get('lang') or request.httprequest.args.get('lang')
+        return request.env['x.app.api'].sudo()._i18n(lang)
+
+    @app_route('/x_app/api/v1/sync')
+    def sync(self, payload):
+        return request.env['x.app.api']._sync(payload)
+'''
+
+
+def test_a_route_declared_through_the_addons_decorator_factory_is_served(tmp_path):
+    """The form of an online run: an addon declares its endpoints with a decorator of its own whose wrapper carries
+    Odoo's route decorator; each handler is served at the path, auth and methods its decorator call passes (else the
+    factory's defaults)."""
+    addon = tmp_path / "x_app"
+    (addon / "controllers").mkdir(parents=True)
+    (addon / "__manifest__.py").write_text("{'name': 'App', 'version': '20.0.1.0.0', 'depends': ['web']}\n")
+    (addon / "__init__.py").write_text("from . import controllers\n")
+    (addon / "controllers" / "__init__.py").write_text("from . import main\n")
+    (addon / "controllers" / "utils.py").write_text(ROUTE_FACTORY)
+    (addon / "controllers" / "main.py").write_text(FACTORY_CONTROLLER)
+    from pyspector.verify.adapters.odoo import controller_routes
+    tree = scan_tree(tmp_path)
+    routes = {r.handler_qualname: r for r in controller_routes(tmp_path, tree.addons["x_app"])}
+    i18n, sync = routes["AppController.i18n"], routes["AppController.sync"]
+    assert (i18n.path, i18n.methods, i18n.extras["odoo_auth"], i18n.extras["odoo_route_type"]) == (
+        "/x_app/api/v1/i18n", ["GET", "POST"], "none", "http")
+    assert i18n.extras["odoo_csrf"] is False and i18n.file == "x_app/controllers/main.py"
+    assert (sync.path, sync.methods, sync.extras["odoo_auth"]) == ("/x_app/api/v1/sync", ["POST"], "app")
+
+
+
+def test_a_flow_that_starts_in_a_handler_of_the_addons_decorator_factory_is_served_by_its_route(tmp_path):
+    """The core sees no route on the chain (it reads only Odoo's own decorator), so the finding names no route; the
+    handler the flow starts in is one of the routes the decorator factory declares, served at its path: the request
+    carries the tainted query parameter."""
+    addon = tmp_path / "x_app"
+    (addon / "controllers").mkdir(parents=True)
+    (addon / "__manifest__.py").write_text("{'name': 'App', 'version': '20.0.1.0.0', 'depends': ['web']}\n")
+    (addon / "__init__.py").write_text("from . import controllers\n")
+    (addon / "controllers" / "__init__.py").write_text("from . import main\n")
+    (addon / "controllers" / "utils.py").write_text(ROUTE_FACTORY)
+    (addon / "controllers" / "main.py").write_text(FACTORY_CONTROLLER)
+    app = ADAPTER.discover(tmp_path, Detection(adapter="odoo", confidence=0.9, entry="x_app"))
+    line = next(i for i, t in enumerate(FACTORY_CONTROLLER.splitlines(), 1) if "lang = payload" in t)
+    found = started_in("AppController.i18n", "x_app/controllers/main.py", line,
+                       "request.httprequest.args.get('lang')", "http-query", "lang")
+    route = ADAPTER.resolve_route(app, found)
+    assert route is not None and route.path == "/x_app/api/v1/i18n" and route.extras["odoo_auth"] == "none"
+    request = ADAPTER.build_request(app, route, found, "../../x", "query")
+    assert request.method in ("GET", "POST") and request.query.get("lang") == ["../../x"]

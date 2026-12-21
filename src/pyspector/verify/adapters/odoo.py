@@ -45,6 +45,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import os
 import posixpath
@@ -519,6 +520,76 @@ def _route_paths(call: ast.Call, scope: _Scope) -> List[str]:
     return [p for p in (_resolved_text(e, scope) for e in items) if p and p.startswith("/")]
 
 
+def _factory_definition(name: str, scope: _Scope) -> Optional[Tuple[ast.FunctionDef, "_Scope"]]:
+    """The module-level ``def name(...)`` the module of ``scope`` defines, or imports from a module of its package or of
+    the repository's addons, with that module's scope."""
+    for node in scope.tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node, _Scope(scope.tree, scope.path, root=scope.root)
+    for node in scope.tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (alias.asname or alias.name) == name:
+                    other = (scope.module(node.level, node.module or "") if node.level
+                             else scope.addon_module(node.module or ""))
+                    if other is None:
+                        return None
+                    found = next((n for n in other.tree.body if isinstance(n, ast.FunctionDef) and n.name == alias.name),
+                                 None)
+                    return (found, other) if found is not None else None
+    return None
+
+
+class _Bound(ast.NodeTransformer):
+    """A copy of an expression with the names of a factory's parameters replaced by what a call passes them; a
+    ``list(x)``/``tuple(x)`` of a passed list or tuple is that list."""
+
+    def __init__(self, bound: Dict[str, ast.expr]) -> None:
+        self.bound = bound
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        return self.bound.get(node.id, node)
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        node = self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id in ("list", "tuple") and len(node.args) == 1 \
+                and not node.keywords and isinstance(node.args[0], (ast.List, ast.Tuple)):
+            return node.args[0]
+        return node
+
+
+def _factory_route(decorator: ast.expr, scope: _Scope) -> Optional[ast.Call]:
+    """A decorator factory of the repository that wraps the handler in Odoo's route decorator: ``@app_route('/x',
+    auth='none', methods=('GET', 'POST'))`` where ``def app_route(route, auth='user', methods=('POST',))`` returns a
+    decorator whose wrapper is ``@http.route(route, type='http', auth=auth, methods=list(methods))``.  The route
+    decorator as that call applies it: the factory's parameters replaced by the call's arguments (else their
+    defaults)."""
+    if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Name):
+        return None
+    found = _factory_definition(decorator.func.id, scope)
+    if found is None:
+        return None
+    factory, home = found
+    imports = _module_imports(home.tree)
+    inner = None
+    for node in ast.walk(factory):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not factory:
+            inner = next((d for d in node.decorator_list if is_route_decorator(imports, d)), None)
+            if inner is not None:
+                break
+    if inner is None:
+        return None
+    args = factory.args
+    positional = list(args.posonlyargs) + list(args.args)
+    bound: Dict[str, ast.expr] = dict(zip([a.arg for a in positional][len(positional) - len(args.defaults):],
+                                          args.defaults))
+    bound.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None})
+    bound.update({a.arg: value for a, value in zip(positional, decorator.args)})
+    bound.update({k.arg: k.value for k in decorator.keywords if k.arg})
+    call = _Bound(bound).visit(copy.deepcopy(inner))
+    return call if isinstance(call, ast.Call) else None
+
+
 def _kwarg_reads(fn: ast.AST, kwarg: str) -> List[Tuple[str, bool]]:
     """The keys a handler reads off its ``**kw``: ``kw.get('x')``/``kw.pop('x')`` (optional), ``kw['x']`` (required)."""
     reads: List[Tuple[int, int, str, bool]] = []
@@ -596,10 +667,14 @@ def controller_routes(root: Path, addon: Addon, served: bool = True) -> List[Rou
             for fn in cls.body:
                 if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
+                scope = _Scope(tree, path, cls, root=Path(root))
                 call = next((d for d in fn.decorator_list if is_route_decorator(imports, d)), None)
                 if call is None:
+                    # a decorator factory of the repository that applies the route decorator to its wrapper
+                    call = next((c for c in (_factory_route(d, scope) for d in fn.decorator_list) if c is not None),
+                                None)
+                if call is None:
                     continue
-                scope = _Scope(tree, path, cls, root=Path(root))
                 kind = _route_type(_keyword(call, "type"), scope)
                 for template in _route_paths(call, scope):
                     out.append(_controller_route(template, call, fn, cls, rel, addon, served, kind))
@@ -1010,6 +1085,14 @@ class OdooAdapter(FrameworkAdapter):
         addon = tree.addon_of(start[0])
         if addon is None:
             return None
+        served = (app.entry or default_entry(tree)) == addon.name
+        # the flow starts in a handler the core did not see as one (a route declared through a decorator factory of
+        # the addon, ``_factory_route``)
+        own = [r for r in controller_routes(root, addon, served=served)
+               if r.handler_qualname == start[1] and C.paths_match(r.file, start[0])]
+        if own:
+            app.routes.append(own[0])
+            return own[0]
         index = self._call_index(root, tree, addon)
         for handler, _depth in index.routes_reaching(start[0], start[1]):
             owner = tree.addon_of(handler.file)
