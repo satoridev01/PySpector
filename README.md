@@ -783,7 +783,15 @@ native plans did not prove a finding, and for one rescue attempt when the attack
 not seen. `--ai-fix` asks for fix candidates when no deterministic fix is proven. They need the `claude` command;
 `--ai-model` (default `claude-sonnet-5-5`) and `--ai-rescue-model` (default `claude-opus-5-5`) choose the models. The
 lanes use your Claude login; to use any Anthropic-compatible endpoint instead, set `LLM_API_KEY` and `LLM_BASE_URL` in
-the environment, never on the command line. Whatever a model proposes goes through the same proof.
+the environment, never on the command line. Whatever a model proposes goes through the same proof. When a handler
+reads the attacker-controlled input as structured JSON (a list of messages, an object with fields), the model may give
+that structure with a `{{PAYLOAD}}` placeholder where the verifier's value goes; the verifier still supplies the value.
+
+**ReDoS beyond nested repeats.** A pattern with nested repeats, alternations in a repeat or adjacent unbounded repeats
+is calibrated against strings of at most 2,000 characters, which fit a query string. A single unbounded repeat that a
+scanning method (`search`, `sub`, `findall`, ...) retries from every position, such as `re.sub(r'<[^>]+>', '', text)`
+on a long run of `<`, costs quadratic time: when the route carries a request body, it is calibrated against strings of
+up to 200,000 characters, sent in the body.
 
 #### Time budgets
 

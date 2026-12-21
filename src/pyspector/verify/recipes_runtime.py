@@ -139,6 +139,9 @@ class RequestRecipe:
     operators: List[str] = field(default_factory=list)            # operators applied, in order
     recipe_ids: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    #: the structure the attacker value is sent in when the handler reads structured data (a list of objects, an
+    #: object): JSON with :data:`ENTRY_PLACEHOLDER` once, where the value goes (see :func:`place_entry_shape`)
+    entry_shape: Optional[Any] = None
 
 
 @dataclass
@@ -715,6 +718,35 @@ def set_input(req: RequestSpec, name: str, value: str, *, location: Optional[str
     return done
 
 
+#: where the attacker value goes in an entry shape (``RequestRecipe.entry_shape``)
+ENTRY_PLACEHOLDER = "{{PAYLOAD}}"
+
+
+def _with_value(shape: Any, value: str) -> Any:
+    if isinstance(shape, dict):
+        return {k: _with_value(v, value) for k, v in shape.items()}
+    if isinstance(shape, list):
+        return [_with_value(v, value) for v in shape]
+    return value if shape == ENTRY_PLACEHOLDER else shape
+
+
+def place_entry_shape(req: RequestSpec, value: str, shape: Any) -> bool:
+    """Replace the attacker value in the JSON body of ``req`` (a top-level field, or a field of a JSON-RPC call's
+    ``params``) with ``shape``, the value at its placeholder.  ``False`` when the body holds no such value."""
+    def visit(node: Any) -> bool:
+        if isinstance(node, dict):
+            for key, item in node.items():
+                if isinstance(item, str) and item == value:
+                    node[key] = _with_value(shape, value)
+                    return True
+            return any(visit(item) for item in node.values() if isinstance(item, (dict, list)))
+        if isinstance(node, list):
+            return any(visit(item) for item in node if isinstance(item, (dict, list)))
+        return False
+
+    return isinstance(req.json, (dict, list)) and visit(req.json)
+
+
 def materialize_request(ctx: Any, recipe: RequestRecipe, value: str, variant: str) -> RequestSpec:
     """Build the request for ``value`` carried by ``variant`` honouring ``recipe``.
 
@@ -732,4 +764,6 @@ def materialize_request(ctx: Any, recipe: RequestRecipe, value: str, variant: st
         if name == tainted:
             continue
         set_input(req, name, sibling_value, add=True)
+    if recipe.entry_shape is not None and not place_entry_shape(req, encoded, recipe.entry_shape):
+        raise ValueError("an entry shape needs the attacker value in a JSON body")
     return req

@@ -152,3 +152,41 @@ def test_no_response_is_no_effect():
                        sink=SinkTarget(sink_id="s", file="app.py", line=1, call="x"), request=RequestSpec(),
                        oracle=OracleSpec(kind="backtracking-time", params={}))
     assert not VERIFIER.evaluate(EvalContext(plan=plan, responses=[], run=None)).effect_observed
+
+
+def test_a_repeat_a_scanning_method_retries_from_every_position_is_calibrated_long(tmp_path):
+    """The form of an online run: ``re.sub(r'<[^>]+>', ' ', content)`` strips tags from a message.  A long run of
+    ``<`` with no ``>`` is read to its end from each of its positions: quadratic, so it is not refused, and the
+    attack string is long (a request body carries it)."""
+    from pyspector.verify.families import _redos
+
+    assert _redos.scans_quadratically(r"<[^>]+>", 0, "sub")
+    assert not _redos.scans_quadratically(r"<[^>]+>", 0, "fullmatch")          # tried at the start only
+    assert not _redos.scans_quadratically(r"(?!^\+)[^\d]", 0, "sub")          # no unbounded repeat
+    attack = _redos.calibrate_quadratic(r"<[^>]+>", 0, "sub", target_s=0.3, max_length=48_000, tail="TOKEN")
+    assert attack is not None and attack.pump == "<" and attack.growth >= 3.0
+    assert attack.seconds >= 0.24 and attack.control_seconds <= 0.05 and attack.payload.endswith("TOKEN")
+    source = textwrap.dedent('''
+        import re
+
+
+        def first_prompt(messages):
+            for msg in messages or []:
+                content = msg.get('content')
+                text = ' '.join(re.sub(r'<[^>]+>', ' ', content).split())
+                plain = re.sub(r'(?!^\\+)[^\\d]', '', content)
+    ''')
+    (tmp_path / "app.py").write_text(source)
+    lines = source.splitlines()
+
+    def finding(fragment: str) -> FindingDescriptor:
+        n = next(i for i, t in enumerate(lines, 1) if fragment in t)
+        return FindingDescriptor(
+            finding_id="pys1-" + "d" * 16, fingerprint="f" * 40, rule_id="REDOS001", family="redos",
+            sink_family="regex", classification="causal",
+            sink=SinkInfo(call="re.sub", location=Location(file="app.py", line=n), argument=ArgumentInfo(index=2)),
+            verifier="redos", file_path="app.py", line_number=n, code=lines[n - 1].strip(), flow_shape="direct",
+            request_encoding="json")
+
+    assert VERIFIER.static_refusal(finding("text = "), tmp_path) is None
+    assert VERIFIER.static_refusal(finding("plain = "), tmp_path).startswith("the pattern cannot backtrack")

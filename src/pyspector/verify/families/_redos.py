@@ -49,6 +49,11 @@ _EXPONENTIAL_SIZES = (12, 16, 20, 22, 24, 26, 28, 30, 32)
 _POLYNOMIAL_SIZES = (250, 500, 1000, 1900)
 #: the longest attack string: it must fit a query string under the request-line limits servers set (gunicorn 4094)
 MAX_LENGTH = 2000
+#: the methods that try the pattern at every position of the subject: a repeat that runs to the end of a long input
+#: and then fails is retried from each position, which is quadratic whatever the repeat's shape
+SCANNING = ("search", "findall", "finditer", "sub", "subn", "split")
+#: the longest attack string a request body carries (a JSON or form value has no request-line limit)
+BODY_MAX_LENGTH = 200_000
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,91 @@ def suspicious(pattern: str, flags: int = 0) -> bool:
         return False
 
     return walk(list(parsed))
+
+
+def scans_quadratically(pattern: str, flags: int = 0, method: str = "search") -> bool:
+    """Whether a scanning method (:data:`SCANNING`) retries an unbounded repeat from every position of its subject:
+    ``re.sub(r'<[^>]+>', '', text)`` on a long run of ``<`` with no ``>`` reads the rest of the run from each one.
+    A pattern anchored at the start of the subject is tried there only."""
+    if method not in SCANNING:
+        return False
+    try:
+        parsed = list(_sre_parse.parse(pattern, flags))
+    except Exception:  # noqa: BLE001
+        return False
+    unbounded = getattr(_sre_parse, "MAXREPEAT", None)
+    if parsed and str(parsed[0][0]) == "AT" and (
+            str(parsed[0][1]) == "AT_BEGINNING_STRING" or (str(parsed[0][1]) == "AT_BEGINNING"
+                                                         and not flags & re.MULTILINE)):
+        return False
+
+    def has_unbounded(items: Iterable) -> bool:
+        for op, av in items:
+            name = str(op)
+            if name in ("MAX_REPEAT", "MIN_REPEAT") and av[1] == unbounded:
+                return True
+            if name == "SUBPATTERN" and has_unbounded(av[-1]):
+                return True
+            if name == "BRANCH" and any(has_unbounded(b) for b in av[1]):
+                return True
+        return False
+
+    return has_unbounded(parsed)
+
+
+def calibrate_quadratic(pattern: str, flags: int = 0, method: str = "search", *, target_s: float = 2.0,
+                        max_length: int = BODY_MAX_LENGTH, min_growth: float = 3.0, control_max_s: float = 0.05,
+                        budget_s: float = 90.0, tail: str = "") -> Optional[Attack]:
+    """For a pattern that scans quadratically (:func:`scans_quadratically`): every candidate measured at a quarter and
+    an eighth of ``max_length`` in one interpreter; the first whose time grows at least ``min_growth`` times when its
+    length doubles is sized to ``target_s`` (time grows with the square of the length) and measured again, with a
+    same-length control under ``control_max_s``.  ``None`` when none does within ``budget_s`` of measuring."""
+    if not scans_quadratically(pattern, flags, method):
+        return None
+    try:
+        re.compile(pattern, flags)
+    except re.error:
+        return None
+    triples = candidates(pattern, flags, method)
+    small, large = max_length // 8, max_length // 4
+    texts: List[str] = []
+    for prefix, pump, suffix in triples:
+        for size in (small, large):
+            texts.append(prefix + pump * max(1, size // max(1, len(pump))) + suffix)
+    times = _time(pattern, flags, method, texts, budget_s)
+    if times is None:
+        # one candidate already ran past the budget: each one alone, at the smaller size first
+        times = []
+        for text in texts:
+            measured = _time(pattern, flags, method, [text], target_s * 4 + 1.0)
+            times.append(target_s * 4 + 1.0 if measured is None else measured[0])
+    spent = 0.0
+    for i, (prefix, pump, suffix) in enumerate(triples):
+        first, second = times[2 * i], times[2 * i + 1]
+        if second < 0.01 or first <= 0 or second / first < min_growth:
+            continue
+        repeats = int(max(1, large // max(1, len(pump))) * min(4.0, (target_s * 1.25 / second) ** 0.5))
+        text = prefix + pump * repeats + suffix + tail
+        if len(text) > max_length + len(tail):
+            repeats = max(1, (max_length - len(prefix) - len(suffix)) // max(1, len(pump)))
+            text = prefix + pump * repeats + suffix + tail
+        measured = _time(pattern, flags, method, [text], target_s * 4 + 1.0)
+        spent += target_s * 4 + 1.0 if measured is None else measured[0]
+        seconds = target_s * 4 + 1.0 if measured is None else measured[0]
+        if seconds < target_s * 0.8:
+            if spent > budget_s:
+                return None
+            continue
+        for control in _controls(prefix, pump, suffix, repeats, len(text) - len(tail)):
+            control += tail
+            timed = _time(pattern, flags, method, [control], 5.0)
+            if timed is not None and timed[0] <= control_max_s:
+                return Attack(payload=text, control=control, seconds=seconds, control_seconds=timed[0],
+                              growth=second / first, prefix=prefix, pump=pump, suffix=suffix, repeats=repeats,
+                              tail=tail)
+        if spent > budget_s:
+            return None
+    return None
 
 
 def candidates(pattern: str, flags: int = 0, method: str = "search") -> List[Tuple[str, str, str]]:

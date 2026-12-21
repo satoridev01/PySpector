@@ -52,6 +52,9 @@ TARGET_S = 2.0
 MIN_EFFECT_S = 1.0
 #: the request timeout: generous next to the target, so a slower sandbox still answers
 REQUEST_TIMEOUT_S = 15.0
+#: the request variants that carry a value in the body, where an attack string of a quadratic scan fits
+#: (``_redos.BODY_MAX_LENGTH``); a query string or a path keeps to ``_redos.MAX_LENGTH``
+BODY_VARIANTS = ("json", "form", "body", "multipart")
 
 #: the subject's position for module functions (``re.sub(pattern, repl, string)``)
 _SUBJECT_INDEX = {"sub": 2, "subn": 2}
@@ -182,10 +185,10 @@ class RedosVerifier(FamilyVerifier):
         resolved = self._resolve(descriptor, project_root)
         if resolved is None:
             return "the regular expression is not a constant the scanner can read"
-        pattern, flags, _method = resolved
-        if not _redos.suspicious(pattern, flags):
+        pattern, flags, method = resolved
+        if not _redos.suspicious(pattern, flags) and not _redos.scans_quadratically(pattern, flags, method):
             return "the pattern cannot backtrack catastrophically (no repeat nested in a repeat, no adjacent " \
-                   "unbounded repeats)"
+                   "unbounded repeats, no unbounded repeat a scanning method retries from every position)"
         return None
 
     def build_plans(self, ctx: PlanContext) -> List[ExploitPlan]:
@@ -197,6 +200,21 @@ class RedosVerifier(FamilyVerifier):
         factory = ctx.canary_factory
         token = factory.token("redos").token
         attack = _redos.calibrate(pattern, flags, method, target_s=TARGET_S, tail=token)
+        quadratic = False
+        if attack is None and _redos.scans_quadratically(pattern, flags, method) \
+                and not any(v in BODY_VARIANTS for v in ctx.variants()):
+            ctx.notes.append("%r is retried from every position of a long input, but this route carries no request "
+                             "body for an attack string that long" % pattern)
+            return []
+        if attack is None and _redos.scans_quadratically(pattern, flags, method):
+            # a single unbounded repeat retried from every position: quadratic, so the attack string is long and
+            # only a request body carries it
+            attack = _redos.calibrate_quadratic(pattern, flags, method, target_s=TARGET_S, tail=token)
+            quadratic = attack is not None
+            if attack is None:
+                ctx.notes.append("no input of at most %d characters makes %r take %.0f s on the host"
+                                 % (_redos.BODY_MAX_LENGTH, pattern, TARGET_S))
+                return []
         if attack is None:
             ctx.notes.append("no input of at most %d characters makes %r backtrack for %.0f s on the host"
                              % (_redos.MAX_LENGTH, pattern, TARGET_S))
@@ -205,6 +223,10 @@ class RedosVerifier(FamilyVerifier):
         for variant in ctx.variants():
             if len(plans) >= ctx.limit:
                 break
+            if quadratic and variant not in BODY_VARIANTS:
+                ctx.notes.append("variant %r skipped: the %d-character attack string travels only in a request body"
+                                 % (variant, len(attack.payload)))
+                continue
             if plans:
                 token = factory.token("redos").token
             control_token = factory.token("ctl").token
@@ -223,7 +245,7 @@ class RedosVerifier(FamilyVerifier):
                       "calibrated_s": round(attack.seconds, 3), "growth": round(attack.growth, 2),
                       "min_effect_s": MIN_EFFECT_S, "length": len(payload), "prefix": attack.prefix,
                       "pump": attack.pump, "repeats": attack.repeats, "suffix": attack.suffix,
-                      "controls": {"negative": {"tokens": [control_token]}}}
+                      "quadratic": quadratic, "controls": {"negative": {"tokens": [control_token]}}}
             plans.append(new_plan(ctx, verifier=self, request=malicious,
                                   oracle=OracleSpec(kind=ORACLE_KIND, params=params), controls=[negative, legit],
                                   shape={"payload": "pumped-run", "pump": attack.pump}))
@@ -236,6 +258,12 @@ class RedosVerifier(FamilyVerifier):
 
     def explain(self, plan: ExploitPlan) -> Optional[str]:
         p = plan.oracle.params
+        if p.get("quadratic"):
+            return ("%d characters: %r, %r repeated %s times, then %r: %s retries %r from each position of the run, and "
+                    "each try reads to its end before it fails (about %.1f s on the host, against %s ms for the same "
+                    "length without the run)" % (p.get("length", 0), p.get("prefix", ""), p.get("pump", ""),
+                                                  p.get("repeats", "?"), p.get("suffix", ""), p.get("method", "?"),
+                                                  p.get("pattern", ""), float(p.get("calibrated_s") or 0), "a few"))
         return ("%d characters: %r, %r repeated %s times, then %r, which %r cannot match, so it tries every way of "
                 "splitting the run (about %.1f s on the host, against %s ms for the same length it accepts)"
                 % (p.get("length", 0), p.get("prefix", ""), p.get("pump", ""), p.get("repeats", "?"),
