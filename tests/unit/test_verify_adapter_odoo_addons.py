@@ -912,7 +912,7 @@ class PreconditionOdoo:
 
     def __init__(self) -> None:
         self.sessions: Dict[str, int] = {}
-        self.groups: Dict[int, List[int]] = {7: [1]}                     # the attacker: the base user group
+        self.groups: Dict[int, List[int]] = {7: [1], 2: [self.SYSTEM, 1]}   # the attacker, the administrator
         self.created: List[Tuple[str, Dict[str, Any]]] = []
         self.data = [  # ir.model.data: (module, name, model, res_id), in creation order
             ("base", "group_system", "res.groups", self.SYSTEM), ("base", "group_erp_manager", "res.groups", 3),
@@ -946,15 +946,17 @@ class PreconditionOdoo:
                 rows = [r for r in rows if (r[field] in value if op == "in" else r[field] == value)]
             return rows[: kwargs.get("limit") or None]
         if (model, method) == ("res.users", "write"):
+            groups = self.groups[args[0][0]]
             for command, gid in args[1]["group_ids"]:
-                if command == 4 and gid not in self.groups[7]:
-                    self.groups[7].append(gid)
-                elif command == 3 and gid in self.groups[7]:
-                    self.groups[7].remove(gid)
+                if command == 4 and gid not in groups:
+                    groups.append(gid)
+                elif command == 3 and gid in groups:
+                    groups.remove(gid)
             return True
         if (model, method) == ("res.users", "read"):
-            implied = [self.SYSTEM] if self.IMPLIES_ADMIN in self.groups[7] else []
-            return [{"id": 7, "all_group_ids": self.groups[7] + implied}]
+            groups = self.groups[args[0][0]]
+            implied = [self.SYSTEM] if self.IMPLIES_ADMIN in groups else []
+            return [{"id": args[0][0], "all_group_ids": groups + implied}]
         if method == "create":
             self.created.append((model, args[0]))
             return [100 + len(self.created)]
@@ -993,7 +995,10 @@ def test_the_administrator_grants_the_installs_own_access_and_creates_the_attack
     assert applied["siblings"] == {"session_id": "102"}
     steps = applied["setup"]
     assert steps[0]["json"]["params"]["login"] == ADMIN_ACCOUNT[0]
-    assert [s["json"]["params"].get("method") for s in steps[1:-1]] == ["write", "create", "create"]
+    # the attacker's groups, then the administrator's own (it is no superuser: an addon's models may be restricted to
+    # the addon's administrative group), then the records
+    assert [s["json"]["params"].get("method") for s in steps[1:-1]] == ["write", "write", "create", "create"]
+    assert PreconditionOdoo.CHAT in odoo.groups[2] and PreconditionOdoo.IMPLIES_ADMIN in odoo.groups[2]
     assert steps[-1]["json"]["params"]["login"] == "pyspector-attacker"
     assert "granted the attacker x_mcp.group_ai_conversational" in applied["summary"]
     assert "x.chat.session 102" in applied["summary"] and "session_id=102" in applied["summary"]

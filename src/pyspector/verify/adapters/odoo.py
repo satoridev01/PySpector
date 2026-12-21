@@ -1062,6 +1062,15 @@ class OdooAdapter(FrameworkAdapter):
                 raise PreconditionRefused("the groups would make the attacker an administrator")
         ids: Dict[str, int] = {}
         made: List[str] = []
+        if preconditions.get("records"):
+            # the database's administrator is no superuser: an addon's own models may be restricted to the addon's
+            # own administrative group, so in the sandbox it takes the groups of the install's own addons first
+            own = admin.call("ir.model.data", "search_read", [[["model", "=", "res.groups"],
+                                                               ["module", "in", modules]]], {"fields": ["res_id"]}) or []
+            field, _effective = _groups_field(admin)
+            if own:
+                admin.call("res.users", "write", [[admin.uid], {field: [[4, int(g["res_id"])] for g in own]}],
+                           record=True)
         for record in preconditions.get("records") or []:
             model = record["model"]
             if self._created_by(admin, model, modules) is None:
@@ -1476,6 +1485,7 @@ class _Client:
         self.running = running
         self.cookies: Dict[str, str] = {}
         self.sent: List[RequestSpec] = []
+        self.uid: Optional[int] = None
 
     def send(self, spec: RequestSpec) -> Any:
         from pyspector.verify.session import capture
@@ -1496,6 +1506,7 @@ class _Client:
         uid = result.get("uid") if isinstance(result, dict) else None
         if not isinstance(uid, int):
             raise OdooRpcError("login", "%s could not sign in" % user)
+        self.uid = uid
         return uid
 
     def call(self, model: str, method: str, args: Sequence[Any] = (), kwargs: Optional[Dict[str, Any]] = None,
