@@ -53,6 +53,7 @@ BRANCH_SYNTHESIZE = "synthesize-failures"
 
 MAX_FILE_CHARS = 64_000           # larger files are sent as an excerpt around the sink
 CONTEXT_RADIUS = 120              # lines on each side of the sink in an excerpt
+MAX_EXCERPT_LINES = 640           # an excerpt that also covers the sink's twin calls, at most
 MAX_CHANGED_LINES = 80
 MAX_SSRF_CHANGED_LINES = 140
 MIN_CALL_BUDGET_S = 30.0          # a model call is not started with less time than this left
@@ -180,6 +181,7 @@ class FixAIRequest:
     lane: str = LANE_LLM
     branch: Optional[str] = None
     review_feedback: Optional[str] = None
+    same_calls: List[int] = field(default_factory=list)   # other lines making the sink's call on the same arguments
     examples: List[Any] = field(default_factory=list)       # fix.examples.ProvenExample (untrusted data)
 
 
@@ -228,19 +230,48 @@ def _indent(text: str) -> str:
     return "\n".join("     " + line for line in text.splitlines())
 
 
-def excerpt_for(original: str, sink_line: int) -> Optional[Excerpt]:
-    """A line-aligned slice around the sink for files too large to send whole (``None`` otherwise)."""
+def excerpt_for(original: str, sink_line: int, also: Sequence[int] = ()) -> Optional[Excerpt]:
+    """A line-aligned slice around the sink for files too large to send whole (``None`` otherwise); it also covers the
+    lines ``also`` (:func:`same_calls`) when the slice stays within ``MAX_EXCERPT_LINES`` and ``MAX_FILE_CHARS``."""
     if len(original) <= MAX_FILE_CHARS:
         return None
     lines = original.splitlines(keepends=True)
     if not lines:
         return None
     center = max(0, min(sink_line - 1, len(lines) - 1))
-    first = max(0, center - CONTEXT_RADIUS)
-    last = min(len(lines), center + CONTEXT_RADIUS + 1)
-    start = sum(len(x) for x in lines[:first])
-    end = start + sum(len(x) for x in lines[first:last])
-    return Excerpt(start=start, end=end, first_line=first + 1, last_line=last)
+    for wanted in ([center] + [max(0, min(n - 1, len(lines) - 1)) for n in also], [center]):
+        first = max(0, min(wanted) - CONTEXT_RADIUS)
+        last = min(len(lines), max(wanted) + CONTEXT_RADIUS + 1)
+        size = sum(len(x) for x in lines[first:last])
+        if len(wanted) == 1 or (last - first <= MAX_EXCERPT_LINES and size <= MAX_FILE_CHARS):
+            start = sum(len(x) for x in lines[:first])
+            return Excerpt(start=start, end=start + size, first_line=first + 1, last_line=last)
+    return None
+
+
+def same_calls(original: str, sink_line: int, call: str) -> List[int]:
+    """The other lines of ``original`` that make the sink's call (``call``, at ``sink_line``) on the same arguments,
+    unparsed alike: a fix of one that leaves the others keeps the vulnerability on the same value.  An online run's peer
+    review rejected three fixes of one tag-stripping ``re.sub`` over a chat message that left its twin, 230 lines
+    further in the same file, unchanged."""
+    name = (call or "").rsplit(".", 1)[-1]
+    if not name or sink_line < 1:
+        return []
+    try:
+        tree = ast.parse(original)
+    except (SyntaxError, ValueError):
+        return []
+
+    def called(node: ast.Call) -> str:
+        func = node.func
+        return func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and called(n) == name]
+    at_sink = [n for n in calls if n.lineno <= sink_line <= (getattr(n, "end_lineno", None) or n.lineno)]
+    if not at_sink:
+        return []
+    text = ast.unparse(at_sink[0])
+    return sorted({n.lineno for n in calls if n not in at_sink and ast.unparse(n) == text})
 
 
 def _line_text(original: str, line: Optional[int]) -> str:
@@ -322,6 +353,9 @@ def build_prompt(request: FixAIRequest) -> str:
         "File: %s" % request.file,
         "Sink (line %s): %s" % (sink_line, _line_text(request.original, sink_line)),
     ]
+    for line in request.same_calls:
+        parts.append("The same call on the same arguments (line %s): %s - the fix must make it safe too"
+                     % (line, _line_text(request.original, line)))
     if d.sink and d.sink.argument and d.sink.argument.expression:
         parts.append("Tainted argument: %s" % d.sink.argument.expression[:300])
     if d.source is not None and d.source.location is not None:
@@ -597,14 +631,17 @@ def search(root: Path, descriptor: FindingDescriptor, verification: Optional[Ver
         info["skipped"] = exc.reason
         return outcome
     sink_line = descriptor.sink.location.line if descriptor.sink and descriptor.sink.location else 0
-    excerpt = excerpt_for(text, sink_line or descriptor.line_number or 1)
+    twins = same_calls(text, sink_line or descriptor.line_number or 0, descriptor.sink.call if descriptor.sink else "")
+    excerpt = excerpt_for(text, sink_line or descriptor.line_number or 1, twins)
+    if excerpt is not None:
+        twins = [n for n in twins if excerpt.first_line <= n <= excerpt.last_line]   # what the model can change
     supplied = text[excerpt.start:excerpt.end] if excerpt else text
     seen: set = set()
 
     def request(lane: str, branch: Optional[str]) -> FixAIRequest:
         return FixAIRequest(descriptor=descriptor, verification=verification, file=rel, original=text,
                             supplied=supplied, excerpt=excerpt, rejected=list(rejected), lane=lane, branch=branch,
-                            review_feedback=review_feedback, examples=list(examples))
+                            review_feedback=review_feedback, examples=list(examples), same_calls=list(twins))
 
     def generate(req: FixAIRequest, deadline: float) -> Tuple[FixAIReply, Optional[FixProposal], Optional[str]]:
         remaining = deadline - clock()

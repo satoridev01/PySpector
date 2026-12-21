@@ -460,3 +460,47 @@ def test_a_fix_fitted_to_the_sandbox_is_refused():
     # what the application already had is not an artifact of the sandbox
     with_oracle = 'ORACLE = "http://oracle:8080"\n' + original
     assert sandbox_artifact(with_oracle, with_oracle + "x = 1\n") is None
+
+
+TWINS = "import re\n" + "".join("PADDING_%05d = 'a module-level constant'\n" % i for i in range(2_000)) + '''
+
+def first_prompt(messages):
+    for msg in messages:
+        content = msg.get('content')
+        text = ' '.join(re.sub(r'<[^>]+>', ' ', content).split())
+        return text
+''' + "".join("FILLER_%03d = %d\n" % (i, i) for i in range(220)) + '''
+
+def merge_chips(previous, incoming):
+    for msg in incoming:
+        content = msg.get('content') or ''
+        plain = re.sub(r'<[^>]+>', ' ', content)
+        other = re.sub(r'<[^>]+>', '', msg.get('title') or '')
+        msg['content'] = plain + other
+'''
+
+
+def test_the_sinks_twin_on_the_same_value_is_in_the_excerpt_and_named():
+    """The form of an online run: the same tag-stripping ``re.sub`` over a chat message's content runs in two methods of
+    one large file; the peer review rejected three fixes of the first that left the second unchanged, which the excerpt
+    around the first never showed."""
+    lines = TWINS.splitlines()
+    sink = next(i for i, text in enumerate(lines, 1) if "text = ' '.join" in text)
+    twin = next(i for i, text in enumerate(lines, 1) if "plain = re.sub" in text)
+    assert ai_fix.same_calls(TWINS, sink, "re.sub") == [twin]          # not the same pattern on another value
+    ex = ai_fix.excerpt_for(TWINS, sink, [twin])
+    assert ex is not None and ex.first_line <= sink and ex.last_line >= twin
+    assert ai_fix.excerpt_for(TWINS, sink).last_line < twin              # the excerpt the reviewer's fixes came from
+    far = "\n".join("y%d = %d" % (i, i) for i in range(1_000))
+    spread = TWINS.replace("\n\n\ndef merge_chips", "\n" + far + "\n\n\ndef merge_chips")
+    beyond = ai_fix.same_calls(spread, sink, "re.sub")
+    assert ai_fix.excerpt_for(spread, sink, beyond).last_line < beyond[0]   # too far apart: the sink's own window
+
+
+def test_the_prompt_names_the_sinks_twin(descriptor):
+    lines = TWINS.splitlines()
+    twin = next(i for i, text in enumerate(lines, 1) if "plain = re.sub" in text)
+    req = request_for(TWINS, descriptor)
+    req.same_calls = [twin]
+    assert ("The same call on the same arguments (line %d): plain = re.sub(r'<[^>]+>', ' ', content) - the fix must "
+            "make it safe too" % twin) in ai_fix.build_prompt(req)

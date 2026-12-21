@@ -800,7 +800,8 @@ sandbox (a fix proof's) and the reproduction script (`SESSION_ID=$(curl ... | se
 created. Odoo is the framework that supports it: only groups and models of the install's
 own addons (outside the official image), never a group that makes the attacker an administrator (`base.group_system`,
 `base.group_erp_manager`, checked after granting); the model sees the install's groups and models with their stored
-fields, read from the running registry once per server, and what each failed attempt was answered.
+fields, read from the running registry once per server (the finding's own addon's models first, then the install's
+other models by name), and what each failed attempt was answered.
 
 **ReDoS beyond nested repeats.** A pattern with nested repeats, alternations in a repeat or adjacent unbounded repeats
 is calibrated against strings of at most 2,000 characters, which fit a query string. A single unbounded repeat that a
@@ -1242,7 +1243,9 @@ machine-readable document instead of the dashboard). `pyspector online --help` l
   and the fix of each verified finding and returns one decision: `publish_fixed`, `publish_unfixed`, `retry_fix`,
   `hold_inconclusive` or `delete_false_positive`. On `retry_fix`, when the AI fix lane is on, PySpector looks for
   another fix with the reviewer's objections, up to three times; an exploit the reviewer keeps confirming is then
-  reported without a fix rather than held forever. A false positive or a rejected fix quarantines the recipes that
+  reported without a fix rather than held forever. A fix must also cover the sink's call made on the same arguments
+  elsewhere in the file (a second identical `re.sub` over the same message): the fix lane names those lines and,
+  in a file too large to send whole, includes them in the excerpt it sends. A false positive or a rejected fix quarantines the recipes that
   produced it. Earlier verdicts on the same finding are kept in `~/.cache/pyspector/peer-precedents.json` and shown
   to the reviewer. A review whose model call failed for a reason that says nothing about the finding (a timeout, a
   usage limit, an API 5xx error, a CLI process that ended without answering) is deferred, not lost: its evidence waits

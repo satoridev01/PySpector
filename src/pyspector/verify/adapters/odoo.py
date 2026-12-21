@@ -994,15 +994,17 @@ class OdooAdapter(FrameworkAdapter):
         # models): read once per server, not per finding (some fifty calls, 23 s on the online run)
         known = getattr(running, "_odoo_ai_context", None)
         if isinstance(known, dict) and tuple(modules) in known:
-            return known[tuple(modules)]
+            return _context_for(known[tuple(modules)], route.extras.get("odoo_addon"))
         context = self._read_ai_context(running, modules)
         try:
             running._odoo_ai_context = {**(known if isinstance(known, dict) else {}), tuple(modules): context}
         except AttributeError:
             pass
-        return context
+        return _context_for(context, route.extras.get("odoo_addon"))
 
     def _read_ai_context(self, running: Any, modules: List[str]) -> Dict[str, Any]:
+        """The install's groups and every model its addons created, with their stored fields, in creation order: a
+        handful of calls, whatever the number of models (:func:`_context_for` orders and bounds them per finding)."""
         admin = _Client(running)
         admin.login(*ADMIN)
         groups = admin.call("ir.model.data", "search_read", [[["model", "=", "res.groups"], ["module", "in", modules]]],
@@ -1010,16 +1012,27 @@ class OdooAdapter(FrameworkAdapter):
         labels = {g["id"]: g.get("name") for g in admin.call("res.groups", "read",
                                                               [[g["res_id"] for g in groups], ["name"]]) or []}
         owned = admin.call("ir.model.data", "search_read", [[["model", "=", "ir.model"], ["module", "in", modules]]],
-                           {"fields": ["res_id"], "limit": 40, "order": "id"}) or []
+                           {"fields": ["module", "name", "res_id"], "order": "id"}) or []
+        # the addon that created each model: the first external id registered for it (an addon that only extends a
+        # model of Odoo's own addons registers one after the creator's)
+        creators: Dict[str, str] = {}
+        names = sorted({o["name"] for o in owned})
+        for row in (admin.call("ir.model.data", "search_read", [[["model", "=", "ir.model"], ["name", "in", names]]],
+                               {"fields": ["module", "name"], "order": "id"}) or []) if names else []:
+            creators.setdefault(row["name"], row["module"])
+        created = {o["res_id"]: o["module"] for o in owned if creators.get(o["name"]) == o["module"]}
+        rows = (admin.call("ir.model", "read", [sorted(created), ["model", "name"]]) or []) if created else []
+        stored: Dict[str, List[Dict[str, Any]]] = {}
+        if rows:
+            for f in _fields(admin, [["model", "in", [r["model"] for r in rows]], ["store", "=", True]],
+                             ["model", "name", "ttype", "relation", "required"]):
+                if f["name"] not in ("id", "create_uid", "create_date", "write_uid", "write_date", "display_name",
+                                     "__last_update"):
+                    stored.setdefault(f["model"], []).append(f)
         models = []
-        for row in admin.call("ir.model", "read", [[o["res_id"] for o in owned], ["model", "name"]]) or []:
-            if self._created_by(admin, row["model"], modules) is None:
-                continue                                  # a model of Odoo's own addons the install only extends
-            stored = _fields(admin, [["model", "=", row["model"]], ["store", "=", True]],
-                             ["name", "ttype", "relation", "required"])
-            own = [f for f in stored if f["name"] not in ("id", "create_uid", "create_date", "write_uid", "write_date",
-                                                          "display_name", "__last_update")]
-            models.append({"model": row["model"], "label": row.get("name"),
+        for row in sorted(rows, key=lambda r: r["id"]):
+            own = stored.get(row["model"], [])
+            models.append({"model": row["model"], "label": row.get("name"), "addon": created.get(row["id"]),
                            "required": [f["name"] for f in own if f.get("required")][:12],
                            "fields": [{"name": f["name"], "type": f["ttype"], "relation": f.get("relation") or None}
                                       for f in own][:30]})
@@ -1027,7 +1040,7 @@ class OdooAdapter(FrameworkAdapter):
                          "install_addons": modules,
                          "groups": [{"name": "%s.%s" % (g["module"], g["name"]), "label": labels.get(g["res_id"])}
                                     for g in groups],
-                         "models": models[:25]}}
+                         "models": models}}
 
     @staticmethod
     def _created_by(admin: _Client, model: str, modules: Sequence[str]) -> Optional[str]:
@@ -1573,6 +1586,26 @@ class _Client:
             # sends it again
             self.sent.append(spec)
         return result
+
+
+#: an AI lane's view of the install: models shown with their fields (the finding's own addon's first), then the
+#: install's other models by name.  An online run's install created 71 models in a dependency before the 5 of the
+#: addon under test, and its first 25 never showed the session model a hint had to create: the model guessed its
+#: fields (``messages_json``) and the preconditions failed
+CONTEXT_MODELS = 25
+CONTEXT_MODEL_NAMES = 150
+
+
+def _context_for(context: Dict[str, Any], addon: Any) -> Dict[str, Any]:
+    """``context`` (``_read_ai_context``) as a finding of ``addon`` sees it: its addon's models first."""
+    odoo = context.get("odoo") if isinstance(context, dict) else None
+    if not isinstance(odoo, dict) or "models" not in odoo:
+        return context
+    models = sorted(odoo.get("models") or [], key=lambda m: m.get("addon") != addon)
+    view = dict(odoo, models=models[:CONTEXT_MODELS])
+    if models[CONTEXT_MODELS:]:
+        view["other_models"] = [m["model"] for m in models[CONTEXT_MODELS:]][:CONTEXT_MODEL_NAMES]
+    return dict(context, odoo=view)
 
 
 def _fields(client: _Client, domain: List[Any], names: Sequence[str], order: str = "id") -> List[Dict[str, Any]]:

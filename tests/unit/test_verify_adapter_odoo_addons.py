@@ -1189,3 +1189,61 @@ def test_a_record_with_a_field_its_model_has_not_fails_even_when_the_attacker_ha
                 "siblings_from": {"session_id": "session"}}
     with pytest.raises(OdooRpcError, match="Invalid field"):
         ADAPTER.apply_preconditions(app, route, odoo, invented)
+
+
+class ContextOdoo:
+    """The administrator's JSON-RPC of an install whose dependency addon created 71 models before the 5 of the addon
+    under test (the online run's), and which extends a model of Odoo's own."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        mcp = [("x_mcp", "x.mcp.m%02d" % i) for i in range(70)] + [("x_mcp", "x.mcp.user")]
+        own = [("example_addon", m) for m in ("x.chat.session", "x.chat.job", "x.chat.page", "x.chat.async",
+                                              "x.chat.mixin")]
+        self.models = [(400 + i, addon, model) for i, (addon, model) in enumerate(mcp + own)]
+        self.data = ([("base", "model_res_partner", "ir.model", 80)]
+                     + [(addon, "model_" + model.replace(".", "_"), "ir.model", rid) for rid, addon, model in self.models]
+                     + [("example_addon", "model_res_partner", "ir.model", 80),
+                        ("x_mcp", "group_ai_conversational", "res.groups", 31)])
+
+    def request(self, spec: Any) -> Any:
+        from tests.unit.test_verify_adapter_odoo import answer
+
+        self.calls += 1
+        params = (spec.json or {}).get("params") or {}
+        if spec.path == "/web/session/authenticate":
+            return answer({"jsonrpc": "2.0", "id": 1, "result": {"uid": 2}}, cookie="sid")
+        model, method, args = params["model"], params["method"], params["args"]
+        if (model, method) == ("ir.model.data", "search_read"):
+            rows = [{"module": m, "name": n, "model": t, "res_id": r, "id": i}
+                    for i, (m, n, t, r) in enumerate(self.data)]
+            for field, op, value in args[0]:
+                rows = [r for r in rows if (r[field] in value if op == "in" else r[field] == value)]
+            return answer({"jsonrpc": "2.0", "id": 1, "result": rows})
+        if (model, method) == ("res.groups", "read"):
+            return answer({"jsonrpc": "2.0", "id": 1, "result": [{"id": 31, "name": "Conversational"}]})
+        if (model, method) == ("ir.model", "read"):
+            found = [{"id": rid, "model": name, "name": name.title()} for rid, _addon, name in self.models
+                     if rid in args[0]]
+            return answer({"jsonrpc": "2.0", "id": 1, "result": found})
+        if (model, method) == ("ir.model.fields", "search_read"):
+            names = next(value for field, _op, value in args[0] if field == "model")
+            rows = [{"model": m, "name": f, "ttype": "text", "relation": False, "required": False}
+                    for m in names for f in (("user_id", "name", "messages") if m == "x.chat.session" else ("name",))]
+            return answer({"jsonrpc": "2.0", "id": 1, "result": rows})
+        raise AssertionError((model, method))
+
+
+def test_a_findings_own_addon_comes_first_in_the_installs_context(tmp_path):
+    """The form of an online run: the addon under test was installed after a dependency that created 71 models, the
+    context kept the first 25, and the model never saw the session model a hint had to create; it guessed its history
+    field (``messages_json``) and the preconditions failed."""
+    app, route = granted_app(tmp_path)
+    odoo = ContextOdoo()
+    context = ADAPTER.ai_context(app, route, odoo)["odoo"]
+    models = [m["model"] for m in context["models"]]
+    assert models[:5] == ["x.chat.session", "x.chat.job", "x.chat.page", "x.chat.async", "x.chat.mixin"]
+    assert {"name": "messages", "type": "text", "relation": None} in context["models"][0]["fields"]
+    assert len(models) == 25 and "res.partner" not in models                 # extended, not created by the install
+    assert len(context["other_models"]) == 51 and "x.mcp.user" in context["other_models"]
+    assert odoo.calls <= 7                                                    # not two calls per model
