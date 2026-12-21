@@ -488,6 +488,25 @@ def test_the_python_packages_the_install_declares_are_installed_for_the_images_o
     assert "mcp-types" in commands[0] and "qrcode" in commands[1]
 
 
+def test_a_package_the_images_odoo_already_finds_is_not_installed_again(tmp_path):
+    """The form of an online run: an addon declares ``cryptography``, which the official image ships; installing it
+    again put a newer one ahead of the distribution's, and Odoo's own import of pyOpenSSL failed (``module 'lib' has no
+    attribute 'GEN_EMAIL'``).  Each declared package is first looked up as Odoo looks it up before installing the
+    addon, and pip runs only when Odoo would not find it."""
+    root = repository(tmp_path)
+    manifest = root / "example_addon" / "__manifest__.py"
+    manifest.write_text(manifest.read_text().replace(
+        "'depends'", "'external_dependencies': {'python': ['requests', 'cryptography']},\n    'depends'"))
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    for argv, package in zip(app.launch.install_commands, ["requests", "cryptography"]):
+        assert argv[:2] == ["sh", "-c"]
+        check, install = argv[2].split(" && ", 1)
+        assert check.startswith("/usr/bin/python3 -c ") and "check_python_external_dependency" in check
+        assert check.endswith(" %s >/dev/null 2>&1" % package)
+        assert install.startswith("echo 'already installed: %s' || " % package)
+        assert "/usr/bin/python3 -m pip install --break-system-packages --ignore-installed %s" % package in install
+
+
 # --------------------------------------------------------------------------------------------
 # a flow that starts in a function no route decorator is on
 # --------------------------------------------------------------------------------------------
@@ -607,3 +626,130 @@ def test_a_function_only_a_looked_up_record_calls_has_no_route(tmp_path):
     found = started_in("ExampleJob._validate", "example_addon/models/job.py", 15, "request.httprequest.get_data()",
                        "http-body", None)
     assert ADAPTER.resolve_route(app, found) is None
+
+
+
+# --------------------------------------------------------------------------------------------
+# an install that needs what the repository does not hold
+# --------------------------------------------------------------------------------------------
+
+MISSING_DEPENDENCY_LOG = """2026-12-20 03:00:41,553 12 ERROR pyspector odoo.registry: Failed to load registry
+Traceback (most recent call last):
+  File "/usr/lib/python3/dist-packages/odoo/addons/base/models/ir_module.py", line 389, in _state_update
+    raise UserError(_(
+odoo.exceptions.UserError: You try to install module "example_addon" that depends on module "x_base".
+But the latter module is not available in your system.
+"""
+MISSING_PACKAGE_LOG = """odoo.exceptions.UserError: Unable to install module "x_mcp" because an external dependency is not \
+met: mcp-types
+"""
+DATA_LOG = """psycopg2.errors.NotNullViolation: null value in column "provider_id" of relation "payment_method" \
+violates not-null constraint
+DETAIL:  Failing row contains (1, 1000, null, null, 1, 1, x_coin, none, none).
+
+The above exception was the direct cause of the following exception:
+
+odoo.tools.convert.ParseError: while parsing /app/payment_x_coin/data/payment_provider_data.xml:5, somewhere inside
+<record id="payment_method_x_coin" model="payment.method">
+"""
+
+
+def test_what_stopped_odoo_is_said_in_a_sentence_for_the_refusals_of_the_online_runs():
+    """The three refusals of the online runs' addon repositories: a dependency in no addons path, a declared Python
+    package that did not install, the addon's own data that does not load on its series."""
+    from pyspector.verify.adapters.odoo import start_failure_summary
+
+    assert start_failure_summary(MISSING_DEPENDENCY_LOG) == (
+        "odoo: example_addon depends on the addon x_base, which neither the repository nor the image holds")
+    assert start_failure_summary(MISSING_PACKAGE_LOG.replace("\\\n", "")) == (
+        "odoo: x_mcp declares the Python package mcp-types, which does not install for the image's Odoo")
+    summary = start_failure_summary(DATA_LOG.replace("\\\n", ""))
+    assert summary.startswith("odoo: the addon does not install as published: its data "
+                              "payment_x_coin/data/payment_provider_data.xml (line 5) does not load: "
+                              "psycopg2.errors.NotNullViolation: null value in column \"provider_id\"")
+    assert start_failure_summary("Traceback: something else\n") is None
+
+
+class AddonAdvisor:
+    """The AI lane's model as the repair asks it: the sources it names, per lane."""
+
+    def __init__(self, sources, rescue=False):
+        from pyspector.verify.ai_environment import AddonSource
+
+        self.sources = {lane: [AddonSource(*s) for s in found] for lane, found in sources.items()}
+        self.rescue = rescue
+        self.asked = []
+
+    def lane_enabled(self, lane):
+        return lane == "alternative" or (lane == "rescue" and self.rescue)
+
+    def locate_addon_sources(self, missing, needed_by, series, repository, manifest, lane="alternative"):
+        from pyspector.verify.ai_exploit import AddonAnswer
+
+        self.asked.append((lane, missing, needed_by, series, manifest.get("name")))
+        return AddonAnswer(sources=list(self.sources.get(lane, [])), model="model-" + lane)
+
+
+def published(tmp_path: Path, repos: Dict[str, Dict[str, str]]):
+    """A stand-in for GitHub: ``clone(url, branch, dest)`` copies the files of ``repos[url][branch]``."""
+    def clone(url, branch, dest):
+        files = repos.get(url, {}).get(branch or "main")
+        if files is None:
+            return False
+        for rel, text in files.items():
+            path = Path(dest) / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return True
+    return clone
+
+
+def test_an_addon_the_repository_lacks_is_fetched_from_the_source_the_ai_lane_names(tmp_path, monkeypatch):
+    """The form of an online run: an addon depends on one its author publishes in another repository, which Odoo then
+    lacks.  The model names candidate sources; one declaring another series is refused, the next one's addon is placed
+    beside the repository's (with the Python package it declares) and a second refusal of the same addon fetches
+    nothing more."""
+    from pyspector.telemetry import NullEventLog
+    from pyspector.verify.adapters import odoo
+
+    (tmp_path / "repo").mkdir()
+    root = repository(tmp_path / "repo")
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    copy_dir = tmp_path / "copy"
+    (copy_dir / "example_addon").mkdir(parents=True)
+    (copy_dir / "example_addon" / "__manifest__.py").write_text((root / "example_addon" / "__manifest__.py").read_text())
+    manifest = "{'name': 'Base', 'version': '%s', 'depends': ['web'], 'external_dependencies': {'python': ['qrcode']}}"
+    monkeypatch.setattr(odoo, "clone_source", published(tmp_path, {
+        "https://github.com/example/old-base.git": {"19.0": {"x_base/__manifest__.py": manifest % "18.0.1.0.0"}},
+        "https://github.com/example/x_base.git": {"19.0": {"x_base/__manifest__.py": manifest % "19.0.1.0.0",
+                                                           "x_base/__init__.py": ""}},
+    }))
+    advisor = AddonAdvisor({"alternative": [("https://github.com/example/old-base", "19.0", "x_base"),
+                                            ("https://github.com/example/x_base", "", "")]})
+    repaired = ADAPTER.repair_start(app, app.launch, copy_dir, MISSING_DEPENDENCY_LOG, advisor, NullEventLog())
+    assert repaired is not None
+    launch, note = repaired
+    assert (copy_dir / "x_base" / "__manifest__.py").read_text() == manifest % "19.0.1.0.0"
+    assert any("check_python_external_dependency" in " ".join(c) and "qrcode" in " ".join(c)
+               for c in launch.install_commands)
+    assert note.startswith("odoo: fetched x_base, which example_addon depends on") and "example/x_base" in note
+    assert advisor.asked == [("alternative", "x_base", "example_addon", "19.0", "example_addon")]
+    assert ADAPTER.repair_start(app, launch, copy_dir, MISSING_DEPENDENCY_LOG, advisor, NullEventLog()) is None
+
+
+def test_no_source_is_fetched_outside_the_ai_lane_or_when_none_holds_the_addon(tmp_path, monkeypatch):
+    from pyspector.telemetry import NullEventLog
+    from pyspector.verify.adapters import odoo
+
+    (tmp_path / "repo").mkdir()
+    root = repository(tmp_path / "repo")
+    app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_addon"))
+    copy_dir = tmp_path / "copy"
+    copy_dir.mkdir()
+    monkeypatch.setattr(odoo, "clone_source", published(tmp_path, {}))
+    assert ADAPTER.repair_start(app, app.launch, copy_dir, MISSING_DEPENDENCY_LOG, None, NullEventLog()) is None
+    advisor = AddonAdvisor({"alternative": [("https://github.com/example/nowhere", "", "")], "rescue": []},
+                           rescue=True)
+    assert ADAPTER.repair_start(app, app.launch, copy_dir, MISSING_DEPENDENCY_LOG, advisor, NullEventLog()) is None
+    assert [a[0] for a in advisor.asked] == ["alternative", "rescue"]
+    assert not (copy_dir / "x_base").exists()

@@ -992,13 +992,24 @@ has the routes of its controllers attacked as Odoo serves them.
   (`19.0.1.2.2` is series 19.0). Each addon runs on its own series, with the repository as an addons path beside the
   image's addons. The database gets the addon that holds the handler, the addons it depends on and the addons that Odoo
   installs with them. The Python packages that the manifests declare (`external_dependencies`) are installed for the
-  image's interpreter. The sandbox copies the install's addons and only the Python files of the other addons.
+  image's interpreter when the image's Odoo does not already find them (Odoo's own check), so a package the image
+  ships is never replaced. The sandbox copies the install's addons and only the Python files of the other addons.
+- *An addon from another repository.* When an addon depends on one that neither the repository nor the image holds,
+  Odoo refuses the install. In the AI lane, the model is asked where that addon lives for the series, given the
+  repository and the manifest of the addon that needs it. Each source it names is cloned from public GitHub without
+  credentials, and used only when the addon's manifest is there, is installable and declares the same series. The
+  addon is placed beside the repository's, with the Python packages it declares, and the start that follows proves the
+  source. The finding's notes name the source that was used.
+- *When the install fails.* The finding's reason starts with what stopped Odoo, in a sentence: the dependency that no
+  addons path holds, the declared Python package that did not install, or the addon's own data file and line that do
+  not load on its series (the addon does not install as published), followed by Odoo's log.
 - *How it is attacked.* An `http` route gets the payload in its query or form, and a `jsonrpc` route in the call's
   `params`. A route that needs a signed-in user (`auth='user'` or `'bearer'`) is called by an internal user with
   nothing but the base user group, whom the administrator creates. A `bearer` route also gets the headers of a
   browser's own navigation (`Sec-Fetch-*`), with which it accepts that user's session instead of an API key.
 - *Not covered yet.*
-  - An addon that depends on an addon of another repository (Odoo refuses to install it).
+  - An addon that depends on an addon of another repository, outside the AI lane or when the model names no source
+    that holds it (Odoo refuses to install it).
   - POST `http` routes that keep Odoo's CSRF check (no CSRF token is sent yet).
   - Routes registered at runtime from records, whose paths are data rather than code.
   - A handler whose `@http.route()` declares no path because it overrides a route of the image's addons.

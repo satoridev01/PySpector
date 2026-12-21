@@ -270,6 +270,18 @@ class _AppGroup:
     descriptors: List[FindingDescriptor] = field(default_factory=list)
 
 
+def _start_failure_reason(adapter: Optional["FrameworkAdapter"], app: Optional["AppModel"], exc: StartError) -> str:
+    """A finding's reason when its app did not start: the failure, what stopped it in a sentence when the adapter
+    reads that from the framework's log, then the log."""
+    summary = None
+    if adapter is not None and app is not None:
+        try:
+            summary = adapter.start_failure_summary(app, exc.detail or "")
+        except Exception:  # noqa: BLE001 - the log alone still says it
+            summary = None
+    return "%s: %s%s" % (exc.reason, summary + "\n" if summary else "", exc.detail)
+
+
 def _plan_tokens(plan: ExploitPlan) -> List[str]:
     """The canary tokens of ``plan`` and of its controls: a request value carrying one is a payload."""
     params = getattr(getattr(plan, "oracle", None), "params", None) or {}
@@ -466,13 +478,16 @@ class VerificationEngine:
         return app
 
     def _prepare_and_start(self, sandbox: Any, copy_dir: Path, app: "AppModel", instrumented: InstrumentResult,
-                           events: EventLog, run_id: str) -> Tuple[PreparedApp, RunningApp]:
+                           events: EventLog, run_id: str,
+                           adapter: Optional["FrameworkAdapter"] = None) -> Tuple[PreparedApp, RunningApp]:
         """Build and start ``app``: its primary launch, then each fallback launch, then (when dependency
         inference added packages) the primary launch without them.  A launch whose app exits with
         ``No module named 'x'`` is retried with x's curated distribution installed (bounded by
-        :data:`MAX_DEPENDENCY_RETRIES`).  A dependency install failure skips the fallbacks that share
-        the same dependencies.  On success ``app.launch`` becomes the launch that started; on failure the
-        first launch's last :class:`StartError` is raised."""
+        :data:`MAX_DEPENDENCY_RETRIES`), one that fails otherwise with a generic remedy, else with what the
+        ``adapter``'s own repair changes (``FrameworkAdapter.repair_start``, which the AI lane's model may inform).
+        A dependency install failure skips the fallbacks that share the same dependencies.  On success
+        ``app.launch`` becomes the launch that started; on failure the first launch's last :class:`StartError` is
+        raised."""
         uninferred = getattr(app, UNINFERRED_LAUNCH_ATTR, None)
         candidates = [app.launch] + list(app.alt_launches)
         first_error: Optional[StartError] = None
@@ -536,6 +551,11 @@ class VerificationEngine:
                     if retry is launch:
                         remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried,
                                           reason=exc.reason, image_retried=image_retried)
+                        if remedied is None and adapter is not None:
+                            repaired = adapter.repair_start(app, launch, copy_dir, exc.detail or "",
+                                                           self.options.exploit_ai, events)
+                            if repaired is not None:
+                                remedied = (repaired[0], "adapter", repaired[1])
                         if remedied is None:
                             break
                         launch, kind, note = remedied
@@ -710,7 +730,7 @@ class VerificationEngine:
                                     install_deps=self.options.install_deps, python=self.options.python,
                                     work_root=self.options.work_root)
             prepared, running = self._prepare_and_start(sandbox, copy_dir, app, instrumented,
-                                                        self.events.child(run=run_id), run_id)
+                                                        self.events.child(run=run_id), run_id, adapter=adapter)
             try:
                 self._check_cancelled()
                 factory = CanaryFactory(seed=_derived_seed(self.options.seed, "replay", plan.plan_id))
@@ -753,7 +773,7 @@ class VerificationEngine:
             finally:
                 running.stop()
         except StartError as exc:
-            empty.reason = "%s: %s" % (exc.reason, exc.detail)
+            empty.reason = _start_failure_reason(adapter, app, exc)
             return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
                                  error=exc.reason)
         finally:
@@ -946,7 +966,7 @@ class VerificationEngine:
                         # this app already failed to start with every remedy in an earlier batch: same result
                         raise known
                     prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
-                                                                events, run_id)
+                                                                events, run_id, adapter=group.adapter)
                 except StartError as exc:
                     self._start_failures.setdefault(group.key, exc)
                     extra["error"] = exc.reason
@@ -955,7 +975,7 @@ class VerificationEngine:
                             continue
                         results[descriptor.finding_id] = VerificationResult(
                             finding_id=descriptor.finding_id, outcome="inconclusive",
-                            reason="%s: %s" % (exc.reason, exc.detail), framework=group.app.framework,
+                            reason=_start_failure_reason(group.adapter, group.app, exc), framework=group.app.framework,
                             runtime=sandbox.kind)
                     return
             try:
@@ -998,11 +1018,11 @@ class VerificationEngine:
                         events.emit("verify.runtime.remedy", app=group.key[1], remedy="runtime")
                         try:
                             prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
-                                                                        events, run_id)
+                                                                        events, run_id, adapter=group.adapter)
                         except StartError:
                             group.app.launch = previous
                             prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
-                                                                        events, run_id)
+                                                                        events, run_id, adapter=group.adapter)
                             break
                         if remedied[1] not in group.app.notes:
                             group.app.notes.append(remedied[1])

@@ -215,7 +215,7 @@ def test_a_replay_starts_the_entry_of_the_findings_addon_as_the_verification_doe
     engine = VerificationEngine(root, VerifyOptions(), adapters=[ADAPTER])
     started = []
 
-    def start(sandbox, copy_dir, app, instrumented, events, run_id):
+    def start(sandbox, copy_dir, app, instrumented, events, run_id, adapter=None):
         started.append(app)
         raise StartError("start-failed", "the test stops at the start")
 

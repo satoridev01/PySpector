@@ -46,13 +46,17 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import posixpath
 import re
 import secrets
 import shlex
-from dataclasses import dataclass, field
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pyspector.findings.model import FindingDescriptor, InputSpec
 from pyspector.verify.adapters import common as C
@@ -90,6 +94,28 @@ SIGNED_IN_AUTH = ("user", "bearer")
 IMAGE_PYTHON = "/usr/bin/python3"
 #: A Python package name as a manifest's ``external_dependencies`` lists it.
 _PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+#: Odoo's own test of a package an addon declares, as it runs it before installing the addon
+#: (``odoo.modules.module.check_python_external_dependency``: the distribution's metadata at a version the declaration
+#: accepts, or a module of that name): a package the image's Odoo already finds is not installed again.
+_ODOO_FINDS = ("import sys; from odoo.modules.module import check_python_external_dependency as check; "
+               "check(sys.argv[1])")
+#: Odoo's refusal of an addon whose dependency is in none of its addons paths (``ir.module.module._state_update``).
+MISSING_DEPENDENCY = re.compile(r'You try to install module "([\w.]+)" that depends on module "([\w.]+)"\.\s*'
+                                r'But the latter module is not available in your system\.')
+#: Odoo's refusal of an addon whose declared Python package it does not find (``_check_python_external_dependency``).
+MISSING_PACKAGE = re.compile(r'Unable to install module "([\w.]+)" because an external dependency is not met: '
+                             r'([A-Za-z0-9._-]+)')
+#: An addon's own data that does not load (``odoo.tools.convert``): the file and line, from the addons path.
+DATA_PARSE_ERROR = re.compile(r"ParseError: while parsing /app/([\w./-]+\.(?:xml|csv)):(\d+)")
+#: The database's refusal of a record (a ``psycopg2.errors`` class and its message).
+DATABASE_ERROR = re.compile(r"^(psycopg2\.errors\.\w+: .+)$", re.M)
+#: How many addons one start may fetch from elsewhere (a fetched addon's own dependencies included).
+MAX_FETCHED_ADDONS = 3
+#: The longest a clone of a proposed source may take.
+FETCH_TIMEOUT_S = 180.0
+#: The note a start that fetched an addon leaves on the app (and how many of them there are).
+FETCHED_NOTE = "odoo: fetched"
+
 #: Route ``type`` values of a JSON-RPC route: Odoo 19's spelling and the one before it.
 JSONRPC_TYPES = ("jsonrpc", "json")
 #: What a ``bearer`` route takes instead of an API key from a signed-in user's session: the headers a browser sends
@@ -593,6 +619,119 @@ def _flow_start(descriptor: FindingDescriptor) -> Optional[Tuple[str, str]]:
 
 
 # --------------------------------------------------------------------------------------------
+# what an addon's install needs from outside its repository
+# --------------------------------------------------------------------------------------------
+
+def package_install_command(package: str) -> List[str]:
+    """The image build step for a Python package an addon declares: installed for the image's Odoo when Odoo would
+    not find it."""
+    # each one alone, and one that does not install (a name that is no distribution) leaves the others: Odoo then
+    # names the one it lacks.  Only a package the image's Odoo does not find is installed: reinstalling one the
+    # image ships put a newer copy ahead of the distribution's, which the distribution's other packages do not
+    # load with (a newer cryptography under the image's pyOpenSSL: ``module 'lib' has no attribute 'GEN_EMAIL'``,
+    # and Odoo itself no longer started)
+    # --ignore-installed: pip cannot uninstall a dependency the distribution installed (``Cannot uninstall
+    # typing_extensions 4.10.0, RECORD file not found``) and gave up on the whole install; the newer one goes to
+    # /usr/local, ahead on the interpreter's path, and the distribution's stays
+    return ["sh", "-c", "%s -c %s %s >/dev/null 2>&1 && echo 'already installed: %s' || "
+            "%s -m pip install --break-system-packages --ignore-installed %s || echo 'not installed: %s'" % (
+                IMAGE_PYTHON, shlex.quote(_ODOO_FINDS), shlex.quote(package), package, IMAGE_PYTHON,
+                shlex.quote(package), package)]
+
+
+def start_failure_summary(detail: str) -> Optional[str]:
+    """What stopped Odoo from installing the database, in a sentence, for the refusals seen on real repositories: a
+    dependency in no addons path, a declared Python package that did not install, the addon's own data that does not
+    load on the series (the addon does not install as published)."""
+    text = detail or ""
+    found = MISSING_DEPENDENCY.search(text)
+    if found:
+        return ("odoo: %s depends on the addon %s, which neither the repository nor the image holds"
+                % (found.group(1), found.group(2)))
+    found = MISSING_PACKAGE.search(text)
+    if found:
+        return ("odoo: %s declares the Python package %s, which does not install for the image's Odoo"
+                % (found.group(1), found.group(2)))
+    found = DATA_PARSE_ERROR.search(text)
+    if found:
+        cause = DATABASE_ERROR.search(text[:found.start()])
+        return ("odoo: the addon does not install as published: its data %s (line %s) does not load%s"
+                % (found.group(1), found.group(2), ": " + cause.group(1).strip()[:300] if cause else ""))
+    return None
+
+
+def remote_repository(root: Path) -> Optional[str]:
+    """The public GitHub location of the checkout at ``root`` (its ``origin``, credentials dropped), else None."""
+    from pyspector.verify.ai_environment import public_repository
+
+    try:
+        res = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True, text=True,
+                             timeout=10, env=_git_env(None))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return public_repository(res.stdout.strip()) if res.returncode == 0 else None
+
+
+def _git_env(home: Optional[str]) -> Dict[str, str]:
+    """The environment of a git command on a source nobody vouched for: no configuration of the host (credential
+    helpers, URL rewrites carrying tokens), no prompt."""
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TMPDIR", "HTTPS_PROXY",
+                                                         "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR")}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "HOME": home or tempfile.gettempdir()})
+    return env
+
+
+def clone_source(url: str, branch: Optional[str], dest: Path, timeout_s: float = FETCH_TIMEOUT_S) -> bool:
+    """A shallow clone of the public repository ``url`` (``branch``, else its default one) into ``dest``, without the
+    host's git configuration or credentials, hooks, submodules or symlinks."""
+    argv = ["git", "-c", "credential.helper=", "-c", "core.hooksPath=%s" % os.devnull, "-c", "core.symlinks=false",
+            "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "clone", "-q", "--depth", "1",
+            "--single-branch", "--no-tags", "--no-recurse-submodules"]
+    argv += (["--branch", branch] if branch else []) + [url, str(dest)]
+    with tempfile.TemporaryDirectory(prefix="pyspector-git-home-") as home:
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=_git_env(home))
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return res.returncode == 0
+
+
+def fetch_addon(source: Any, missing: str, series: Optional[str], work: Path,
+                clone: Optional[Callable[[str, Optional[str], Path], bool]] = None) -> Optional[Path]:
+    """The directory of the addon ``missing`` in ``source`` (an ``ai_environment.AddonSource``) cloned under ``work``:
+    the proposed branch (else the series', then the default one), the proposed directory (else the addon's name, or
+    the repository itself when it is named after the addon), only when its manifest says it is installable and
+    declares no other series."""
+    from pyspector.verify.ai_environment import GITHUB_REPOSITORY
+
+    found = GITHUB_REPOSITORY.match(source.repository)
+    if found is None:
+        return None
+    repo = found.group(2)[:-4] if found.group(2).endswith(".git") else found.group(2)
+    url = "https://github.com/%s/%s.git" % (found.group(1), repo)
+    dest = work / "clone"
+    cloned = False
+    for branch in dict.fromkeys([source.branch or series, None]):
+        if (clone or clone_source)(url, branch, dest):
+            cloned = True
+            break
+        shutil.rmtree(dest, ignore_errors=True)       # a clone that failed may leave part of the directory
+    if not cloned:
+        return None
+    candidates = ([dest / source.path] if source.path else []) + [dest / missing] + ([dest] if repo == missing else [])
+    for directory in candidates:
+        if not (directory / MANIFEST).is_file() or (directory != dest and directory.name != missing):
+            continue
+        data = _manifest(directory / MANIFEST) or {}
+        declared, _ = _version_series(directory / MANIFEST)
+        if data.get("installable", True) is False or (series and declared and declared != series):
+            continue
+        return directory
+    return None
+
+
+# --------------------------------------------------------------------------------------------
 # the adapter
 # --------------------------------------------------------------------------------------------
 
@@ -713,19 +852,69 @@ class OdooAdapter(FrameworkAdapter):
                                 {a.series or "none" for a in tree.addons.values() if a.installable}))))
         entries = {C.root_id((a.path, "", a.name)): a.name for a in tree.addons.values()}
         launch = launch_for(tree, addon)
-        # each one alone, and one that does not install (a name that is no distribution) leaves the others: Odoo then
-        # names the one it lacks
-        # --ignore-installed: pip cannot uninstall a dependency the distribution installed (``Cannot uninstall
-        # typing_extensions 4.10.0, RECORD file not found``) and gave up on the whole install; the newer one goes to
-        # /usr/local, ahead on the interpreter's path, and the distribution's stays
-        launch.install_commands = [["sh", "-c", "%s -m pip install --break-system-packages --ignore-installed %s || "
-                                    "echo 'not installed: %s'" % (IMAGE_PYTHON, shlex.quote(p), p)] for p in packages]
+        launch.install_commands = [package_install_command(p) for p in packages]
         return AppModel(framework=self.name, project_root=str(root), app_dir=".", routes=routes,
                         launch=launch, health_path="/web/health",
                         databases=[DbInfo(kind="postgres", detail="the official Odoo image's database", external=True)],
                         services_provided=["postgres"], python_version=None, entrypoint=IMAGE_SERVER, notes=notes,
                         unlaunchable=unlaunchable, entry=getattr(detection, "entry", None), entries=entries,
                         copy_paths=copy_paths, copy_exclude=catalogs, runtime_dependencies=True)
+
+    # -- start ---------------------------------------------------------------------------------
+    def start_failure_summary(self, app: AppModel, detail: str) -> Optional[str]:
+        return start_failure_summary(detail)
+
+    def repair_start(self, app: AppModel, launch: Any, copy_dir: Path, detail: str, advisor: Any,
+                     events: Any) -> Optional[Tuple[Any, str]]:
+        """Odoo refused the install because an addon depends on one neither the repository nor the image holds: the
+        AI lane's model names where that addon lives (``ai_environment``), each source it names is cloned, and the
+        first that holds the addon for the series is placed beside the repository's addons (with the Python packages
+        it declares); the start that follows proves it.  At most :data:`MAX_FETCHED_ADDONS` per start."""
+        found = MISSING_DEPENDENCY.search(detail or "")
+        locate = getattr(advisor, "locate_addon_sources", None)
+        if found is None or locate is None or app.project_root is None:
+            return None
+        needed_by, missing = found.group(1), found.group(2)
+        copy_dir = Path(copy_dir)
+        if (copy_dir / missing).exists():
+            return None                                     # placed already: the start failed with it
+        if sum(1 for n in app.notes if n.startswith(FETCHED_NOTE)) >= MAX_FETCHED_ADDONS:
+            return None
+        tree = scan_tree(Path(app.project_root))
+        if tree is None or tree.kind != "addons":
+            return None
+        entry = tree.addons.get(app.entry or "") or tree.addons.get(default_entry(tree))
+        series = (entry.series if entry else None) or tree.series
+        needing = copy_dir / needed_by / MANIFEST
+        manifest = _manifest(needing) if needing.is_file() else None
+        repository = remote_repository(Path(app.project_root))
+        lanes = ["alternative"] + (["rescue"] if getattr(advisor, "lane_enabled", lambda _l: False)("rescue") else [])
+        tried: List[Any] = []
+        for lane in lanes:
+            answer = locate(missing, needed_by, series, repository, manifest or {}, lane=lane)
+            fresh = [src for src in answer.sources if src not in tried]
+            events.emit("verify.start.ai_addon", lane=lane, model=answer.model, missing=missing,
+                        needed_by=needed_by, sources=len(fresh), notes=answer.notes[:5],
+                        duration_s=round(answer.duration_s, 3), cost_usd=answer.cost_usd)
+            for source in fresh:
+                tried.append(source)
+                with tempfile.TemporaryDirectory(prefix="pyspector-addon-") as work:
+                    addon = fetch_addon(source, missing, series, Path(work))
+                    if addon is None:
+                        events.emit("verify.start.ai_addon.refused", missing=missing, source=source.describe())
+                        continue
+                    shutil.copytree(addon, copy_dir / missing, symlinks=False,
+                                    ignore=shutil.ignore_patterns(".git", *CATALOG_DIRS))
+                data = _manifest(copy_dir / missing / MANIFEST) or {}
+                external = data.get("external_dependencies") if isinstance(data.get("external_dependencies"), dict) else {}
+                packages = [str(p) for p in external.get("python") or [] if isinstance(p, str) and _PACKAGE.match(p)]
+                commands = [list(c) for c in launch.install_commands]
+                commands += [c for c in map(package_install_command, packages) if c not in commands]
+                note = ("%s %s, which %s depends on and the repository does not hold, from %s (the source the AI lane's "
+                        "%s named; the start proves it)" % (FETCHED_NOTE, missing, needed_by, source.describe(),
+                                                            answer.model or lane))
+                return replace(launch, install_commands=commands), note
+        return None
 
     # -- routes ----------------------------------------------------------------------------------
     def resolve_route(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:

@@ -24,7 +24,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from pyspector.findings.model import FindingDescriptor, InputSpec, to_plain
 from pyspector.verify.models import RequestSpec
@@ -201,6 +201,18 @@ class FrameworkAdapter(ABC):
         """Facts every plan for ``route`` records in its ``shape`` (the MCP tool and how the sandbox reached its
         server, which the CVSS rating reads)."""
         return {}
+
+    def start_failure_summary(self, app: AppModel, detail: str) -> Optional[str]:
+        """What stopped the app from starting, in a sentence, when the framework's own log says it plainly (the log
+        ``detail`` follows it in the finding's reason)."""
+        return None
+
+    def repair_start(self, app: AppModel, launch: Any, copy_dir: Path, detail: str, advisor: Any,
+                     events: Any) -> Optional[Tuple[Any, str]]:
+        """After the app failed to start with ``detail`` and no generic remedy applied: a changed launch (and copy) to
+        start instead, with a note saying what changed, or None.  ``advisor`` is the AI lane's model client (None
+        outside the AI lane)."""
+        return None
 
     def align_running(self, app: AppModel, running: Any) -> int:
         """Correct the static model with what the started app itself says (an MCP server's tool schemas); returns how
