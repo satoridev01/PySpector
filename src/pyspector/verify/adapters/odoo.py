@@ -990,6 +990,19 @@ class OdooAdapter(FrameworkAdapter):
         modules = install_addons(app)
         if not isinstance(attacker, dict) or not modules:
             return {}
+        # the install's groups and models do not change while the server runs (a precondition creates records, no
+        # models): read once per server, not per finding (some fifty calls, 23 s on the online run)
+        known = getattr(running, "_odoo_ai_context", None)
+        if isinstance(known, dict) and tuple(modules) in known:
+            return known[tuple(modules)]
+        context = self._read_ai_context(running, modules)
+        try:
+            running._odoo_ai_context = {**(known if isinstance(known, dict) else {}), tuple(modules): context}
+        except AttributeError:
+            pass
+        return context
+
+    def _read_ai_context(self, running: Any, modules: List[str]) -> Dict[str, Any]:
         admin = _Client(running)
         admin.login(*ADMIN)
         groups = admin.call("ir.model.data", "search_read", [[["model", "=", "res.groups"], ["module", "in", modules]]],

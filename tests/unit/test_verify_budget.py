@@ -282,3 +282,61 @@ def test_the_no_signal_limit_is_an_option_with_an_environment_default():
         VerifyOptions(candidate_hard_timeout_s=0)
     with pytest.raises(VerifyOptionsError):
         VerifyOptions(sink_signal="not callable")
+
+
+# --------------------------------------------------------------------------------------------
+# a follow-up of the alternative lane
+# --------------------------------------------------------------------------------------------
+
+class AnsweredAdvisor:
+    """One suggestion per question; keeps every request it was asked."""
+
+    def __init__(self) -> None:
+        self.requests: List = []
+
+    def lane_enabled(self, lane):
+        return lane == "alternative"
+
+    def advise(self, request):
+        self.requests.append(request)
+        return AIAdvice(hints=[AIPlanHint(lane=request.lane, why="round %d" % len(self.requests))])
+
+
+def answered(eng: VerificationEngine, clock: FakeClock, seconds: float, answer: str) -> None:
+    """Each plan takes ``seconds``; the app answers each with ``answer`` and no plan reaches the sink."""
+    def run_plan(verifier, plan, running, factory, raw=False, app=None):
+        clock.now += seconds
+        attempt = AttemptRecord(strategy="ai" if plan.shape.get("ai_lane") else "native", status=200,
+                                request=plan.request.query["host"][0], answer=answer)
+        return attempt, None, SimpleNamespace(effect_observed=False), []
+    eng._run_plan = run_plan
+
+
+SESSION_NOT_FOUND = '{"jsonrpc": "2.0", "id": 1, "result": {"status": "error", "message": "Session not found"}}'
+
+
+def test_the_alternative_lane_is_asked_once_more_with_what_the_app_answered_to_its_shapes(tmp_path, clock):
+    """The form of an online run: the lane's shapes named a session the attacker did not own, and the app answered
+    each "Session not found" (HTTP 200, JSON-RPC) at once.  The lane is asked once more, shown its own suggestions
+    and which attempt sent which, and the follow-up's shapes are tried; the verdict stays not-reproduced."""
+    advisor = AnsweredAdvisor()
+    eng = VerificationEngine(tmp_path, VerifyOptions(max_attempts=1, exploit_ai=advisor))
+    answered(eng, clock, 10.0, SESSION_NOT_FOUND)
+    result = verify_one(eng, PlannedVerifier(1), tmp_path, EventLog())
+    first, second = advisor.requests
+    assert not first.follow_up and second.follow_up and [h.why for h in second.previous] == ["round 1"]
+    assert [(a.request, a.suggestion, a.answer) for a in second.attempts] == [
+        ("v1-0", None, SESSION_NOT_FOUND), ("v2-0", 0, SESSION_NOT_FOUND)]
+    assert [a.request for a in result.attempts] == ["v1-0", "v2-0", "v3-0"] and result.attempts[-1].suggestion == 1
+    assert [lane.get("round") for lane in result.ai["lanes"]] == [None, 2]
+    assert result.outcome == "not-reproduced"
+
+
+def test_no_follow_up_is_asked_near_the_limit_of_a_finding_with_no_sink_signal(tmp_path, clock):
+    """Past the lane's round, 50 s are left before the 180 s no-signal limit: too little for a follow-up (60 s), and
+    asking none records no budget cut, so the verdict stays not-reproduced."""
+    advisor = AnsweredAdvisor()
+    eng = VerificationEngine(tmp_path, VerifyOptions(max_attempts=1, exploit_ai=advisor))
+    answered(eng, clock, 65.0, SESSION_NOT_FOUND)
+    result = verify_one(eng, PlannedVerifier(1), tmp_path, EventLog())
+    assert len(advisor.requests) == 1 and result.outcome == "not-reproduced"

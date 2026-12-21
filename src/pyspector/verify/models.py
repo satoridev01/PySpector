@@ -488,6 +488,7 @@ class AttemptRecord:
     body_excerpt: str = ""                # first characters of an error response (4xx/5xx), why it was refused
     answer: str = ""                      # first characters of any response (a refusal answered with 200, as a
                                           # JSON-RPC route gives it), what the AI lanes are told the app said
+    suggestion: Optional[int] = None      # the AI suggestion whose shape it sent (its index in the lanes' list)
     stdout: str = ""                      # bounded HTTP transcript of this request (winning attempt -> PoC)
     stderr: str = ""                      # transport error when no response was received
     exit_code: Optional[int] = None        # curl-compatible: an HTTP response is 0, transport failure is nonzero
@@ -504,6 +505,10 @@ class AttemptRecord:
             value = getattr(self, key)
             if value:
                 out[key] = value
+        if self.answer and self.answer != self.body_excerpt:
+            out["answer"] = self.answer           # what the app said (a refusal answered with 200)
+        if self.suggestion is not None:
+            out["suggestion"] = self.suggestion
         return out
 
     @classmethod
@@ -521,6 +526,8 @@ class AttemptRecord:
             carries_canary=bool(data.get("carries_canary", False)),
             detail=str(data.get("detail") or ""),
             body_excerpt=str(data.get("body_excerpt") or ""),
+            answer=str(data.get("answer") or ""),
+            suggestion=(int(data["suggestion"]) if data.get("suggestion") is not None else None),
             stdout=str(data.get("stdout") or ""),
             stderr=str(data.get("stderr") or ""),
             exit_code=(int(data["exit_code"]) if data.get("exit_code") is not None else None),

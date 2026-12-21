@@ -780,7 +780,10 @@ to stderr and keeps stdout a clean report).
 
 **AI lanes** (opt-in for `scan`). `--ai-exploit` asks a model for one bounded alternative attack when the recipe and
 native plans did not prove a finding, and for one rescue attempt when the attack reached the sink but its effect was
-not seen. `--ai-fix` asks for fix candidates when no deterministic fix is proven. They need the `claude` command;
+not seen. When the application answered each of the alternative's shapes without reaching the sink (a refusal, a
+record that was not found), that lane is asked once more, shown its suggestions and what the application answered to
+each, if at least 60 seconds are left before the limit of a finding with no sink signal; a budget that stops those
+extra tries changes no verdict. `--ai-fix` asks for fix candidates when no deterministic fix is proven. They need the `claude` command;
 `--ai-model` (default `claude-sonnet-5-5`) and `--ai-rescue-model` (default `claude-opus-5-5`) choose the models. The
 lanes use your Claude login; to use any Anthropic-compatible endpoint instead, set `LLM_API_KEY` and `LLM_BASE_URL` in
 the environment, never on the command line. Whatever a model proposes goes through the same proof. When a handler
@@ -794,13 +797,15 @@ report; a record the application lets only its owner create (a record rule refus
 attacker itself, after its sign-in. Odoo is the framework that supports it: only groups and models of the install's
 own addons (outside the official image), never a group that makes the attacker an administrator (`base.group_system`,
 `base.group_erp_manager`, checked after granting); the model sees the install's groups and models with their stored
-fields, read from the running registry, and what each failed attempt was answered.
+fields, read from the running registry once per server, and what each failed attempt was answered.
 
 **ReDoS beyond nested repeats.** A pattern with nested repeats, alternations in a repeat or adjacent unbounded repeats
 is calibrated against strings of at most 2,000 characters, which fit a query string. A single unbounded repeat that a
 scanning method (`search`, `sub`, `findall`, ...) retries from every position, such as `re.sub(r'<[^>]+>', '', text)`
 on a long run of `<`, costs quadratic time: when the route carries a request body, it is calibrated against strings of
-up to 200,000 characters, sent in the body. The reproduction writes such a run as `"$(repeat '<' 94000)"` and defines
+up to 200,000 characters, sent in the body. A pattern is measured once per process, and every plan built for it (the
+native ones, each AI suggestion's) reuses that measurement with its own canary. The reproduction writes such a run as
+`"$(repeat '<' 94000)"` and defines
 `repeat` (POSIX `sh` and `awk`) first, so the command stays short and still sends the exact body.
 
 #### Time budgets

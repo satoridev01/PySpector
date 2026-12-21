@@ -190,3 +190,23 @@ def test_a_repeat_a_scanning_method_retries_from_every_position_is_calibrated_lo
 
     assert VERIFIER.static_refusal(finding("text = "), tmp_path) is None
     assert VERIFIER.static_refusal(finding("plain = "), tmp_path).startswith("the pattern cannot backtrack")
+
+
+def test_a_pattern_is_calibrated_once_and_each_plan_gets_its_own_canary():
+    """The form of an online run: a finding's native plans and each AI suggestion's were built for the same pattern,
+    and each build measured it again (about 30 s each)."""
+    from pyspector.verify.families import _redos, redos
+
+    measured = []
+
+    def measure(pattern, flags, method, *, target_s, tail):
+        measured.append(tail)
+        return _redos.Attack(payload="<" * 9 + "!" + tail, control="!" * 10 + tail, seconds=2.0,
+                             control_seconds=0.01, growth=4.0, prefix="", pump="<", suffix="!", repeats=9, tail=tail)
+
+    first = redos._calibrated(measure, r"<[^>]+>", 0, "sub", "pys" + "a" * 16)
+    again = redos._calibrated(measure, r"<[^>]+>", 0, "sub", "pys" + "b" * 16)
+    assert measured == ["pys" + "a" * 16] and again is first
+    assert again.payload_with("pys" + "b" * 16) == "<" * 9 + "!" + "pys" + "b" * 16
+    redos._calibrated(measure, r"<[^>]*>", 0, "sub", "pys" + "c" * 16)
+    assert len(measured) == 2

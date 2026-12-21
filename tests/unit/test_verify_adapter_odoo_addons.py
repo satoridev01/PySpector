@@ -1097,3 +1097,16 @@ def test_a_standalone_command_defines_repeat_itself():
     assert len(command) < 600 and command.startswith("repeat() {")
     [args] = _sent_by(command)
     assert args[args.index("--data-raw") + 1] == json.dumps(control.json, separators=(",", ":"))
+
+
+def test_the_installs_context_is_read_once_per_server(tmp_path, monkeypatch):
+    """The form of an online run: each finding read the install's groups and models again, some fifty calls (23 s)."""
+    from types import SimpleNamespace
+
+    app, route = granted_app(tmp_path)
+    reads = []
+    monkeypatch.setattr(ADAPTER, "_read_ai_context", lambda running, modules: reads.append(modules) or {"odoo": {}})
+    running, other = SimpleNamespace(), SimpleNamespace()
+    assert ADAPTER.ai_context(app, route, running) == ADAPTER.ai_context(app, route, running) == {"odoo": {}}
+    ADAPTER.ai_context(app, route, other)
+    assert len(reads) == 2

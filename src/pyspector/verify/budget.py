@@ -91,6 +91,12 @@ class ExploitClock:
         """Whether the limit of a finding with no sink signal has passed: no further plan, no further AI lane."""
         return self.signal_at is None and self.hard_s is not None and self._now() > self.started + self.hard_s
 
+    def unsignaled_left(self) -> Optional[float]:
+        """Seconds left before the limit of a finding with no sink signal; ``None`` after a signal, or with no limit."""
+        if self.signal_at is not None or self.hard_s is None:
+            return None
+        return self.started + self.hard_s - self._now()
+
     def refusal(self) -> Optional[Tuple[str, float]]:
         """``(budget, seconds)`` of the budget that refuses the next plan now; ``None`` when it may be tried."""
         if self.unsignaled_spent():

@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import ast
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from collections import OrderedDict
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pyspector._ast_encode import parse_source
 from pyspector.findings.model import FindingDescriptor
@@ -55,6 +56,26 @@ REQUEST_TIMEOUT_S = 15.0
 #: the request variants that carry a value in the body, where an attack string of a quadratic scan fits
 #: (``_redos.BODY_MAX_LENGTH``); a query string or a path keeps to ``_redos.MAX_LENGTH``
 BODY_VARIANTS = ("json", "form", "body", "multipart")
+#: calibrations measured in this process: a finding's native plans and each AI suggestion's are built for the same
+#: pattern, and each measuring took about 30 s on the online run; one serves them all, each plan with its own canary
+#: as the tail (of the same length, part of what was timed)
+_CALIBRATIONS: "OrderedDict[Tuple[Any, ...], Optional[_redos.Attack]]" = OrderedDict()
+_CALIBRATIONS_MAX = 64
+
+
+def _calibrated(measure: Callable[..., Optional["_redos.Attack"]], pattern: str, flags: int, method: str,
+                token: str) -> Optional["_redos.Attack"]:
+    """``measure(pattern, flags, method, target_s=TARGET_S, tail=token)``, measured once per pattern in this process
+    (its tail is the first plan's canary: :meth:`_redos.Attack.payload_with` puts another)."""
+    key = (measure, pattern, flags, method, TARGET_S, len(token))
+    if key in _CALIBRATIONS:
+        _CALIBRATIONS.move_to_end(key)
+        return _CALIBRATIONS[key]
+    attack = measure(pattern, flags, method, target_s=TARGET_S, tail=token)
+    _CALIBRATIONS[key] = attack
+    while len(_CALIBRATIONS) > _CALIBRATIONS_MAX:
+        _CALIBRATIONS.popitem(last=False)
+    return attack
 
 #: the subject's position for module functions (``re.sub(pattern, repl, string)``)
 _SUBJECT_INDEX = {"sub": 2, "subn": 2}
@@ -199,7 +220,7 @@ class RedosVerifier(FamilyVerifier):
         pattern, flags, method = resolved
         factory = ctx.canary_factory
         token = factory.token("redos").token
-        attack = _redos.calibrate(pattern, flags, method, target_s=TARGET_S, tail=token)
+        attack = _calibrated(_redos.calibrate, pattern, flags, method, token)
         quadratic = False
         if attack is None and _redos.scans_quadratically(pattern, flags, method) \
                 and not any(v in BODY_VARIANTS for v in ctx.variants()):
@@ -209,7 +230,7 @@ class RedosVerifier(FamilyVerifier):
         if attack is None and _redos.scans_quadratically(pattern, flags, method):
             # a single unbounded repeat retried from every position: quadratic, so the attack string is long and
             # only a request body carries it
-            attack = _redos.calibrate_quadratic(pattern, flags, method, target_s=TARGET_S, tail=token)
+            attack = _calibrated(_redos.calibrate_quadratic, pattern, flags, method, token)
             quadratic = attack is not None
             if attack is None:
                 ctx.notes.append("no input of at most %d characters makes %r take %.0f s on the host"

@@ -1204,9 +1204,11 @@ class VerificationEngine:
                 native_ctx.notes.append("exploit time budget exhausted (%s, %gs)" % (name, seconds))
 
         def run(plans: Sequence[ExploitPlan], lap: str, budget_s: float, plan_budget: StrategyBudget,
-                from_start: bool = False) -> bool:
+                from_start: bool = False, optional: bool = False) -> bool:
             """Try ``plans`` in order (a plan already tried is skipped) within the ``lap`` time budget of the
-            finding's clock, ``budget_s`` from its start or from now; True once a complete proof is found."""
+            finding's clock, ``budget_s`` from its start or from now; True once a complete proof is found.
+            ``optional`` plans (an AI lane's follow-up) are extra tries: a budget that stops them is no cut, and the
+            verdict stands on the plans that ran."""
             nonlocal complete, partial
             clock.begin(lap, budget_s, from_start=from_start)
             for index, plan in enumerate(plans):
@@ -1215,8 +1217,9 @@ class VerificationEngine:
                     continue
                 refused = clock.refusal()
                 if refused is not None:
-                    untried = sum(1 for p in plans[index:] if not (p.plan_id and p.plan_id in tried))
-                    cut(refused[0], refused[1], untried)
+                    if not optional:
+                        untried = sum(1 for p in plans[index:] if not (p.plan_id and p.plan_id in tried))
+                        cut(refused[0], refused[1], untried)
                     return False
                 tried.add(plan.plan_id)
                 if not plan_budget.consume():
@@ -1224,6 +1227,8 @@ class VerificationEngine:
                 with events.phase("verify.attempt", finding=descriptor.finding_id, strategy=strategy_name(plan)):
                     attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory,
                                                                              app=app)
+                if plan.shape.get("ai_suggestion"):
+                    attempt.suggestion = int(plan.shape["ai_suggestion"])   # the AI suggestion it sent
                 attempts.append(attempt)
                 signal = clock.observe(attempt)
                 if signal:
@@ -1261,7 +1266,7 @@ class VerificationEngine:
         if complete is None and self.options.exploit_ai is not None:
             ai_info = self._ai_lanes(descriptor, verifier, app, route, adapter, running, instrumented, factory,
                                      sink, attempts, native_ctx.notes, run, lambda: partial is not None,
-                                     lambda: complete is not None, lanes_spent)
+                                     lambda: complete is not None, lanes_spent, clock.unsignaled_left)
 
         timing = {"exploit_s": clock.elapsed()}
         if complete is not None:
@@ -1317,12 +1322,13 @@ class VerificationEngine:
                   route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
                   instrumented: InstrumentResult, factory: CanaryFactory, sink: Any,
                   attempts: List[AttemptRecord], notes: List[str], run: Any,
-                  has_partial: Any, has_complete: Any, spent: Any = None) -> Dict[str, Any]:
-        """Ask the alternative lane, then (only after positive evidence) the rescue lane; every shape a
-        lane suggests is validated, turned into a request recipe and planned/proved by the family
-        verifier exactly like a native plan, within the lane's own time budget.  ``spent()`` is true once the
-        finding may ask no further lane (past its limit with no sink signal).  Returns the ``ai`` record of the
-        result."""
+                  has_partial: Any, has_complete: Any, spent: Any = None, left: Any = None) -> Dict[str, Any]:
+        """Ask the alternative lane (once more when the app answered each of its shapes without reaching the sink,
+        :meth:`_follows_up`), then (only after positive evidence) the rescue lane; every shape a lane suggests is
+        validated, turned into a request recipe and planned/proved by the family verifier exactly like a native plan,
+        within the lane's own time budget.  ``spent()`` is true once the finding may ask no further lane (past its
+        limit with no sink signal); ``left()`` is the time left before that limit.  Returns the ``ai`` record of
+        the result."""
         from pyspector.verify import ai_exploit
 
         advisor = self.options.exploit_ai
@@ -1348,74 +1354,113 @@ class VerificationEngine:
                 break
             if spent is not None and spent():
                 break
-            lane_started = time.monotonic()
-            record: Dict[str, Any] = {"lane": lane, "hints": 0, "plans": 0, "attempts": 0}
-            request = ai_exploit.ExploitAIRequest(
-                lane=lane, descriptor=descriptor, app=app, route=route, attempts=list(attempts),
-                notes=list(notes), project_root=self.project_root, positive_evidence=evidence,
-                previous=list(previous), context=context)
-            with self.events.phase("verify.ai", finding=descriptor.finding_id, lane=lane) as extra:
-                try:
-                    advice = advisor.advise(request)
-                except Exception as exc:  # noqa: BLE001 - a lane failure keeps the deterministic result
-                    advice = ai_exploit.AIAdvice(notes=["ai-%s: %s: %s" % (lane, type(exc).__name__, exc)])
-                extra["hints"] = len(advice.hints)
-            record.update({"model": advice.model, "hints": len(advice.hints), "notes": list(advice.notes[:12]),
-                           "suggestions": [h.to_dict() for h in advice.hints]})
-            if advice.cost_usd is not None:
-                record["cost_usd"] = advice.cost_usd
-            previous.extend(advice.hints)
-            plans: List[ExploitPlan] = []
-            for hint in advice.hints:
-                self._check_cancelled()
-                recipe = ai_exploit.recipe_for(hint, descriptor, app, route, adapter, self.project_root)
-                record["notes"].extend(n for n in recipe.notes if " skipped: " in n)
-                applied: Optional[Dict[str, Any]] = None
-                if hint.preconditions:
-                    # what the attacker needs before the request (a group of the install, a record of its own): set
-                    # up by the adapter as the app's administrator, then sent again before every attempt and replay
-                    from pyspector.verify.adapters.base import PreconditionRefused
-
-                    try:
-                        applied = adapter.apply_preconditions(app, recipe.route or route, running, hint.preconditions)
-                    except PreconditionRefused as exc:
-                        record["notes"].append("ai-%s: preconditions refused: %s" % (lane, exc))
-                        continue
-                    except Exception as exc:  # noqa: BLE001
-                        record["notes"].append("ai-%s: preconditions failed: %s: %s" % (lane, type(exc).__name__, exc))
-                        continue
-                    recipe.siblings.update(applied.get("siblings") or {})
-                    recipe.setup.extend(RequestSpec.from_dict(s) for s in applied.get("setup") or [])
-                    record.setdefault("preconditions", []).append(applied.get("summary", ""))
-                hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
-                                  canary_factory=factory, canary_dir=running.canary_dir,
-                                  oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
-                                  recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root,
-                                  system_files=isolated_container(running))
-                try:
-                    built = verifier.build_plans(hctx)
-                except Exception as exc:  # noqa: BLE001
-                    record["notes"].append("ai-%s: build_plans raised %s" % (lane, type(exc).__name__))
-                    continue
-                for plan in built:
-                    plan.shape["ai_lane"] = lane
-                    if applied is not None:
-                        plan.shape["preconditions"] = applied.get("summary", "")
-                plans.extend(built)
-            plans = assign_plan_ids(plans)
-            record["plans"] = len(plans)
-            if plans:
-                add_canaries(instrumented.probe_dir, factory.issued)
-                running.push_canaries(factory.issued)
-                before = len(attempts)
-                won = run(plans, "ai-" + lane, self.options.ai_attempt_timeout_s,
-                          StrategyBudget(max(self.options.max_attempts, 1)))
-                record["attempts"] = len(attempts) - before
-                if won:
-                    info["winning_lane"] = lane
-            record["duration_s"] = round(time.monotonic() - lane_started, 3)
-            info["lanes"].append(record)
+            last: Optional[Dict[str, Any]] = None
+            for round_index in range(1 + (ai_exploit.FOLLOW_UPS if lane == ai_exploit.LANE_ALTERNATIVE else 0)):
+                if last is not None and not self._follows_up(last, attempts, has_partial, has_complete, left):
+                    break
+                last = self._ask_lane(lane, round_index, descriptor, verifier, app, route, adapter, running,
+                                      instrumented, factory, sink, attempts, notes, run, has_partial, advisor, info,
+                                      previous, context)
         return info if info["lanes"] else {}
+
+    @staticmethod
+    def _follows_up(last: Dict[str, Any], attempts: List[AttemptRecord], has_partial: Any, has_complete: Any,
+                    left: Any) -> bool:
+        """Whether an AI lane is asked once more, shown what the app answered to each shape of its round (``last``):
+        every shape was sent (none left untried) and none reached the sink - the app refused it, or found no record it
+        named - with no positive evidence (the rescue lane's case) and at least ``FOLLOW_UP_MIN_S`` left before the
+        limit of a finding with no sink signal."""
+        from pyspector.verify import ai_exploit
+
+        count = int(last.get("attempts") or 0)
+        sent = attempts[len(attempts) - count:] if count else []
+        remaining = left() if left is not None else None
+        return (bool(sent) and count >= int(last.get("plans") or 0) and not any(a.sink_observed for a in sent)
+                and not has_complete() and not ai_exploit.positive_evidence(attempts, has_partial())
+                and (remaining is None or remaining >= ai_exploit.FOLLOW_UP_MIN_S))
+
+    def _ask_lane(self, lane: str, round_index: int, descriptor: FindingDescriptor, verifier: FamilyVerifier,
+                  app: "AppModel", route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
+                  instrumented: InstrumentResult, factory: CanaryFactory, sink: Any, attempts: List[AttemptRecord],
+                  notes: List[str], run: Any, has_partial: Any, advisor: Any, info: Dict[str, Any],
+                  previous: List[Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        """One round of an AI lane: ask, set up each suggestion's preconditions, then plan and run its shapes within
+        the lane's budget (a follow-up's as optional tries); returns the round's record, also added to ``info``."""
+        from pyspector.verify import ai_exploit
+
+        evidence = ai_exploit.positive_evidence(attempts, has_partial())
+        lane_started = time.monotonic()
+        record: Dict[str, Any] = {"lane": lane, "hints": 0, "plans": 0, "attempts": 0}
+        if round_index:
+            record["round"] = round_index + 1
+        request = ai_exploit.ExploitAIRequest(
+            lane=lane, descriptor=descriptor, app=app, route=route, attempts=list(attempts),
+            notes=list(notes), project_root=self.project_root, positive_evidence=evidence,
+            previous=list(previous), context=context, follow_up=bool(round_index))
+        with self.events.phase("verify.ai", finding=descriptor.finding_id, lane=lane) as extra:
+            try:
+                advice = advisor.advise(request)
+            except Exception as exc:  # noqa: BLE001 - a lane failure keeps the deterministic result
+                advice = ai_exploit.AIAdvice(notes=["ai-%s: %s: %s" % (lane, type(exc).__name__, exc)])
+            extra["hints"] = len(advice.hints)
+        record.update({"model": advice.model, "hints": len(advice.hints), "notes": list(advice.notes[:12]),
+                       "suggestions": [h.to_dict() for h in advice.hints]})
+        if advice.cost_usd is not None:
+            record["cost_usd"] = advice.cost_usd
+        first = len(previous)
+        previous.extend(advice.hints)
+        plans: List[ExploitPlan] = []
+        for number, hint in enumerate(advice.hints, start=first):
+            self._check_cancelled()
+            recipe = ai_exploit.recipe_for(hint, descriptor, app, route, adapter, self.project_root)
+            record["notes"].extend(n for n in recipe.notes if " skipped: " in n)
+            applied: Optional[Dict[str, Any]] = None
+            if hint.preconditions:
+                # what the attacker needs before the request (a group of the install, a record of its own): set
+                # up by the adapter as the app's administrator, then sent again before every attempt and replay
+                from pyspector.verify.adapters.base import PreconditionRefused
+
+                try:
+                    applied = adapter.apply_preconditions(app, recipe.route or route, running, hint.preconditions)
+                except PreconditionRefused as exc:
+                    record["notes"].append("ai-%s: preconditions refused: %s" % (lane, exc))
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    record["notes"].append("ai-%s: preconditions failed: %s: %s" % (lane, type(exc).__name__, exc))
+                    continue
+                recipe.siblings.update(applied.get("siblings") or {})
+                recipe.setup.extend(RequestSpec.from_dict(s) for s in applied.get("setup") or [])
+                record.setdefault("preconditions", []).append(applied.get("summary", ""))
+            hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
+                              canary_factory=factory, canary_dir=running.canary_dir,
+                              oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
+                              recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root,
+                              system_files=isolated_container(running))
+            try:
+                built = verifier.build_plans(hctx)
+            except Exception as exc:  # noqa: BLE001
+                record["notes"].append("ai-%s: build_plans raised %s" % (lane, type(exc).__name__))
+                continue
+            for plan in built:
+                plan.shape["ai_lane"] = lane
+                plan.shape["ai_suggestion"] = str(number)   # which suggestion an attempt sent, for a follow-up
+                if applied is not None:
+                    plan.shape["preconditions"] = applied.get("summary", "")
+            plans.extend(built)
+        plans = assign_plan_ids(plans)
+        record["plans"] = len(plans)
+        if plans:
+            add_canaries(instrumented.probe_dir, factory.issued)
+            running.push_canaries(factory.issued)
+            before = len(attempts)
+            won = run(plans, "ai-" + lane, self.options.ai_attempt_timeout_s,
+                      StrategyBudget(max(self.options.max_attempts, 1)), optional=bool(round_index))
+            record["attempts"] = len(attempts) - before
+            if won:
+                info["winning_lane"] = lane
+        record["duration_s"] = round(time.monotonic() - lane_started, 3)
+        info["lanes"].append(record)
+        return record
 
     # ------------------------------------------------------------------------------------
     # one plan: exploit request + controls
