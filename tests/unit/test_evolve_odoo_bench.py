@@ -77,6 +77,42 @@ def test_import_requires_finished_run_and_matching_artifact(tmp_path):
     assert not (bench / SB.MANIFEST_NAME).exists()
 
 
+def test_import_skips_finished_app_with_no_reportable_findings(tmp_path):
+    state, bench = tmp_path / "state", tmp_path / "bench"
+    SB.write_private(state / "state.json", {"status": "finished"})
+    _app(state, "empty", "20.0", "apps-author:seller-1", "publish_unfixed")
+    _app(state, "with_finding", "19.0", "apps-author:seller-2", "publish_fixed")
+    empty_dir = state / "runs" / "empty20.0"
+    result_path = empty_dir / "result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result.update(findings=0, result_path=None)
+    SB.write_private(result_path, result)
+    (empty_dir / "report.json").unlink()
+
+    outcome = odoo_bench.import_run(state, bench)
+    assert outcome == {"imported": 1, "existing": 0, "skipped": 2, "artifacts": 1}
+    (case,) = SB.load_manifest(bench / SB.MANIFEST_NAME)["cases"]
+    assert case["technical_name"] == "with_finding"
+
+
+@pytest.mark.parametrize("claimed_findings", [1, None])
+def test_import_rejects_missing_report_when_result_does_not_prove_empty(tmp_path, claimed_findings):
+    state, bench = tmp_path / "state", tmp_path / "bench"
+    SB.write_private(state / "state.json", {"status": "finished"})
+    _app(state, "sample", "20.0", "apps-author:seller-1", "publish_unfixed")
+    repo_dir = state / "runs" / "sample20.0"
+    result_path = repo_dir / "result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    if claimed_findings is not None:
+        result["findings"] = claimed_findings
+    SB.write_private(result_path, result)
+    (repo_dir / "report.json").unlink()
+
+    with pytest.raises(ValueError, match="cannot import marketplace result"):
+        odoo_bench.import_run(state, bench)
+    assert not (bench / SB.MANIFEST_NAME).exists()
+
+
 def test_real_attempt_refutation_is_a_negative_only_when_sink_was_reached_without_a_cut(tmp_path):
     state, bench = tmp_path / "state", tmp_path / "bench"
     SB.write_private(state / "state.json", {"status": "finished"})

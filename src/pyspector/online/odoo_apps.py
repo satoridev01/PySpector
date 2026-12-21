@@ -254,6 +254,16 @@ def _manifest(path: Path) -> dict:
     return data
 
 
+def _publisher_key(value: object) -> str:
+    """Keep a stable private seller key without storing the published name."""
+    if not isinstance(value, str):
+        return ""
+    name = " ".join(html.unescape(value).casefold().split())
+    if not name or len(name) > 256:
+        return ""
+    return "apps-author:" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+
+
 def _source_root(unpacked: Path, listing: AppsListing) -> Path:
     manifests = [p for p in unpacked.rglob("__manifest__.py") if p.parent.name == listing.technical_name
                  and (p.parent / "__init__.py").is_file()]
@@ -313,8 +323,7 @@ def acquire(listing: AppsListing, cache_root: Path, *, archive_dir: Optional[Pat
     # The store presently exposes author names rather than stable numeric seller IDs.
     # Hash the publisher name for a private, cross-release independence key; an
     # unknown publisher stays unknown rather than counting each release independently.
-    publisher_id = ("apps-author:" + hashlib.sha256(parser.publisher.casefold().encode("utf-8")).hexdigest()[:24]
-                    if parser.publisher else "")
+    publisher_id = _publisher_key(parser.publisher)
     listing_record = cache_root / "listings" / listing.series / listing.technical_name / (digest + ".json")
     listing_record.parent.mkdir(parents=True, exist_ok=True)
     listing_record.write_text(json.dumps({"publisher_id": publisher_id,
@@ -323,7 +332,18 @@ def acquire(listing: AppsListing, cache_root: Path, *, archive_dir: Optional[Pat
     # Fail before enqueueing if the archive does not in fact contain the named
     # module or its declared series conflicts with the listing.
     with tempfile.TemporaryDirectory(prefix="pyspector-apps-check-") as tmp:
-        materialize(listing, digest, cache_root, Path(tmp) / "scan")
+        scan = Path(tmp) / "scan"
+        materialize(listing, digest, cache_root, scan)
+        if not publisher_id:
+            # The store sometimes rejects a plain listing GET even when an operator
+            # has supplied its free ZIP.  Use only the target addon's literal author;
+            # a bundled dependency must never determine the seller holdout group.
+            publisher_id = _publisher_key(_manifest(scan / listing.technical_name /
+                                                    "__manifest__.py").get("author"))
+            if publisher_id:
+                listing_record.write_text(json.dumps({"publisher_id": publisher_id,
+                                                      "contact_emails": sorted(set(parser.contact_emails))},
+                                                     sort_keys=True) + "\n", encoding="utf-8")
     return AppsArtifact(listing, digest, target, max(1, (len(data) + 1023) // 1024), publisher_id)
 
 

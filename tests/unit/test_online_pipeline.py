@@ -1060,6 +1060,20 @@ def test_a_tools_readme_is_not_deliberately_vulnerable(tmp_path):
     assert intentionally_vulnerable(tmp_path, "example/code-review-tool") is None
 
 
+def test_a_readme_about_an_unauthenticated_companion_does_not_mark_the_addon_deliberate(tmp_path):
+    from pyspector.online.pipeline import deliberate_code, intentionally_vulnerable
+
+    addon = tmp_path / "addon"
+    controller = addon / "controllers" / "server.py"
+    controller.parent.mkdir(parents=True)
+    controller.write_text("def handle():\n    pass\n", encoding="utf-8")
+    (addon / "README.md").write_text(
+        "The separate bridge adds no authentication of its own.\n", encoding="utf-8")
+
+    assert intentionally_vulnerable(addon, "marketplace/addon") is None
+    assert deliberate_code(SimpleNamespace(file_path="addon/controllers/server.py", entry=None), tmp_path) is None
+
+
 @pytest.mark.parametrize("path,route,deliberate", [
     ("benchmarks/repos/vuln_py/app/main.py", "/cmd/popen", True),           # the tool's own vulnerable benchmark
     ("comments-service/app/routes_vuln.py", "/vuln/ping", True),

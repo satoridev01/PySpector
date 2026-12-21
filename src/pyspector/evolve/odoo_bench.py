@@ -197,7 +197,15 @@ def import_run(state_dir: Path, bench_dir: Path, *, seed: str = SB.DEFAULT_SEED,
             result = SB.read_json(repo_dir / "result.json")
             if not isinstance(result, dict) or result.get("source_kind") != "odoo_apps" or result.get("outcome") != "done":
                 continue
-            report = SB.read_json(repo_dir / "report.json")
+            report_path = repo_dir / "report.json"
+            # A completed scan with no reportable findings has no evidence
+            # report.  The result records that explicitly; any other missing
+            # report must fail instead of silently losing benchmark cases.
+            if (not report_path.exists() and type(result.get("findings")) is int
+                    and result["findings"] == 0 and not result.get("result_path")):
+                summary["skipped"] += 1
+                continue
+            report = SB.read_json(report_path)
             issues = report.get("issues") if isinstance(report, dict) else None
             if not isinstance(issues, list):
                 summary["skipped"] += 1

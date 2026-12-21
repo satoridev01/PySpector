@@ -94,10 +94,49 @@ def test_authorized_zip_works_when_listing_network_is_unavailable(tmp_path):
         raise AppsSourceError("offline")
 
     item = acquire(parse_listing_url(URL), tmp_path / "cache", archive_dir=tmp_path / "supplied", fetch=offline)
-    assert item.publisher_id == ""
+    assert item.publisher_id.startswith("apps-author:")
     dest = tmp_path / "case"
     assert materialize_archive(item.archive, URL, dest) == item.sha256
     assert (dest / "example_addon" / "__manifest__.py").is_file()
+    scan = tmp_path / "scan"
+    materialize(item.listing, item.sha256, tmp_path / "cache", scan)
+    assert json.loads((scan / ".pyspector-odoo-source.json").read_text())["publisher_id"] == item.publisher_id
+
+
+def test_missing_listing_uses_only_target_addon_author(tmp_path):
+    files = {
+        "bundle/example_addon/__init__.py": b"",
+        "bundle/example_addon/__manifest__.py":
+            b"{'name': 'Target', 'version': '20.0.1', 'author': '  Example  Seller  '}",
+        "bundle/dependency_addon/__init__.py": b"",
+        "bundle/dependency_addon/__manifest__.py":
+            b"{'name': 'Dependency', 'version': '20.0.1', 'author': 'Another Seller'}",
+    }
+    supplied = tmp_path / "supplied" / "20.0"
+    supplied.mkdir(parents=True)
+    (supplied / "example_addon.zip").write_bytes(archive(files))
+
+    def offline(_url, _limit):
+        raise AppsSourceError("offline")
+
+    item = acquire(parse_listing_url(URL), tmp_path / "cache", archive_dir=supplied.parent, fetch=offline)
+    expected = hashlib.sha256("example seller".encode()).hexdigest()[:24]
+    assert item.publisher_id == "apps-author:" + expected
+
+
+def test_missing_listing_and_manifest_author_keeps_publisher_unknown(tmp_path):
+    supplied = tmp_path / "supplied" / "20.0"
+    supplied.mkdir(parents=True)
+    (supplied / "example_addon.zip").write_bytes(archive({
+        "example_addon/__init__.py": b"",
+        "example_addon/__manifest__.py": b"{'version': '20.0.1'}",
+    }))
+
+    def offline(_url, _limit):
+        raise AppsSourceError("offline")
+
+    item = acquire(parse_listing_url(URL), tmp_path / "cache", archive_dir=supplied.parent, fetch=offline)
+    assert item.publisher_id == ""
 
 
 @pytest.mark.parametrize("files, mode", [
