@@ -619,6 +619,15 @@ def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpe
 @_operator("mint-session-from-discovered-auth-endpoints",
            "register (when possible) and log in a sandbox-only user via discovered auth endpoints")
 def _mint_session(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    try:
+        own = [s for s in ctx.adapter.setup_requests(ctx.app, ctx.route, ctx.descriptor) or []
+               if _auth_role(s.path)[0] == "login"]
+    except Exception:  # noqa: BLE001 - an adapter that cannot say signs nobody in
+        own = []
+    if own:
+        # the adapter signs the attacker in itself (an Odoo route's user through /web/session/authenticate): a login
+        # guessed from route names (an online run took /x/sessions/list for one) would only add a stray request
+        raise OperatorRefused("the framework adapter signs the attacker in itself (%s)" % own[-1].path)
     login, register = discover_auth_endpoints(ctx.app)
     if login is None:
         raise OperatorRefused("no authentication endpoint is discoverable")

@@ -105,6 +105,7 @@ from pyspector.verify.recipes_runtime import (
     RequestRecipe,
     UnknownOperatorError,
     apply_hint,
+    set_input,
 )
 from pyspector.verify.adapters.environment import (
     apply_declared_environment,
@@ -126,8 +127,9 @@ from pyspector.verify.adapters._socketio import socket_refusal
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, postgres_objects_for_failure, services_for_failure
-from pyspector.verify.session import (Session, apply as apply_session, capture, csrf_token, host_refused,
-                                     is_auth_challenge, login_steps, missing_header, origin_refused, with_csrf)
+from pyspector.verify.session import (Session, apply as apply_session, capture, created_id, csrf_token,
+                                     host_refused, is_auth_challenge, login_steps, missing_header, origin_refused,
+                                     with_csrf)
 from pyspector.verify.start_remedies import project_module_missing, remedy, with_runtime_dirs
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -1659,6 +1661,11 @@ class VerificationEngine:
                     session.headers.update(_own_page(step, running).headers)
                     answer = running.request(apply_session(step, session))
                 session.merge(capture(answer))
+                if step.result_into:
+                    # the record this step created, as this run's database numbered it, names the exploit's input
+                    created = created_id(answer)
+                    if created is not None:
+                        session.inputs[step.result_into] = created
                 if trace is not None:
                     refused = _error_excerpt(answer, 120)
                     crashed = _app_exception(running) if answer.status >= 500 else ""
@@ -1683,6 +1690,11 @@ class VerificationEngine:
         for control in plan.controls:
             control.request = apply_session(control.request, session)
             _session_over_placeholders(control.request, session, tokens)
+        for name, value in session.inputs.items():
+            # the record a setup step created (a replay's database numbers it anew): the exploit and its controls name it
+            set_input(plan.request, name, value)
+            for control in plan.controls:
+                set_input(control.request, name, value)
         recorded = getattr(plan, "session", None) or {}
         carried = {"headers": set(recorded.get("headers") or []), "cookies": set(recorded.get("cookies") or [])}
         carried["headers"] |= {h for h in session.headers

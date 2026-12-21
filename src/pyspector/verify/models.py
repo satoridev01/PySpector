@@ -119,6 +119,10 @@ class RequestSpec:
     #: is the event argument at ``position`` among the handler's ``arity`` data arguments (``oracle/client.py`` sends it
     #: over Engine.IO long-polling)
     socketio: Optional[Dict[str, Any]] = None
+    #: a setup step that creates a record: the input of the exploit (and its controls) that names the record takes the
+    #: id this step's JSON-RPC answer returns, so a replay names the record it created (a fresh database numbers it
+    #: differently)
+    result_into: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -142,6 +146,7 @@ class RequestSpec:
             timeout_s=float(data.get("timeout_s", 10.0)),
             route=str(data.get("route") or ""),
             socketio=dict(data["socketio"]) if isinstance(data.get("socketio"), dict) else None,
+            result_into=str(data["result_into"]) if data.get("result_into") else None,
         )
 
     def socketio_packet(self) -> str:

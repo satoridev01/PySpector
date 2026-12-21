@@ -794,7 +794,10 @@ group of the install, an API-key record, a session it saves into), the model may
 record may hold the data the sink needs stored first (a history the handler merges the input into). The adapter sets
 them up as the application's administrator before the attack and states them in the plan, the reproduction and the
 report; a record the application lets only its owner create (a record rule refuses the administrator) is created by the
-attacker itself, after its sign-in. Odoo is the framework that supports it: only groups and models of the install's
+attacker itself, after its sign-in, and one the addon allows once per user that the attacker already has is reused.
+A request names a record a precondition created by the id the setup's own `create` answers, so a replay in a fresh
+sandbox (a fix proof's) and the reproduction script (`SESSION_ID=$(curl ... | sed ...)`) name the record they
+created. Odoo is the framework that supports it: only groups and models of the install's
 own addons (outside the official image), never a group that makes the attacker an administrator (`base.group_system`,
 `base.group_erp_manager`, checked after granting); the model sees the install's groups and models with their stored
 fields, read from the running registry once per server, and what each failed attempt was answered.

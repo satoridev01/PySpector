@@ -466,3 +466,40 @@ def test_form_logins_send_back_the_anti_csrf_token_of_the_form_page():
     session = VerificationEngine(Path("."))._run_setup([login], DjangoApp())
     assert session.cookies.get("sessionid") == "s3ss10n"
     assert sent[1].headers.get("X-CSRFToken") == "tok123456789abc" and sent[1].cookies.get("csrftoken") == "cookie123456"
+
+
+def test_a_replay_names_the_record_its_own_setup_created():
+    """The form of an online run: the attacker's chat session was created as record 2 in the verification sandbox (a
+    refused attempt had used number 1), and every fix proof replayed the exploit naming session 2, which the fresh
+    sandbox numbered 1: "Session not found", so "the original exploit did not reproduce on the vulnerable tree"."""
+    from pyspector.verify.adapters.odoo import call_kw, rpc
+    from pyspector.verify.engine import VerificationEngine
+    from pyspector.verify.models import ControlSpec, ExploitPlan, SinkTarget
+
+    class FreshDatabase:
+        def __init__(self):
+            self.sessions = []
+
+        def request(self, spec):
+            params = (spec.json or {}).get("params") or {}
+            if params.get("model") == "x.chat.session":
+                self.sessions.append(len(self.sessions) + 1)
+                return response(200, {"jsonrpc": "2.0", "id": 1, "result": self.sessions[-1]})
+            found = params.get("session_id") in self.sessions
+            return response(200, {"jsonrpc": "2.0", "id": 1, "result": {"status": "ok" if found else "error"}})
+
+    create = call_kw("x.chat.session", "create", [{"user_id": 5, "name": "New chat"}])
+    create.result_into = "session_id"
+    stored = ExploitPlan(
+        plan_id="p", finding_id="f", family="redos", verifier="redos", framework="odoo",
+        sink=SinkTarget(sink_id="s", file="x/models/session.py", line=264, call="re.sub"),
+        request=rpc("/x/sessions/save", {"session_id": 2, "messages": "x"}),
+        controls=[ControlSpec(name="negative", kind="negative",
+                              request=rpc("/x/sessions/save", {"session_id": 2, "messages": "y"}))],
+        setup=[create])
+    stored = ExploitPlan.from_dict(stored.to_dict())                # what the fix proof replays, in another sandbox
+    fresh, engine = FreshDatabase(), VerificationEngine(Path("."))
+    engine._drop_carried_session(stored)
+    engine._carry_session(stored, engine._run_setup(stored.setup, fresh))
+    assert stored.request.json["params"]["session_id"] == 1 == stored.controls[0].request.json["params"]["session_id"]
+    assert json.loads(fresh.request(stored.request).body)["result"] == {"status": "ok"}

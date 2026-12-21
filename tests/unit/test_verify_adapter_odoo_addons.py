@@ -910,8 +910,10 @@ class PreconditionOdoo:
 
     SYSTEM, CHAT, IMPLIES_ADMIN = 4, 31, 32
 
-    def __init__(self, owner_only: Tuple[str, ...] = ()) -> None:
+    def __init__(self, owner_only: Tuple[str, ...] = (), once_per_user: Tuple[str, ...] = ()) -> None:
         self.sessions: Dict[str, int] = {}
+        #: models whose create refuses a second record for the same user (an addon's own check, a UserError)
+        self.once_per_user = once_per_user
         self.groups: Dict[int, List[int]] = {7: [1], 2: [self.SYSTEM, 1]}   # the attacker, the administrator
         #: models whose record rule lets only the owner create a record (the administrator is refused)
         self.owner_only = owner_only
@@ -940,6 +942,10 @@ class PreconditionOdoo:
         if method == "create" and model in self.owner_only and uid != args[0].get("user_id"):
             return answer({"jsonrpc": "2.0", "id": 1, "error": {"data": {
                 "name": "odoo.exceptions.AccessError", "message": "Uh-oh! ... doesn't have 'create' access to"}}})
+        if method == "create" and model in self.once_per_user and any(
+                m == model and v.get("user_id") == args[0].get("user_id") for m, v in self.created):
+            return answer({"jsonrpc": "2.0", "id": 1, "error": {"data": {
+                "name": "odoo.exceptions.UserError", "message": "An MCP record already exists for this user"}}})
         if method == "create":
             self.creators.append(uid)
         return answer({"jsonrpc": "2.0", "id": 1, "result": self.call(model, method, args, kwargs)})
@@ -969,6 +975,10 @@ class PreconditionOdoo:
         if method == "create":
             self.created.append((model, args[0]))
             return [100 + len(self.created)]
+        if method == "search":
+            found = [101 + i for i, (m, v) in enumerate(self.created)
+                     if m == model and all(v.get(f) == value for f, _op, value in args[0])]
+            return sorted(found, reverse=True)[: kwargs.get("limit") or None]
         raise AssertionError((model, method))
 
 
@@ -1004,6 +1014,8 @@ def test_the_administrator_grants_the_installs_own_access_and_creates_the_attack
     assert applied["siblings"] == {"session_id": "102"}
     steps = applied["setup"]
     assert steps[0]["json"]["params"]["login"] == ADMIN_ACCOUNT[0]
+    # a replay's database numbers the session anew: the exploit names the one its own setup created
+    assert [s.get("result_into") for s in steps if "x.chat.session" in s["path"]] == ["session_id"]
     # the attacker's groups, then the administrator's own (it is no superuser: an addon's models may be restricted to
     # the addon's administrative group), then the records
     assert [s["json"]["params"].get("method") for s in steps[1:-1]] == ["write", "write", "create", "create"]
@@ -1050,11 +1062,17 @@ def test_a_record_only_its_owner_may_create_is_created_by_the_attacker_itself(tm
 
 
 def _sent_by(script: str) -> List[List[str]]:
-    """The arguments of every ``curl`` the reproduction ``script`` runs under ``sh`` (``curl`` stubbed)."""
+    """The arguments of every ``curl`` the reproduction ``script`` runs under ``sh`` (``curl`` stubbed: it answers
+    each call as Odoo answers a ``create`` of record 41)."""
     import subprocess
+    import tempfile
 
-    stub = "curl() { for a; do printf '%s\\0' \"$a\"; done; printf '\\1'; }\n"
-    out = subprocess.run(["sh", "-c", stub + script], capture_output=True, check=True).stdout.decode()
+    with tempfile.NamedTemporaryFile() as log:
+        stub = ("curl() { for a; do printf '%s\\0' \"$a\"; done >> \"$LOG\"; printf '\\1' >> \"$LOG\"; "
+                "printf '{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": 41}'; }\n")
+        subprocess.run(["sh", "-c", stub + script], capture_output=True, check=True, env={"LOG": log.name,
+                                                                                            "PATH": "/usr/bin:/bin"})
+        out = open(log.name, "rb").read().decode()
     return [call.split("\0")[:-1] for call in out.split("\1")[:-1]]
 
 
@@ -1079,11 +1097,15 @@ def test_a_reproduction_sends_the_attackers_own_records_with_its_session_and_wri
         setup=[RequestSpec.from_dict(s) for s in applied["setup"]], shape={"odoo_route_type": "jsonrpc"})
     [script] = ADAPTER.reproduction(app, plan, "http://app:8069")
     assert len(script) < 6000 and script.count("repeat() {") == 1
-    commands = [line for line in script.splitlines() if line.startswith("curl")]
-    session = next(c for c in commands if "x.chat.session" in c)
-    assert session.startswith("curl -sS -b user.jar ")
-    assert commands.index(session) > next(i for i, c in enumerate(commands) if "-c user.jar" in c)
+    lines = script.splitlines()
+    session = next(line for line in lines if "x.chat.session" in line)
+    # the attacker creates the session after its own sign-in, and the exploit names the id the database answered
+    assert session.startswith("SESSION_ID=$(curl -sS -b user.jar ") and session.endswith("| sed -nE "
+                                                                                       "'s/.*\"result\": *\\[?([0-9]+).*/\\1/p')")
+    assert lines.index(session) > next(i for i, line in enumerate(lines) if "-c user.jar" in line)
     sent = _sent_by(script)
+    for request in (exploit, control):
+        request.json["params"]["session_id"] = 41
     assert [args[args.index("--data-raw") + 1] for args in sent[-2:]] == [
         json.dumps(exploit.json, separators=(",", ":")), json.dumps(control.json, separators=(",", ":"))]
 
@@ -1110,3 +1132,38 @@ def test_the_installs_context_is_read_once_per_server(tmp_path, monkeypatch):
     assert ADAPTER.ai_context(app, route, running) == ADAPTER.ai_context(app, route, running) == {"odoo": {}}
     ADAPTER.ai_context(app, route, other)
     assert len(reads) == 2
+
+
+def test_no_session_is_minted_from_route_names_for_a_route_the_adapter_signs_the_attacker_into(tmp_path):
+    """The form of an online run: the model asked for a session minted from discovered auth endpoints, a route named
+    ``/x/sessions/list`` was taken for a login, and the reproduction sent it credentials; the adapter had signed the
+    attacker in through /web/session/authenticate already."""
+    from types import SimpleNamespace
+
+    from pyspector.verify.recipes_runtime import OPERATORS, OperatorContext, OperatorRefused, RequestRecipe
+
+    app, public = granted_app(tmp_path)
+    route = next(r for r in app.routes if r.path == "/example/read")            # auth='user', like the observed one
+    route.extras["odoo_attacker"] = {"login": "pyspector-attacker", "password": "p"}
+    descriptor = SimpleNamespace(finding_id="pys1-" + "e" * 16)
+    mint = OPERATORS["mint-session-from-discovered-auth-endpoints"]
+    with pytest.raises(OperatorRefused, match="signs the attacker in itself"):
+        mint(RequestRecipe(), OperatorContext(descriptor=descriptor, app=app, route=route, adapter=ADAPTER), {})
+    with pytest.raises(OperatorRefused, match="no authentication endpoint"):     # a public route: the adapter does not
+        mint(RequestRecipe(), OperatorContext(descriptor=descriptor, app=app, route=public, adapter=ADAPTER), {})
+
+
+
+def test_a_record_the_addon_allows_once_per_user_is_the_attackers_own_when_it_exists(tmp_path):
+    """The form of an online run: the lane's follow-up asked again for the attacker's API-key record, which its first
+    round had created, and the addon refused a second one ("An MCP record already exists for this user"), so the
+    preconditions failed.  The attacker's own record is used, and its creation stays a setup step for a replay."""
+    app, route = granted_app(tmp_path)
+    odoo = PreconditionOdoo(owner_only=("x.chat.session",), once_per_user=("x.mcp.user",))
+    ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    again = ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    assert [m for m, _ in odoo.created] == ["x.mcp.user", "x.chat.session", "x.chat.session"]
+    assert "the attacker already had x.mcp.user 101 (the addon allows one)" in again["summary"]
+    assert again["siblings"] == {"session_id": "103"}
+    assert [s["path"].rsplit("/", 2)[-2] for s in again["setup"] if s["path"].endswith("/create")] == [
+        "x.mcp.user", "x.chat.session"]

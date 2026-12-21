@@ -1079,6 +1079,8 @@ class OdooAdapter(FrameworkAdapter):
         ids: Dict[str, int] = {}
         made: List[str] = []            # what the administrator created for the attacker
         by_attacker: List[str] = []     # what only its owner may create, which the attacker created itself
+        reused: List[str] = []          # what the attacker had already, which the addon allows only once
+        created_by: Dict[str, RequestSpec] = {}
         attacker_client: Optional[_Client] = None
         if preconditions.get("records"):
             # the database's administrator is no superuser: an addon's own models may be restricted to the addon's
@@ -1102,21 +1104,35 @@ class OdooAdapter(FrameworkAdapter):
                 values[key] = value
             try:
                 created = admin.call(model, "create", [values], record=True)
-                by = made
+                by, creation = made, admin.sent[-1]
             except OdooRpcError as exc:
-                if "AccessError" not in exc.name:
-                    raise
-                # a record rule lets only its owner create it (a session the user saves into): the attacker creates
-                # it, as the application's own rules let any of its users
-                if attacker_client is None:
-                    attacker_client = _Client(running)
-                    attacker_client.login(str(attacker["login"]), str(attacker["password"]))
-                created = attacker_client.call(model, "create", [values], record=True)
-                by = by_attacker
+                if "AccessError" in exc.name:
+                    # a record rule lets only its owner create it (a session the user saves into): the attacker
+                    # creates it, as the application's own rules let any of its users
+                    if attacker_client is None:
+                        attacker_client = _Client(running)
+                        attacker_client.login(str(attacker["login"]), str(attacker["password"]))
+                    created = attacker_client.call(model, "create", [values], record=True)
+                    by, creation = by_attacker, attacker_client.sent[-1]
+                else:
+                    # the addon refuses a second record of the kind for the attacker ("An MCP record already exists
+                    # for this user": an earlier hint created it in this sandbox): the attacker's own is used, and
+                    # the creation stays a setup step for a replay's fresh database
+                    owner = [[name, "=", uid] for name, value in record["values"].items()
+                             if value == ATTACKER_PLACEHOLDER]
+                    found = admin.call(model, "search", [owner], {"order": "id desc", "limit": 1}) if owner else []
+                    if not found:
+                        raise
+                    created, creation = found[0], call_kw(model, "create", [values])
+                    admin.sent.append(creation)
+                    by = reused
             rid = int(created[0] if isinstance(created, list) else created)
             ids[record["as"]] = rid
+            created_by[record["as"]] = creation
             by.append("%s %d" % (model, rid))
         siblings = {name: str(ids[alias]) for name, alias in (preconditions.get("siblings_from") or {}).items()}
+        for name, alias in (preconditions.get("siblings_from") or {}).items():
+            created_by[alias].result_into = name      # a replay names the record its own setup created
         setup = ([login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in admin.sent]
                  + [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()]
                  + [s.to_dict() for s in (attacker_client.sent if attacker_client is not None else [])])
@@ -1129,6 +1145,8 @@ class OdooAdapter(FrameworkAdapter):
         if by_attacker:
             parts.append("the attacker created %s itself (a record only its owner may create)"
                          % ", ".join(by_attacker))
+        if reused:
+            parts.append("the attacker already had %s (the addon allows one)" % ", ".join(reused))
         if siblings:
             parts.append("the request names %s" % ", ".join("%s=%s" % kv for kv in sorted(siblings.items())))
         return {"siblings": siblings, "setup": setup,
@@ -1749,11 +1767,19 @@ def _curl_any(base_url: str, spec: RequestSpec, jar: Optional[str]) -> str:
     return command.replace("curl ", "curl -b %s " % _shq(jar), 1) if jar else command
 
 
-def _setup_lines(base_url: str, prepared: Sequence[RequestSpec], setup: Sequence[RequestSpec]) -> List[str]:
+#: the id a JSON-RPC ``create`` answers (``"result": 7`` or ``[7]``), for ``sed -nE``
+_RESULT_ID_SED = r's/.*"result": *\[?([0-9]+).*/\1/p'
+
+
+def _setup_lines(base_url: str, prepared: Sequence[RequestSpec],
+                 setup: Sequence[RequestSpec]) -> Tuple[List[str], Dict[str, str]]:
     """The setup steps as ``curl``, each with the session of the sign-in before it: the database's administrator's
     in admin.jar, the attacker's in user.jar; what the sandbox prepared once is the administrator's, after its
-    sign-in.  A record only its owner may create follows the attacker's sign-in."""
+    sign-in.  A record only its owner may create follows the attacker's sign-in.  A step whose created record an
+    input of the exploit names (``result_into``) keeps the id it answers in a shell variable: ``(lines, {input:
+    variable})``."""
     lines: List[str] = []
+    variables: Dict[str, str] = {}
     jar = "admin.jar"
     pending = list(prepared)
     for spec in setup:
@@ -1765,8 +1791,32 @@ def _setup_lines(base_url: str, prepared: Sequence[RequestSpec], setup: Sequence
                 lines += [_curl(base_url, p, jar) for p in pending]
                 pending = []
             continue
+        if spec.result_into:
+            variable = re.sub(r"[^A-Za-z0-9]+", "_", spec.result_into).strip("_").upper() or "RECORD_ID"
+            variables[spec.result_into] = variable
+            lines.append("%s=$(%s | sed -nE %s)" % (variable, _curl(base_url, spec, jar), _shq(_RESULT_ID_SED)))
+            continue
         lines.append(_curl(base_url, spec, jar))
-    return [_curl(base_url, p, "admin.jar") for p in pending] + lines
+    return [_curl(base_url, p, "admin.jar") for p in pending] + lines, variables
+
+
+def _naming(spec: RequestSpec, variables: Dict[str, str], build: Any) -> str:
+    """``build(spec)`` (a ``curl`` command) with each input a setup step's record fills (``variables``) written as its
+    shell variable: ``"session_id":'"$SESSION_ID"'`` inside the quoted JSON."""
+    from pyspector.verify.recipes_runtime import set_input
+
+    if not variables:
+        return build(spec)
+    marked = RequestSpec.from_dict(spec.to_dict())
+    markers = {}
+    for name, variable in variables.items():
+        marker = "@@PYSPECTOR_%s@@" % variable
+        if set_input(marked, name, marker):
+            markers[marker] = variable
+    command = build(marked)
+    for marker, variable in markers.items():
+        command = command.replace('"%s"' % marker, "'\"$%s\"'" % variable).replace(marker, "'\"$%s\"'" % variable)
+    return command
 
 
 def _with_repeat(lines: List[str]) -> str:
@@ -1788,13 +1838,16 @@ def controller_reproduction(base_url: str, plan: ExploitPlan) -> str:
                      "who signs in")
         if plan.shape.get("preconditions"):
             lines.append("# preconditions: %s" % plan.shape["preconditions"])
-        lines += _setup_lines(base_url, [], plan.setup)
+        steps, variables = _setup_lines(base_url, [], plan.setup)
+        lines += steps
         jar = "user.jar"
+    else:
+        variables = {}
     lines.append("# the exploit")
-    lines.append(_curl_any(base_url, plan.request, jar))
+    lines.append(_naming(plan.request, variables, lambda spec: _curl_any(base_url, spec, jar)))
     for control in plan.controls:
         lines.append("# control %s" % control.name)
-        lines.append(_curl_any(base_url, control.request, jar))
+        lines.append(_naming(control.request, variables, lambda spec: _curl_any(base_url, spec, jar)))
     return _with_repeat(lines)
 
 
@@ -1804,12 +1857,13 @@ def reproduction_script(base_url: str, prepared: Sequence[RequestSpec], plan: Ex
     (the exploit), then the controls; each sign-in keeps its session in a cookie jar."""
     lines = ["# Odoo JSON-RPC as the web client sends it; the database's administrator, then an internal user",
              "# with nothing but the base user group (two sessions, in admin.jar and user.jar)"]
-    lines += _setup_lines(base_url, prepared, plan.setup)
+    steps, variables = _setup_lines(base_url, prepared, plan.setup)
+    lines += steps
     lines.append("# the exploit: a positive count answers that the protected value is above the threshold")
-    lines.append(_curl(base_url, plan.request, "user.jar"))
+    lines.append(_naming(plan.request, variables, lambda spec: _curl(base_url, spec, "user.jar")))
     for control in plan.controls:
         lines.append("# control %s" % control.name)
-        lines.append(_curl(base_url, control.request, "user.jar"))
+        lines.append(_naming(control.request, variables, lambda spec: _curl(base_url, spec, "user.jar")))
     return _with_repeat(lines)
 
 

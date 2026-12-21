@@ -35,14 +35,17 @@ _JWT = re.compile(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$")
 class Session:
     cookies: Dict[str, str] = field(default_factory=dict)
     headers: Dict[str, str] = field(default_factory=dict)
+    #: inputs of the exploit a setup step's answer named (the id of a record it created: ``RequestSpec.result_into``)
+    inputs: Dict[str, str] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
-        return bool(self.cookies or self.headers)
+        return bool(self.cookies or self.headers or self.inputs)
 
     def merge(self, other: "Session") -> None:
         self.cookies.update(other.cookies)
         for key, value in other.headers.items():
             self.headers.setdefault(key, value)
+        self.inputs.update(other.inputs)
 
 
 _HOST_REFUSAL = re.compile(r"host_not_allowed|invalid host header|disallowedhost|invalid http_host|host not allowed|"
@@ -140,6 +143,18 @@ def _token(body: Any, depth: int = 0) -> Optional[str]:
 #: The session header an MCP server's Streamable HTTP transport issues at ``initialize``: every later request of that
 #: client carries it (the server refuses one that does not).
 MCP_SESSION_HEADER = "Mcp-Session-Id"
+
+
+def created_id(response: Any) -> Optional[str]:
+    """The record id a JSON-RPC ``create`` answered (``"result": 7`` or ``[7]``), else ``None``."""
+    try:
+        body = json.loads(response.body.decode("utf-8", "replace")) if response is not None and response.body else None
+    except (ValueError, AttributeError):
+        return None
+    result = body.get("result") if isinstance(body, dict) else None
+    if isinstance(result, list) and len(result) == 1:
+        result = result[0]
+    return str(result) if isinstance(result, int) and not isinstance(result, bool) else None
 
 
 def capture(response: Any) -> Session:
