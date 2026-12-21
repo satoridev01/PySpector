@@ -689,6 +689,10 @@ def set_input(req: RequestSpec, name: str, value: str, *, location: Optional[str
     data (query/form/json).  Returns whether anything was set."""
     done = False
     locations = [location] if location else ["query", "form", "json", "header", "cookie"]
+    # a JSON-RPC call (an Odoo ``jsonrpc`` route) carries the inputs in its ``params``, not beside them
+    body = req.json
+    if isinstance(body, dict) and body.get("jsonrpc") and isinstance(body.get("params"), dict):
+        body = body["params"]
     for loc in locations:
         if loc == "query" and name in req.query:
             req.query[name] = [value]
@@ -696,8 +700,8 @@ def set_input(req: RequestSpec, name: str, value: str, *, location: Optional[str
         elif loc == "form" and req.form is not None and name in req.form:
             req.form[name] = [value]
             done = True
-        elif loc == "json" and isinstance(req.json, dict) and name in req.json:
-            req.json[name] = _coerce_like(req.json[name], value)
+        elif loc == "json" and isinstance(body, dict) and name in body:
+            body[name] = _coerce_like(body[name], value)
             done = True
         elif loc == "header":
             for key in list(req.headers):
@@ -708,8 +712,8 @@ def set_input(req: RequestSpec, name: str, value: str, *, location: Optional[str
             req.cookies[name] = value
             done = True
     if not done and add:
-        if req.encoding == "json" and isinstance(req.json, dict):
-            req.json[name] = value
+        if req.encoding == "json" and isinstance(body, dict):
+            body[name] = value
         elif req.form is not None:
             req.form[name] = [value]
         else:
