@@ -44,6 +44,32 @@ def test_the_pattern_literal_of_a_module_function_is_read():
     assert resolve_pattern(SOURCE, line("re.sub"), "re.sub") == (r"(a|aa)+$", 0, "sub")
 
 
+def test_a_bytes_pattern_is_read_as_its_text_and_refused_when_it_cannot_backtrack(tmp_path):
+    """The form of an online run: a webhook compares its raw body with a module-level bytes pattern."""
+    source = textwrap.dedent('''
+        import re
+
+        PING_BODY = re.compile(rb'webhook_id=\\d+')
+
+
+        def webhook(body, signature):
+            if not signature and (PING_BODY.fullmatch(body.strip())
+                                  or False):
+                return 'pong'
+    ''')
+    n = next(i for i, text in enumerate(source.splitlines(), 1) if "PING_BODY.fullmatch" in text)
+    assert resolve_pattern(source, n, "PING_BODY.fullmatch") == (r"webhook_id=\d+", 0, "fullmatch")
+    (tmp_path / "app.py").write_text(source)
+    d = FindingDescriptor(
+        finding_id="pys1-" + "b" * 16, fingerprint="f" * 40, rule_id="REDOS001", family="redos",
+        sink_family="regex", classification="causal",
+        sink=SinkInfo(call="PING_BODY.fullmatch", location=Location(file="app.py", line=n),
+                      argument=ArgumentInfo(index=0)),
+        verifier="redos", file_path="app.py", line_number=n, code=source.splitlines()[n - 1].strip(),
+        flow_shape="direct", request_encoding="query")
+    assert VERIFIER.static_refusal(d, tmp_path).startswith("the pattern cannot backtrack catastrophically")
+
+
 def test_a_pattern_built_at_run_time_is_not_read():
     assert resolve_pattern(SOURCE, line("NAME.match"), "NAME.match") is None
 

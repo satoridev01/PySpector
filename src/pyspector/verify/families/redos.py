@@ -84,6 +84,9 @@ def _call_args(call: ast.Call) -> Tuple[Optional[ast.AST], Optional[ast.AST]]:
 def _constant_string(node: Optional[ast.AST]) -> Optional[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+        # a bytes pattern (``re.compile(rb'webhook_id=\d+')``) has the syntax of the same text, one character per byte
+        return node.value.decode("latin-1")
     if isinstance(node, ast.JoinedStr):
         return None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
