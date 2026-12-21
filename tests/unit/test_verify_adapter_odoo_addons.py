@@ -1252,7 +1252,7 @@ def test_a_findings_own_addon_comes_first_in_the_installs_context(tmp_path):
 def test_what_a_hint_gave_the_attacker_is_every_later_plans_setup(tmp_path):
     """The form of an online run: one finding's hint had the administrator grant the attacker the addon's group and
     create its API-key record; a later finding's hint asked for a session only and was verified on that access, and
-    its reproduction and every fix proof's fresh database lacked it ("Chatboo access denied")."""
+    its reproduction and every fix proof's fresh database lacked it (the app answered that access was denied)."""
     from types import SimpleNamespace
 
     from pyspector.verify.adapters.odoo import OdooRpcError
