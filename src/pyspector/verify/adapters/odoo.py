@@ -63,7 +63,7 @@ from pyspector.findings.model import FindingDescriptor, InputSpec
 from pyspector.verify.adapters import common as C
 from pyspector.verify.adapters._odoo_calls import CallIndex
 from pyspector.verify.adapters.base import AppModel, DbInfo, Detection, FrameworkAdapter, RouteSpec
-from pyspector.verify.models import ExploitPlan, RequestSpec
+from pyspector.verify.models import REPEAT_FUNCTION, ExploitPlan, RequestSpec, shell_word
 from pyspector.verify.sandbox.base import LaunchSpec
 
 __all__ = ["ADAPTER", "ADMIN", "DATABASE", "OdooAdapter", "OdooRpcError", "OdooTree", "call_kw",
@@ -1064,7 +1064,8 @@ class OdooAdapter(FrameworkAdapter):
                 admin.call("res.users", "write", [[uid], {field: [[3, g] for g in granted]}])
                 raise PreconditionRefused("the groups would make the attacker an administrator")
         ids: Dict[str, int] = {}
-        made: List[str] = []
+        made: List[str] = []            # what the administrator created for the attacker
+        by_attacker: List[str] = []     # what only its owner may create, which the attacker created itself
         attacker_client: Optional[_Client] = None
         if preconditions.get("records"):
             # the database's administrator is no superuser: an addon's own models may be restricted to the addon's
@@ -1088,7 +1089,7 @@ class OdooAdapter(FrameworkAdapter):
                 values[key] = value
             try:
                 created = admin.call(model, "create", [values], record=True)
-                by = ""
+                by = made
             except OdooRpcError as exc:
                 if "AccessError" not in exc.name:
                     raise
@@ -1098,24 +1099,27 @@ class OdooAdapter(FrameworkAdapter):
                     attacker_client = _Client(running)
                     attacker_client.login(str(attacker["login"]), str(attacker["password"]))
                 created = attacker_client.call(model, "create", [values], record=True)
-                by = " (by the attacker itself)"
+                by = by_attacker
             rid = int(created[0] if isinstance(created, list) else created)
             ids[record["as"]] = rid
-            made.append("%s %d%s" % (model, rid, by))
+            by.append("%s %d" % (model, rid))
         siblings = {name: str(ids[alias]) for name, alias in (preconditions.get("siblings_from") or {}).items()}
         setup = ([login(DATABASE, *ADMIN).to_dict()] + [s.to_dict() for s in admin.sent]
                  + [login(DATABASE, str(attacker["login"]), str(attacker["password"])).to_dict()]
                  + [s.to_dict() for s in (attacker_client.sent if attacker_client is not None else [])])
-        parts = []
+        granted = []
         if preconditions.get("groups"):
-            parts.append("granted the attacker %s" % ", ".join(preconditions["groups"]))
+            granted.append("granted the attacker %s" % ", ".join(preconditions["groups"]))
         if made:
-            parts.append("created %s for it" % ", ".join(made))
+            granted.append("created %s for it" % ", ".join(made))
+        parts = ["the database's administrator " + " and ".join(granted)] if granted else []
+        if by_attacker:
+            parts.append("the attacker created %s itself (a record only its owner may create)"
+                         % ", ".join(by_attacker))
         if siblings:
             parts.append("the request names %s" % ", ".join("%s=%s" % kv for kv in sorted(siblings.items())))
         return {"siblings": siblings, "setup": setup,
-                "summary": "the database's administrator " + "; ".join(parts) + " (an access the application itself "
-                           "offers, before the attack)"}
+                "summary": "; ".join(parts) + " (an access the application itself offers, before the attack)"}
 
     # -- start ---------------------------------------------------------------------------------
     def start_failure_summary(self, app: AppModel, detail: str) -> Optional[str]:
@@ -1721,15 +1725,42 @@ def _shq(text: str) -> str:
 def _curl(base_url: str, spec: RequestSpec, jar: str, save: bool = False) -> str:
     body = json.dumps(spec.json, separators=(",", ":"))
     return "curl -sS %s %s %s -H 'Content-Type: application/json' --data-raw %s" % (
-        "-c" if save else "-b", _shq(jar), _shq(base_url.rstrip("/") + spec.path), _shq(body))
+        "-c" if save else "-b", _shq(jar), _shq(base_url.rstrip("/") + spec.path), shell_word(body)[0])
 
 
 def _curl_any(base_url: str, spec: RequestSpec, jar: Optional[str]) -> str:
     """``spec`` as ``curl`` (any method and body) with the cookies of ``jar`` instead of the sandbox's own."""
     bare = RequestSpec.from_dict(spec.to_dict())
     bare.cookies = {}
-    command = bare.curl(base_url)
+    command = bare.curl(base_url, helper=False)
     return command.replace("curl ", "curl -b %s " % _shq(jar), 1) if jar else command
+
+
+def _setup_lines(base_url: str, prepared: Sequence[RequestSpec], setup: Sequence[RequestSpec]) -> List[str]:
+    """The setup steps as ``curl``, each with the session of the sign-in before it: the database's administrator's
+    in admin.jar, the attacker's in user.jar; what the sandbox prepared once is the administrator's, after its
+    sign-in.  A record only its owner may create follows the attacker's sign-in."""
+    lines: List[str] = []
+    jar = "admin.jar"
+    pending = list(prepared)
+    for spec in setup:
+        if spec.path == "/web/session/authenticate":
+            params = spec.json.get("params") if isinstance(spec.json, dict) else None
+            jar = "admin.jar" if isinstance(params, dict) and params.get("login") == ADMIN[0] else "user.jar"
+            lines.append(_curl(base_url, spec, jar, save=True))
+            if jar == "admin.jar":
+                lines += [_curl(base_url, p, jar) for p in pending]
+                pending = []
+            continue
+        lines.append(_curl(base_url, spec, jar))
+    return [_curl(base_url, p, "admin.jar") for p in pending] + lines
+
+
+def _with_repeat(lines: List[str]) -> str:
+    """The script, defining ``repeat`` first when a command writes a long run with it (:func:`shell_word`)."""
+    if any('"$(repeat ' in line for line in lines):
+        lines = ["# a long run of one repeated text is written as $(repeat TEXT COUNT)", REPEAT_FUNCTION] + lines
+    return "\n".join(lines)
 
 
 def controller_reproduction(base_url: str, plan: ExploitPlan) -> str:
@@ -1744,18 +1775,14 @@ def controller_reproduction(base_url: str, plan: ExploitPlan) -> str:
                      "who signs in")
         if plan.shape.get("preconditions"):
             lines.append("# preconditions: %s" % plan.shape["preconditions"])
-        lines.append(_curl(base_url, logins[0], "admin.jar", save=True))
-        for spec in plan.setup:
-            if spec.path != "/web/session/authenticate":
-                lines.append(_curl(base_url, spec, "admin.jar"))
-        lines.append(_curl(base_url, logins[-1], "user.jar", save=True))
+        lines += _setup_lines(base_url, [], plan.setup)
         jar = "user.jar"
     lines.append("# the exploit")
     lines.append(_curl_any(base_url, plan.request, jar))
     for control in plan.controls:
         lines.append("# control %s" % control.name)
         lines.append(_curl_any(base_url, control.request, jar))
-    return "\n".join(lines)
+    return _with_repeat(lines)
 
 
 def reproduction_script(base_url: str, prepared: Sequence[RequestSpec], plan: ExploitPlan) -> str:
@@ -1764,20 +1791,13 @@ def reproduction_script(base_url: str, prepared: Sequence[RequestSpec], plan: Ex
     (the exploit), then the controls; each sign-in keeps its session in a cookie jar."""
     lines = ["# Odoo JSON-RPC as the web client sends it; the database's administrator, then an internal user",
              "# with nothing but the base user group (two sessions, in admin.jar and user.jar)"]
-    admin_login = next((s for s in plan.setup if s.path == "/web/session/authenticate"), None)
-    user_login = next((s for s in reversed(plan.setup) if s.path == "/web/session/authenticate"), None)
-    if admin_login is not None:
-        lines.append(_curl(base_url, admin_login, "admin.jar", save=True))
-    for spec in list(prepared) + [s for s in plan.setup if s.path != "/web/session/authenticate"]:
-        lines.append(_curl(base_url, spec, "admin.jar"))
-    if user_login is not None and user_login is not admin_login:
-        lines.append(_curl(base_url, user_login, "user.jar", save=True))
+    lines += _setup_lines(base_url, prepared, plan.setup)
     lines.append("# the exploit: a positive count answers that the protected value is above the threshold")
     lines.append(_curl(base_url, plan.request, "user.jar"))
     for control in plan.controls:
         lines.append("# control %s" % control.name)
         lines.append(_curl(base_url, control.request, "user.jar"))
-    return "\n".join(lines)
+    return _with_repeat(lines)
 
 
 ADAPTER = OdooAdapter()

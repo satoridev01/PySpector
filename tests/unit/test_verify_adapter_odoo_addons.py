@@ -1042,4 +1042,58 @@ def test_a_record_only_its_owner_may_create_is_created_by_the_attacker_itself(tm
     logins = [i for i, s in enumerate(steps) if s["path"] == "/web/session/authenticate"]
     assert steps[logins[-1]]["json"]["params"]["login"] == "pyspector-attacker"
     assert steps[-1]["json"]["params"]["model"] == "x.chat.session" and logins[-1] < len(steps) - 1
-    assert "(by the attacker itself)" in applied["summary"] and applied["siblings"] == {"session_id": "102"}
+    assert applied["summary"] == (
+        "the database's administrator granted the attacker x_mcp.group_ai_conversational and created x.mcp.user 101 for "
+        "it; the attacker created x.chat.session 102 itself (a record only its owner may create); the request names "
+        "session_id=102 (an access the application itself offers, before the attack)")
+    assert applied["siblings"] == {"session_id": "102"}
+
+
+def _sent_by(script: str) -> List[List[str]]:
+    """The arguments of every ``curl`` the reproduction ``script`` runs under ``sh`` (``curl`` stubbed)."""
+    import subprocess
+
+    stub = "curl() { for a; do printf '%s\\0' \"$a\"; done; printf '\\1'; }\n"
+    out = subprocess.run(["sh", "-c", stub + script], capture_output=True, check=True).stdout.decode()
+    return [call.split("\0")[:-1] for call in out.split("\1")[:-1]]
+
+
+def test_a_reproduction_sends_the_attackers_own_records_with_its_session_and_writes_a_long_run_short(tmp_path):
+    """The form of an online run: the attacker created its own session (a record rule refused the administrator), and
+    the ReDoS exploit and its control each carried a run of ~94 000 characters, so the reproduction was 191 000
+    characters and the peer review's prompt too large.  The session's creation now follows the attacker's sign-in in
+    user.jar, the runs are written ``"$(repeat '<' COUNT)"``, and the script still sends the exact bodies."""
+    from pyspector.verify.adapters.odoo import rpc
+
+    app, route = granted_app(tmp_path)
+    odoo = PreconditionOdoo(owner_only=("x.chat.session",))
+    applied = ADAPTER.apply_preconditions(app, route, odoo, OBSERVED_PRECONDITIONS)
+    content = [{"content": "hello " + "<" * 94000 + "! world", "role": "user"}]
+    exploit = rpc("/x/sessions/save", {"session_id": 102, "messages": content})
+    control = rpc("/x/sessions/save", {"session_id": 102, "messages": [{"content": "a" * 94008, "role": "user"}]})
+    plan = ExploitPlan(
+        plan_id="p", finding_id="f", family="redos", verifier="redos", framework="odoo",
+        sink=SinkTarget(sink_id="s", file="example_addon/models/session.py", line=264, call="re.sub"),
+        request=exploit, oracle=OracleSpec(kind="response-time"),
+        controls=[ControlSpec(name="negative", kind="negative", request=control)],
+        setup=[RequestSpec.from_dict(s) for s in applied["setup"]], shape={"odoo_route_type": "jsonrpc"})
+    [script] = ADAPTER.reproduction(app, plan, "http://app:8069")
+    assert len(script) < 6000 and script.count("repeat() {") == 1
+    commands = [line for line in script.splitlines() if line.startswith("curl")]
+    session = next(c for c in commands if "x.chat.session" in c)
+    assert session.startswith("curl -sS -b user.jar ")
+    assert commands.index(session) > next(i for i, c in enumerate(commands) if "-c user.jar" in c)
+    sent = _sent_by(script)
+    assert [args[args.index("--data-raw") + 1] for args in sent[-2:]] == [
+        json.dumps(exploit.json, separators=(",", ":")), json.dumps(control.json, separators=(",", ":"))]
+
+
+def test_a_standalone_command_defines_repeat_itself():
+    """The negative control's command the proof shows alone (94 000 characters on the online run)."""
+    from pyspector.verify.adapters.odoo import rpc
+
+    control = rpc("/x/sessions/save", {"session_id": 102, "messages": [{"content": "a" * 94008, "role": "user"}]})
+    command = control.curl("http://app:8069")
+    assert len(command) < 600 and command.startswith("repeat() {")
+    [args] = _sent_by(command)
+    assert args[args.index("--data-raw") + 1] == json.dumps(control.json, separators=(",", ":"))

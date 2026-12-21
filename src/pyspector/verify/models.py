@@ -15,7 +15,7 @@ import json
 import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlencode, urlsplit
 
 from pyspector.findings.model import to_plain
@@ -35,6 +35,36 @@ SOCKETIO_FILLER = "pyspector"
 #: the path segments ``curl`` squashes out of a URL unless told not to (``--path-as-is``): a request whose path walks
 #: out of its route with ``../`` would reach another route
 DOT_SEGMENTS = (".", "..")
+
+#: a run of one repeated unit at least this long is written in a reproduction as ``"$(repeat UNIT COUNT)"``: a ReDoS
+#: payload of a hundred thousand characters would otherwise be the command (and the reviewer's whole prompt)
+REPEAT_MIN_CHARS = 256
+#: the shell function such a reproduction defines first (POSIX sh and awk; the unit is read from the environment, so
+#: neither awk nor the shell rewrites it)
+REPEAT_FUNCTION = """repeat() { R="$1" awk -v n="$2" 'BEGIN { while (i++ < n) printf "%s", ENVIRON["R"] }'; }"""
+_RUN_RE = re.compile(r"([^\n]{1,8}?)\1{15,}", re.S)
+
+
+def shell_word(text: str) -> Tuple[str, bool]:
+    """``(word, repeated)``: ``text`` quoted as one shell word, each run of a repeated unit of at least
+    :data:`REPEAT_MIN_CHARS` characters written as ``"$(repeat UNIT COUNT)"`` (``repeated`` says whether one was)."""
+    parts: List[str] = []
+    repeated = False
+    start = 0
+    for match in _RUN_RE.finditer(text):
+        unit = match.group(1)
+        if match.end() - match.start() < REPEAT_MIN_CHARS:
+            continue
+        if match.start() > start:
+            parts.append(shlex.quote(text[start:match.start()]))
+        parts.append('"$(repeat %s %d)"' % (shlex.quote(unit), (match.end() - match.start()) // len(unit)))
+        repeated = True
+        start = match.end()
+    if not repeated:
+        return shlex.quote(text), False
+    if start < len(text):
+        parts.append(shlex.quote(text[start:]))
+    return "".join(parts), True
 
 #: Oracle kinds that can never be causal proof on their own.
 WEAK_ORACLE_KINDS = ("http-status", "status-code", "error-response", "response-time")
@@ -124,8 +154,10 @@ class RequestSpec:
         prefix = "" if namespace == "/" else namespace + ","
         return "42%s1%s" % (prefix, json.dumps([str(info.get("event") or "")] + args, separators=(",", ":")))
 
-    def curl(self, base_url: str = "http://127.0.0.1:8000") -> str:
-        """A runnable ``curl`` reproduction of this request against ``base_url``."""
+    def curl(self, base_url: str = "http://127.0.0.1:8000", helper: bool = True) -> str:
+        """A runnable ``curl`` reproduction of this request against ``base_url``; a long run of one repeated unit is
+        written as ``"$(repeat UNIT COUNT)"`` (:func:`shell_word`), after the function's definition unless ``helper``
+        is false (a script that defines it once)."""
         if self.socketio is not None:
             return self._socketio_curl(base_url)
         url = base_url.rstrip("/") + self.path
@@ -159,7 +191,9 @@ class RequestSpec:
         elif self.body is not None:
             parts += ["--data-raw", self.body]
         parts.append(url)
-        return " ".join(shlex.quote(p) for p in parts)
+        words = [shell_word(p) for p in parts]
+        command = " ".join(w for w, _ in words)
+        return "%s; %s" % (REPEAT_FUNCTION, command) if helper and any(r for _, r in words) else command
 
     def _socketio_curl(self, base_url: str) -> str:
         """The event as ``curl`` calls over Engine.IO long-polling: open a session, connect the namespace, read the
