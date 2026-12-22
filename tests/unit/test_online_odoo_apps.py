@@ -330,6 +330,45 @@ def test_online_pipeline_materializes_archive_without_a_git_clone(tmp_path):
     assert ctx.run_dir.source_dir(target.full_name, target.revision, "odoo_apps").is_dir()
 
 
+@pytest.mark.parametrize("has_contact,analyze_contactable,expected", [
+    (False, False, "done"),
+    (False, True, "skipped"),
+    (True, True, "done"),
+])
+def test_odoo_apps_contact_filter_is_opt_in(tmp_path, has_contact, analyze_contactable, expected):
+    from pyspector.online.pipeline import ScanOutcome
+
+    author = "Seller <security@seller.test>" if has_contact else "Seller"
+    payload = archive({
+        "example_addon/__init__.py": b"",
+        "example_addon/__manifest__.py":
+            ("{'name': 'Example', 'version': '20.0.1', 'author': %r}" % author).encode(),
+    })
+    source = tmp_path / "provided" / "20.0"
+    source.mkdir(parents=True)
+    (source / "example_addon.zip").write_bytes(payload)
+    listing = (b'<a class="js_apps_download" href="/loempia/download/example_addon.zip">Download</a>')
+    item = acquire(parse_listing_url(URL), tmp_path / "state" / "artifacts" / "odoo-apps",
+                   archive_dir=source.parent,
+                   fetch=lambda url, _limit: listing if url == URL else payload)
+    scans = []
+
+    def scan(*_args, **_kwargs):
+        scans.append(True)
+        return ScanOutcome(issues=[], files=1)
+
+    ctx = make_ctx(tmp_path, clone=lambda *_args, **_kwargs: pytest.fail("Odoo Apps must not git clone"),
+                   scan=scan, analyze_contactable=analyze_contactable,
+                   ai_exploit=False, ai_fix=False, peer_review=False)
+    ctx.github = object()  # a configured GitHub client must not apply the repository contact gate to an Apps ZIP
+    target = row(item.listing.full_name, url=URL, revision=item.revision, source_kind="odoo_apps")
+    result = process_repo(target, ctx)
+    assert result.outcome == expected
+    assert bool(scans) == (expected == "done")
+    if expected == "skipped":
+        assert result.reason == "no contact channel in the published addon archive"
+
+
 def test_marketplace_finding_attribution_keeps_target_sink_and_excludes_sibling(tmp_path):
     target = tmp_path / "example_addon" / "controllers" / "main.py"
     sibling = tmp_path / "dependency_addon" / "controllers" / "main.py"

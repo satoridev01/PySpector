@@ -67,6 +67,9 @@ def plain(tmp_path_factory):
     (dict(limit=-1), "--limit"),
     (dict(min_free_gb=-1), "--min-free-gb"),
     (dict(network_ceiling_mbps=0), "--network-ceiling-mbps"),
+    (dict(analyze_contactable=True), "--analyze-contactable"),
+    (dict(repos_file="r", analyze_contactable=True), "--analyze-contactable"),
+    (dict(odoo_apps_file="apps.txt", analyze_contactable=True, analyze_uncontactable=True), "conflicts"),
 ])
 def test_option_conflicts_and_bad_values_are_rejected(kwargs, needle):
     with pytest.raises(OnlineOptionsError) as err:
@@ -81,6 +84,10 @@ def test_valid_option_combinations():
     OnlineOptions(local_only=True, preflight=True).validate(for_run=False)                      # no repos needed to preflight
     OnlineOptions(local_only=True, estimate=True).validate(for_run=False)
     OnlineOptions(publish=True).validate()
+    OnlineOptions(odoo_apps_file="apps.txt", analyze_contactable=True).validate()
+    OnlineOptions(odoo_app_url="https://apps.odoo.com/loempia/download/example/20.0/example.zip",
+                  odoo_archive="example.zip", analyze_contactable=True).validate()
+    OnlineOptions(odoo_apps_file="apps.txt", analyze_uncontactable=True).validate()
 
 
 def test_plan_limits_timeouts_and_repo_timeout():

@@ -60,6 +60,37 @@ def invoke(*args):
     return CliRunner().invoke(cli, ["online", *[str(a) for a in args]])
 
 
+def test_watch_uses_catalog_dashboard_for_a_pinned_odoo_batch(monkeypatch, plain):
+    from pyspector.online import odoo_catalog_tui, tui
+
+    batch = plain / "batch"
+    (batch / "apps").mkdir(parents=True)
+    (batch / "urls.txt").write_text("https://apps.odoo.com/loempia/download/example_addon/20.0/example_addon.zip\n")
+    called = []
+    monkeypatch.setattr(odoo_catalog_tui, "run_catalog_dashboard", lambda path: called.append(path) or 0)
+    monkeypatch.setattr(tui, "run_dashboard", lambda *args, **kwargs: pytest.fail("single-run TUI selected"))
+
+    result = invoke("--watch", "--state-dir", batch)
+
+    assert result.exit_code == 0, result.output
+    assert called == [batch]
+
+
+def test_watch_keeps_the_single_run_dashboard(monkeypatch, plain):
+    from pyspector.online import odoo_catalog_tui, tui
+
+    state = plain / "run"
+    state.mkdir()
+    called = []
+    monkeypatch.setattr(odoo_catalog_tui, "run_catalog_dashboard", lambda *args: pytest.fail("catalog TUI selected"))
+    monkeypatch.setattr(tui, "run_dashboard", lambda path, watch: called.append((path, watch)) or 0)
+
+    result = invoke("--watch", "--state-dir", state)
+
+    assert result.exit_code == 0, result.output
+    assert called == [(state, True)]
+
+
 # --------------------------------------------------------------------------------------------
 # registration and help
 # --------------------------------------------------------------------------------------------
@@ -76,7 +107,8 @@ def test_help_documents_every_option_and_the_safety_semantics():
                  "--concurrency", "--utilization", "--docker-cpus", "--docker-memory", "--pids-limit", "--run-minutes",
                  "--run-drain-minutes", "--verify-timeout", "--fix-timeout", "--build-timeout", "--max-attempts",
                  "--state-dir", "--preflight", "--estimate", "--resume", "--no-resume", "--runtime", "--local-only",
-                 "--no-evolve", "--corpus", "--include-candidates", "--publish", "--dry-run", "--json", "--debug"):
+                 "--no-evolve", "--corpus", "--include-candidates", "--publish", "--dry-run", "--json", "--debug",
+                 "--analyze-contactable"):
         assert flag in result.output, flag
     text = " ".join(result.output.split())
     assert "no remote effects at all" in text and "nothing is learned, staged or promoted" in text
@@ -98,6 +130,18 @@ def test_defaults_map_to_the_documented_values(stub, plain, repos):
     assert (o.include_candidates, o.publish, o.dry_run, o.json_output, o.fix, o.recipes) == \
         (False, False, False, False, True, True)
     assert o.repos_file == str(repos) and o.repo_attempts == 3 and not o.preflight and not o.estimate
+    assert not o.analyze_uncontactable and not o.analyze_contactable
+
+
+def test_odoo_contact_filter_is_opt_in(stub, plain):
+    apps = plain / "apps.txt"
+    apps.write_text("https://apps.odoo.com/apps/modules/20.0/example_addon\n")
+    result = invoke("--odoo-apps", apps)
+    assert result.exit_code == 0, result.output
+    assert not stub.created[-1].options.analyze_contactable
+    result = invoke("--odoo-apps", apps, "--analyze-contactable")
+    assert result.exit_code == 0, result.output
+    assert stub.created[-1].options.analyze_contactable
 
 
 def test_every_flag_reaches_the_options(stub, plain, repos):
@@ -166,6 +210,7 @@ def test_publish_and_include_candidates_flags(stub, plain, repos):
     (["--limit", "-1"], "limit"),
     (["--min-free-gb", "-1"], "--min-free-gb"),
     (["--network-ceiling-mbps", "0"], "--network-ceiling-mbps"),
+    (["--analyze-contactable", "--repos", "{repos}"], "--analyze-contactable"),
 ])
 def test_conflicts_and_bad_values_are_usage_errors(stub, repos, args, needle):
     args = [str(repos) if a == "{repos}" else a for a in args]

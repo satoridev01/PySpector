@@ -205,6 +205,9 @@ def _echo_err(message: str) -> None:
               help="Also analyze repositories whose maintainers publish no contact channel (an email, a LinkedIn "
                    "profile, GitHub private vulnerability reporting, a security policy), which an online run skips "
                    "by default.")
+@click.option("--analyze-contactable", "analyze_contactable", is_flag=True, default=False,
+              help="Analyze only Odoo Apps with a contact channel in the published addon archive; by default "
+                   "all Odoo Apps are analyzed.")
 @click.option("--analyze-reported", "analyze_reported", is_flag=True, default=False,
               help="Also analyze repositories Satori already holds an issue or advisory for, which a run with "
                    "--satori-sync skips by default.")
@@ -261,9 +264,14 @@ def online_command(**params: Any) -> None:
         click.echo(text, nl=False)
         sys.exit(code)
     if params.get("watch"):
+        state_dir = Path(str(params["state_dir"])).expanduser()
+        if (state_dir / "urls.txt").is_file() and (state_dir / "apps").is_dir():
+            from pyspector.online.odoo_catalog_tui import run_catalog_dashboard
+
+            sys.exit(run_catalog_dashboard(state_dir))
         from pyspector.online.tui import run_dashboard
 
-        sys.exit(run_dashboard(Path(str(params["state_dir"])).expanduser(), watch=True))
+        sys.exit(run_dashboard(state_dir, watch=True))
     try:
         options = options_from_params(params)
         options.validate(for_run=not (options.preflight or options.estimate))
@@ -350,6 +358,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         verify_heavy_ml=bool(params.get("verify_heavy_ml")),
         verify_intentionally_vulnerable=bool(params.get("verify_intentionally_vulnerable")),
         analyze_uncontactable=bool(params.get("analyze_uncontactable")),
+        analyze_contactable=bool(params.get("analyze_contactable")),
         analyze_reported=bool(params.get("analyze_reported")),
         parallel_ai=params.get("parallel_ai"), parallel_no_ai=params.get("parallel_no_ai"),
         satori_profile=params.get("satori_profile"))

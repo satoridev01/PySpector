@@ -170,6 +170,7 @@ class OnlineOptions:
     verify_heavy_ml: bool = False               # False: projects with heavy ML dependencies are recorded, not built
     verify_intentionally_vulnerable: bool = False  # False: training apps/CTFs (SECURITY.md, README...) are recorded only
     analyze_uncontactable: bool = False         # False: repositories nobody can be told about are skipped (contacts)
+    analyze_contactable: bool = False           # True: only Odoo Apps with a published contact are analyzed
     analyze_reported: bool = False              # False: repositories Satori already holds are skipped (--satori-sync)
     satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
@@ -295,6 +296,10 @@ class OnlineOptions:
             raise OnlineOptionsError("internal Odoo ZIP digest requires one direct Odoo Apps URL")
         if self.odoo_archive_dir and not self.odoo_apps_file:
             raise OnlineOptionsError("--odoo-archive-dir needs --odoo-apps")
+        if self.analyze_contactable and not (self.odoo_apps_file or self.odoo_app_url is not None):
+            raise OnlineOptionsError("--analyze-contactable only applies to --odoo-apps or --odoo-app-url")
+        if self.analyze_contactable and self.analyze_uncontactable:
+            raise OnlineOptionsError("--analyze-contactable conflicts with --analyze-uncontactable")
         if self.local_only and (self.odoo_apps_file or self.odoo_app_url is not None):
             raise OnlineOptionsError("Odoo Apps sources conflict with --local-only; use the Odoo archive options for "
                                      "authorized offline archives without disabling AI")
@@ -1587,7 +1592,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             return result
         # ---- contacts -----------------------------------------------------------------------
         gate_contacts = None
-        if not opts.analyze_uncontactable and source_kind == "odoo_apps":
+        if source_kind == "odoo_apps" and opts.analyze_contactable:
             from pyspector.online.odoo_apps import artifact_contacts
 
             gate_contacts = artifact_contacts(checkout)
@@ -1595,7 +1600,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 result.outcome, result.retryable = "skipped", False
                 result.reason = "no contact channel in the published addon archive"
                 return result
-        elif not opts.analyze_uncontactable and ctx.github is not None and _GITHUB_NAME.match(name):
+        elif source_kind != "odoo_apps" and not opts.analyze_uncontactable \
+                and ctx.github is not None and _GITHUB_NAME.match(name):
             ctx.phase = "contacts"
             with rlog.phase("contact_check") as extra:
                 gate_contacts, uncontactable = _contact_skip(ctx, checkout, name)
