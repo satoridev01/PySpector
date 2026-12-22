@@ -192,6 +192,30 @@ def test_a_repeat_a_scanning_method_retries_from_every_position_is_calibrated_lo
     assert VERIFIER.static_refusal(finding("plain = "), tmp_path).startswith("the pattern cannot backtrack")
 
 
+def test_a_simple_terminal_repeat_has_no_failing_suffix_to_retry(tmp_path):
+    """A request value sanitized with one character class must be refused before long calibration or app startup."""
+    from pyspector.verify.families import _redos
+
+    safe = r"[^A-Za-z0-9_-]+"
+    assert not _redos.suspicious(safe)
+    assert not _redos.scans_quadratically(safe, 0, "sub")
+    assert not _redos.scans_quadratically(r"\w+", 0, "search")
+    assert not _redos.scans_quadratically(r"a*", 0, "finditer")
+    assert _redos.scans_quadratically(r"<[^>]+>", 0, "sub")  # a required closing token can fail late
+    assert _redos.scans_quadratically(r"a+$", 0, "search")  # an end anchor can fail late
+    assert _redos.scans_quadratically(r"a{100000,}", 0, "search")  # keep a large minimum conservative
+
+    source = "import re\n\ndef clean(value):\n    return re.sub(r'[^A-Za-z0-9_-]+', '_', value)\n"
+    (tmp_path / "app.py").write_text(source)
+    finding = FindingDescriptor(
+        finding_id="pys1-" + "e" * 16, fingerprint="f" * 40, rule_id="REDOS001", family="redos",
+        sink_family="regex", classification="causal",
+        sink=SinkInfo(call="re.sub", location=Location(file="app.py", line=4), argument=ArgumentInfo(index=2)),
+        verifier="redos", file_path="app.py", line_number=4, code=source.splitlines()[3],
+        flow_shape="direct", request_encoding="json")
+    assert VERIFIER.static_refusal(finding, tmp_path).startswith("the pattern cannot backtrack")
+
+
 def test_a_pattern_is_calibrated_once_and_each_plan_gets_its_own_canary():
     """The form of an online run: a finding's native plans and each AI suggestion's were built for the same pattern,
     and each build measured it again (about 30 s each)."""

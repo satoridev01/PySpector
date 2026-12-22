@@ -185,7 +185,8 @@ def suspicious(pattern: str, flags: int = 0) -> bool:
 def scans_quadratically(pattern: str, flags: int = 0, method: str = "search") -> bool:
     """Whether a scanning method (:data:`SCANNING`) retries an unbounded repeat from every position of its subject:
     ``re.sub(r'<[^>]+>', '', text)`` on a long run of ``<`` with no ``>`` reads the rest of the run from each one.
-    A pattern anchored at the start of the subject is tried there only."""
+    A pattern anchored at the start of the subject is tried there only.  A sole simple ``+`` or ``*`` at the end
+    succeeds as soon as it consumes its run, so there is no failing suffix to retry."""
     if method not in SCANNING:
         return False
     try:
@@ -197,6 +198,12 @@ def scans_quadratically(pattern: str, flags: int = 0, method: str = "search") ->
             str(parsed[0][1]) == "AT_BEGINNING_STRING" or (str(parsed[0][1]) == "AT_BEGINNING"
                                                          and not flags & re.MULTILINE)):
         return False
+    if len(parsed) == 1 and str(parsed[0][0]) in ("MAX_REPEAT", "MIN_REPEAT"):
+        minimum, maximum, body = parsed[0][1]
+        simple = list(body)
+        if maximum == unbounded and minimum <= 1 and len(simple) == 1 \
+                and str(simple[0][0]) in ("LITERAL", "NOT_LITERAL", "IN", "ANY", "CATEGORY"):
+            return False
 
     def has_unbounded(items: Iterable) -> bool:
         for op, av in items:
