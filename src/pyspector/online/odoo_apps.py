@@ -277,11 +277,13 @@ def _publisher_key(value: object) -> str:
 
 
 def _source_root(unpacked: Path, listing: AppsListing) -> Path:
-    manifests = [p for p in unpacked.rglob("__manifest__.py") if p.parent.name == listing.technical_name
-                 and (p.parent / "__init__.py").is_file()]
+    named = [p for p in unpacked.rglob("__manifest__.py") if p.parent.name == listing.technical_name]
+    manifests = [p for p in named if (p.parent / "__init__.py").is_file()]
     if not manifests and (unpacked / "__manifest__.py").is_file() and (unpacked / "__init__.py").is_file():
         return unpacked
     if len(manifests) != 1:
+        if len(named) == 1 and not manifests:
+            raise AppsSourceError("ZIP addon %s is missing __init__.py" % listing.technical_name)
         raise AppsSourceError("ZIP must contain exactly one addon named %s" % listing.technical_name)
     return manifests[0].parent.parent
 

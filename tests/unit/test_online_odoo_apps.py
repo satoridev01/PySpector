@@ -113,6 +113,14 @@ def test_local_archive_must_match_direct_zip_identity(tmp_path):
     with pytest.raises(AppsSourceError, match="exactly one addon"):
         acquire(listing, tmp_path / "cache", archive_path=wrong_module,
                 fetch=lambda *_: b"")
+    missing_init = tmp_path / "missing-init.zip"
+    missing_init.write_bytes(archive({
+        "example_addon/__manifest__.py": b"{'version': '20.0.1'}",
+        "example_addon/views/form.xml": b"<odoo/>",
+    }))
+    with pytest.raises(AppsSourceError, match="missing __init__.py"):
+        acquire(listing, tmp_path / "cache", archive_path=missing_init,
+                fetch=lambda *_: b"")
     wrong_series = tmp_path / "wrong-series.zip"
     wrong_series.write_bytes(archive({
         "example_addon/__init__.py": b"",
