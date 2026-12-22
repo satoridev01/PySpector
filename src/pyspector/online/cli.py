@@ -93,6 +93,10 @@ def _echo_err(message: str) -> None:
 @click.option("--odoo-archive-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
               help="Authorized ZIPs for --odoo-apps: DIR/<series>/<technical_name>.zip. Store downloads that "
                    "require a browser or account are not bypassed.")
+@click.option("--odoo-app-url", default=None, metavar="URL",
+              help="Process one direct Odoo Apps 19.0/20.0 ZIP URL; requires --odoo-archive.")
+@click.option("--odoo-archive", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              help="ZIP the calling playbook downloaded for --odoo-app-url; PySpector validates and pins it.")
 @click.option("--concurrency", type=click.IntRange(min=1), default=None,
               help="Repositories processed in parallel (default: derived from CPUs/memory and --utilization).")
 @click.option("--utilization", type=click.FloatRange(min=0, max=1, min_open=True), default=0.8, show_default=True,
@@ -232,6 +236,23 @@ def _echo_err(message: str) -> None:
 @click.option("--ai-rescue-model", "ai_rescue_model", type=str, default=None,
               help="Model of the rescue lane (default claude-opus-5-5).")
 def online_command(**params: Any) -> None:
+    direct_listing = None
+    default_state = False
+    default_corpus = False
+    if params.get("odoo_app_url") is not None:
+        from pyspector.online.odoo_apps import AppsSourceError, parse_download_url
+        from pyspector.online.odoo_single_state import state_dir
+
+        try:
+            direct_listing = parse_download_url(str(params["odoo_app_url"]))
+        except AppsSourceError as exc:
+            raise click.UsageError(str(exc)) from exc
+        context = click.get_current_context(silent=True)
+        default_state = (context.get_parameter_source("state_dir") == click.core.ParameterSource.DEFAULT
+                         if context is not None else str(params["state_dir"]) == DEFAULT_STATE_DIR)
+        default_corpus = params.get("corpus_dir") is None
+        if default_state:
+            params["state_dir"] = state_dir(direct_listing)
     if params.get("show") is not None:
         from pyspector.online.show import show
 
@@ -248,6 +269,20 @@ def online_command(**params: Any) -> None:
         options.validate(for_run=not (options.preflight or options.estimate))
     except OnlineOptionsError as exc:
         raise click.UsageError(str(exc))
+    if direct_listing is not None and not (options.preflight or options.estimate):
+        from pyspector.online.odoo_single_state import archive_digest, corpus_dir, state_dir
+
+        try:
+            options.odoo_archive_sha256 = archive_digest(Path(options.odoo_archive))
+            if default_state:
+                options.state_dir = str(state_dir(direct_listing, allocate=not options.dry_run,
+                                                  dry_run=options.dry_run,
+                                                  source_sha256=options.odoo_archive_sha256))
+                params["state_dir"] = Path(options.state_dir)
+            if default_corpus and not options.dry_run:
+                options.corpus_dir = str(corpus_dir(create=True))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException("could not prepare Odoo Apps state: %s" % exc) from exc
     if _use_dashboard(params, options):
         from pyspector.online.tui import run_dashboard
 
@@ -292,6 +327,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         max_size_kb=params["max_size_kb"], language=params["language"], repos_file=text(params.get("repos_file")),
         odoo_apps_file=text(params.get("odoo_apps_file")),
         odoo_archive_dir=text(params.get("odoo_archive_dir")),
+        odoo_app_url=text(params.get("odoo_app_url")), odoo_archive=text(params.get("odoo_archive")),
         concurrency=params.get("concurrency"), utilization=params["utilization"], docker_cpus=params.get("docker_cpus"),
         docker_memory=params.get("docker_memory"), pids_limit=params.get("pids_limit"),
         run_minutes=params.get("run_minutes"), drain_minutes=params.get("run_drain_minutes"),

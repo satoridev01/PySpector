@@ -1,9 +1,8 @@
 """Pinned, non-Git source artifacts for Odoo Apps listings.
 
-The store's download button may require an account or a browser challenge.  This module
-uses a direct download only when the listing exposes one; it never imitates the browser's
-challenge.  An operator can instead supply a ZIP obtained through the store in
-``--odoo-archive-dir``.  Either way the same bytes are pinned in the run state before a
+A canonical store ZIP URL identifies a module even when its listing page is
+inaccessible; the archive itself can be supplied as a local path or through
+``--odoo-archive-dir``. The acquired bytes are pinned in run state before a
 queue row is created, so retries never silently scan a newer release.
 """
 from __future__ import annotations
@@ -35,6 +34,7 @@ MAX_LISTING_BYTES = 3 * 1024 * 1024
 MAX_UNPACKED_BYTES = 600 * 1024 * 1024
 MAX_MEMBERS = 20000
 _PATH = re.compile(r"^/apps/modules/(19\.0|20\.0)/([A-Za-z][A-Za-z0-9_]*)/?$")
+_DOWNLOAD_PATH = re.compile(r"^/loempia/download/([A-Za-z][A-Za-z0-9_]*)/(19\.0|20\.0)/\1\.zip$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _SERIES = re.compile(r"^(19\.0|20\.0)(?:\.|$)")
 
@@ -84,6 +84,18 @@ def parse_listing_url(value: str) -> AppsListing:
     if not found:
         raise AppsSourceError("APP_URL must name an Odoo 19.0 or 20.0 module")
     series, technical_name = found.groups()
+    return AppsListing("https://%s/apps/modules/%s/%s" % (HOST, series, technical_name),
+                       series, technical_name)
+
+
+def parse_download_url(value: str) -> AppsListing:
+    """Map one direct store ZIP URL to the listing identity used by reports."""
+    parsed = urllib.parse.urlsplit(value.strip())
+    match = _DOWNLOAD_PATH.fullmatch(parsed.path)
+    if (parsed.scheme != "https" or parsed.netloc != HOST or parsed.query or parsed.fragment
+            or match is None):
+        raise AppsSourceError("APP_URL must be a direct Odoo 19.0 or 20.0 module ZIP URL")
+    technical_name, series = match.groups()
     return AppsListing("https://%s/apps/modules/%s/%s" % (HOST, series, technical_name),
                        series, technical_name)
 
@@ -288,9 +300,14 @@ def _validate_zip(data: bytes, listing: AppsListing) -> None:
 
 
 def acquire(listing: AppsListing, cache_root: Path, *, archive_dir: Optional[Path] = None,
+            archive_path: Optional[Path] = None,
             fetch: Callable[[str, int], bytes] = _get) -> AppsArtifact:
     """Pin authorized bytes to ``cache_root/sha256/<digest>.zip`` before queueing."""
-    source = _authorized_path(listing, archive_dir)
+    if archive_path is not None and archive_dir is not None:
+        raise AppsSourceError("supply one Odoo archive path or directory")
+    source = Path(archive_path) if archive_path is not None else _authorized_path(listing, archive_dir)
+    if archive_path is not None and (source.is_symlink() or not source.is_file()):
+        raise AppsSourceError("supplied Odoo ZIP path must be a regular file")
     parser = _ListingPage()
     try:
         page = fetch(listing.url, MAX_LISTING_BYTES)

@@ -121,6 +121,8 @@ class OnlineOptions:
     repos_file: Optional[str] = None
     odoo_apps_file: Optional[str] = None
     odoo_archive_dir: Optional[str] = None
+    odoo_app_url: Optional[str] = None
+    odoo_archive: Optional[str] = None
     # resources and budgets
     concurrency: Optional[int] = None
     parallel_ai: Optional[int] = None           # workers of the AI lane (Sonnet exploit lanes); default 2 when on
@@ -173,6 +175,7 @@ class OnlineOptions:
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
     satori_cli: str = "satori-v2"
     # --- programmatic seams (no CLI flags) ---
+    odoo_archive_sha256: Optional[str] = None  # internal same-bytes guard after state selection
     exploit_advisor: Optional[Any] = None       # verify.ai_exploit.ExploitAdvisor replacing the claude CLI lanes
     fix_advisor: Optional[Any] = None           # fix.ai_fix.FixAdvisor replacing the claude CLI fix lane
     peer_reviewer: Optional[Any] = None         # callable(ReviewBundle) -> PeerReviewRun replacing Claude Opus
@@ -280,10 +283,20 @@ class OnlineOptions:
             raise OnlineOptionsError("--satori-profile only applies together with --satori-sync")
         if self.repos_file and self.odoo_apps_file:
             raise OnlineOptionsError("--repos and --odoo-apps are separate source lists")
+        if self.odoo_app_url is not None and (self.repos_file or self.odoo_apps_file or self.odoo_archive_dir):
+            raise OnlineOptionsError("--odoo-app-url is one source and conflicts with --repos, --odoo-apps and "
+                                     "--odoo-archive-dir")
+        if self.odoo_app_url is not None and not self.odoo_archive:
+            raise OnlineOptionsError("--odoo-app-url needs --odoo-archive with its downloaded ZIP")
+        if self.odoo_archive and self.odoo_app_url is None:
+            raise OnlineOptionsError("--odoo-archive needs --odoo-app-url")
+        if self.odoo_archive_sha256 is not None and (
+                self.odoo_app_url is None or not re.fullmatch(r"[0-9a-f]{64}", self.odoo_archive_sha256)):
+            raise OnlineOptionsError("internal Odoo ZIP digest requires one direct Odoo Apps URL")
         if self.odoo_archive_dir and not self.odoo_apps_file:
             raise OnlineOptionsError("--odoo-archive-dir needs --odoo-apps")
-        if self.local_only and self.odoo_apps_file:
-            raise OnlineOptionsError("--odoo-apps conflicts with --local-only; use --odoo-archive-dir for "
+        if self.local_only and (self.odoo_apps_file or self.odoo_app_url is not None):
+            raise OnlineOptionsError("Odoo Apps sources conflict with --local-only; use the Odoo archive options for "
                                      "authorized offline archives without disabling AI")
         if self.include_candidates and not self.recipes:
             raise OnlineOptionsError("--include-candidates needs recipes (conflicts with --no-recipes)")

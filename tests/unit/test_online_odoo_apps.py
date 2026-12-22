@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from pyspector.online.odoo_apps import (AppsSourceError, acquire, artifact_contacts, materialize,
-                                         materialize_archive, parse_listing_url)
+                                         materialize_archive, parse_download_url, parse_listing_url)
 from pyspector.online.pipeline import OnlineOptions
 from pyspector.online.pipeline import repository_facts
 from pyspector.online.pipeline import process_repo
@@ -24,6 +24,7 @@ from test_online_pipeline import make_ctx, row
 
 
 URL = "https://apps.odoo.com/apps/modules/20.0/example_addon"
+DIRECT_URL = "https://apps.odoo.com/loempia/download/example_addon/20.0/example_addon.zip"
 
 
 def archive(files=None, *, mode=None):
@@ -64,6 +65,67 @@ def test_listing_rejects_other_hosts_versions_and_url_params():
                   URL + "?redirect=evil", URL + "/../other"):
         with pytest.raises(AppsSourceError):
             parse_listing_url(value)
+
+
+def test_direct_zip_url_maps_to_listing_and_rejects_other_sources():
+    assert parse_download_url(DIRECT_URL) == parse_listing_url(URL)
+    for value in ("http://apps.odoo.com/loempia/download/example_addon/20.0/example_addon.zip",
+                  "https://apps.odoo.com.evil.test/loempia/download/example_addon/20.0/example_addon.zip",
+                  "https://apps.odoo.com:444/loempia/download/example_addon/20.0/example_addon.zip",
+                  "https://apps.odoo.com/loempia/download/example_addon/18.0/example_addon.zip",
+                  "https://apps.odoo.com/loempia/download/example_addon/20.0/other_addon.zip",
+                  DIRECT_URL + "?next=https://evil.test", DIRECT_URL + "#fragment"):
+        with pytest.raises(AppsSourceError):
+            parse_download_url(value)
+
+
+def test_direct_zip_identity_accepts_a_local_archive_when_listing_page_is_blocked(tmp_path):
+    payload = archive()
+    local_zip = tmp_path / "download.zip"
+    local_zip.write_bytes(payload)
+    calls = []
+
+    def fetch(url, limit):
+        calls.append((url, limit))
+        if url == URL:
+            raise AppsSourceError("HTTP 403", blocked=True)
+        pytest.fail("PySpector must use the local ZIP, not fetch a direct URL")
+
+    listing = parse_download_url(DIRECT_URL)
+    artifact = acquire(listing, tmp_path / "cache", archive_path=local_zip, fetch=fetch)
+    assert calls == [(URL, 3 * 1024 * 1024)]
+    assert artifact.sha256 == hashlib.sha256(payload).hexdigest()
+    assert artifact.archive.read_bytes() == payload
+    assert artifact.listing.url == URL
+    dest = tmp_path / "scan"
+    materialize(listing, artifact.sha256, tmp_path / "cache", dest)
+    assert artifact_contacts(dest).reachable
+    assert json.loads((dest / ".pyspector-odoo-source.json").read_text())["listing_url"] == URL
+
+
+def test_local_archive_must_match_direct_zip_identity(tmp_path):
+    wrong_module = tmp_path / "wrong-module.zip"
+    wrong_module.write_bytes(archive({
+        "other_addon/__init__.py": b"",
+        "other_addon/__manifest__.py": b"{'version': '20.0.1'}",
+    }))
+    listing = parse_download_url(DIRECT_URL)
+    with pytest.raises(AppsSourceError, match="exactly one addon"):
+        acquire(listing, tmp_path / "cache", archive_path=wrong_module,
+                fetch=lambda *_: b"")
+    wrong_series = tmp_path / "wrong-series.zip"
+    wrong_series.write_bytes(archive({
+        "example_addon/__init__.py": b"",
+        "example_addon/__manifest__.py": b"{'version': '19.0.1'}",
+    }))
+    with pytest.raises(AppsSourceError, match="series"):
+        acquire(listing, tmp_path / "cache", archive_path=wrong_series,
+                fetch=lambda *_: b"")
+    symlink = tmp_path / "linked.zip"
+    symlink.symlink_to(wrong_module)
+    with pytest.raises(AppsSourceError, match="regular file"):
+        acquire(listing, tmp_path / "cache", archive_path=symlink,
+                fetch=lambda *_: pytest.fail("symlink must be rejected before network access"))
 
 
 def test_direct_download_is_pinned_and_materialized_with_private_provenance(tmp_path):
