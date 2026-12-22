@@ -37,6 +37,11 @@ class CatalogApp:
     ai_calls: int = 0
     satori_exit: Optional[int] = None
     command_exit: Optional[int] = None
+    inconclusive: int = 0
+    startup_failures: int = 0
+    ai_exploit_calls: int = 0
+    ai_dependency_calls: int = 0
+    ai_fix_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,11 @@ class CatalogSnapshot:
     active: Optional[CatalogApp] = None
     recent: Tuple[CatalogApp, ...] = ()
     running: bool = False
+    inconclusive: int = 0
+    startup_failures: int = 0
+    ai_exploit_calls: int = 0
+    ai_dependency_calls: int = 0
+    ai_fix_calls: int = 0
 
 
 def _number(value: Any) -> int:
@@ -225,23 +235,30 @@ class CatalogReader:
         return lane, phase, last_end
 
     @staticmethod
-    def _ai_calls(attempt: Path) -> int:
-        count = 0
+    def _ai_call_counts(attempt: Path) -> Tuple[int, int, int]:
+        """Count only structured evidence of calls, not assignment to an AI worker.
+
+        Peer review is intentionally excluded: its phase can contain cached
+        verdicts and multiple findings, without a per-model-call event.
+        """
+        exploit = dependency = fix = 0
         runs = attempt / "runs"
         if not runs.is_dir():
-            return 0
+            return 0, 0, 0
         for path in runs.glob("*/pipeline-events.jsonl"):
             for event in _json_lines(path):
                 name = event.get("event")
-                if name in ("verify.ai.start", "verify.start.ai_addon"):
-                    count += 1
+                if name == "verify.ai.start":
+                    exploit += 1
+                elif name == "verify.start.ai_addon":
+                    dependency += 1
                 elif name == "pipeline.fix.ai.end":
-                    count += _number(event.get("attempts"))
-        return count
+                    fix += _number(event.get("attempts"))
+        return exploit, dependency, fix
 
     @staticmethod
     def _result(attempt: Path, summary: Mapping[str, Any], end: Mapping[str, Any]
-                ) -> Tuple[str, str, int, int, int, int]:
+                ) -> Tuple[str, str, int, int, int, int, int, int]:
         rows = summary.get("repos") if isinstance(summary, dict) else None
         row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
         metrics = summary.get("metrics") if isinstance(summary, dict) else None
@@ -262,7 +279,12 @@ class CatalogReader:
         causal = _number(metrics.get("causal", source.get("causal")))
         verified = _number(metrics.get("verified", source.get("verified")))
         fixed = _number(metrics.get("fixes_proven", source.get("fixed", source.get("fixes_proven"))))
-        return outcome, reason, findings, causal, verified, fixed
+        verification_outcomes = result.get("verification_outcomes") if isinstance(result, dict) else None
+        verification_outcomes = verification_outcomes if isinstance(verification_outcomes, dict) else {}
+        inconclusive = _number(metrics.get("inconclusive", source.get(
+            "inconclusive", verification_outcomes.get("inconclusive"))))
+        startup_failures = _number(metrics.get("startup_failures", source.get("startup_failures")))
+        return outcome, reason, findings, causal, verified, fixed, inconclusive, startup_failures
 
     def _app(self, key: Tuple[str, str], url: str, *, active: bool,
              status_signature: Optional[Tuple[int, int]], started_ns: int) -> CatalogApp:
@@ -281,9 +303,11 @@ class CatalogReader:
                 if isinstance(result, dict) and result.get("lane") in ("ai", "deterministic"):
                     lane = result["lane"]
                     break
-        outcome, reason, findings, causal, verified, fixed = (
-            self._result(attempt, summary, end) if attempt is not None else ("", "", 0, 0, 0, 0))
-        calls = self._ai_calls(attempt) if attempt is not None else 0
+        outcome, reason, findings, causal, verified, fixed, inconclusive, startup_failures = (
+            self._result(attempt, summary, end) if attempt is not None else ("", "", 0, 0, 0, 0, 0, 0))
+        exploit_calls, dependency_calls, fix_calls = (
+            self._ai_call_counts(attempt) if attempt is not None else (0, 0, 0))
+        calls = exploit_calls + dependency_calls + fix_calls
         if status_signature is not None:
             status = "complete"
             if satori_exit not in (None, 0) or command_exit not in (None, 0):
@@ -302,7 +326,8 @@ class CatalogReader:
             status = "interrupted"
             phase = phase or "interrupted"
         app = CatalogApp(key[0], key[1], status, phase, lane, outcome, reason,
-                         findings, causal, verified, fixed, calls, satori_exit, command_exit)
+                         findings, causal, verified, fixed, calls, satori_exit, command_exit,
+                         inconclusive, startup_failures, exploit_calls, dependency_calls, fix_calls)
         if status_signature is not None and attempt is not None and summary:
             self._completed_cache[key] = (status_signature, app)
         return app
@@ -335,6 +360,8 @@ class CatalogReader:
         active_key = max(incomplete)[1] if running and incomplete else None
         completed = scanned = skipped = failed = interrupted = 0
         findings = causal = verified = fixed = ai_assigned = ai_calls = 0
+        inconclusive = startup_failures = 0
+        ai_exploit_calls = ai_dependency_calls = ai_fix_calls = 0
         active_app: Optional[CatalogApp] = None
         recent = []
         for activity, key, url, started_ns, status_signature in attempted:
@@ -352,6 +379,8 @@ class CatalogReader:
                 causal += app.causal
                 verified += app.verified
                 fixed += app.fixed
+                inconclusive += app.inconclusive
+                startup_failures += app.startup_failures
                 recent.append((status_signature[0], app))
             elif key == active_key:
                 active_app = app
@@ -361,10 +390,15 @@ class CatalogReader:
             if app.lane == "ai":
                 ai_assigned += 1
             ai_calls += app.ai_calls
+            ai_exploit_calls += app.ai_exploit_calls
+            ai_dependency_calls += app.ai_dependency_calls
+            ai_fix_calls += app.ai_fix_calls
         recent.sort(key=lambda pair: pair[0], reverse=True)
         return CatalogSnapshot(len(urls), len(attempted), completed, scanned, skipped, failed,
                                interrupted, findings, causal, verified, fixed, ai_assigned, ai_calls,
-                               active_app, tuple(app for _, app in recent[:self.recent_limit]), running)
+                               active_app, tuple(app for _, app in recent[:self.recent_limit]), running,
+                               inconclusive, startup_failures,
+                               ai_exploit_calls, ai_dependency_calls, ai_fix_calls)
 
 
 __all__ = ["CatalogApp", "CatalogReader", "CatalogSnapshot"]

@@ -19,20 +19,37 @@ def _one_line(value: object, limit: int = 96) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
+def _ai_breakdown(exploit: int, dependency: int, fix: int) -> str:
+    return (
+        "%d exploit plan%s  ·  %d addon dependenc%s  ·  %d fix attempt%s"
+        % (exploit, "" if exploit == 1 else "s", dependency, "y" if dependency == 1 else "ies",
+           fix, "" if fix == 1 else "s")
+    )
+
+
+def _issue_summary(inconclusive: int, startup_failures: int) -> str:
+    return "%d inconclusive finding%s  ·  %d startup failure%s" % (
+        inconclusive, "" if inconclusive == 1 else "s", startup_failures,
+        "" if startup_failures == 1 else "s",
+    )
+
+
 def _build_app(reader: CatalogReader, batch_dir: Path) -> Any:
     """Build the Textual app separately from its blocking entry point for tests."""
     from textual.app import App, ComposeResult
     from textual.binding import Binding
+    from textual.containers import VerticalScroll
     from textual.widgets import DataTable, Footer, Static
 
     class OdooCatalogDashboard(App):
         CSS = """
         Screen { layout: vertical; }
         #heading { height: 1; background: $boost; color: $text; padding: 0 1; }
-        #coverage { height: 4; border: round $primary; padding: 0 1; }
-        #findings { height: 4; border: round $success; padding: 0 1; }
-        #active { height: 6; border: round $secondary; padding: 0 1; }
-        #recent { height: 1fr; min-height: 6; border: round $primary; }
+        #body { height: 1fr; }
+        #coverage { height: auto; min-height: 4; border: round $primary; padding: 0 1; }
+        #findings { height: auto; min-height: 6; border: round $success; padding: 0 1; }
+        #active { height: auto; min-height: 8; border: round $secondary; padding: 0 1; }
+        #recent { height: 14; border: round $primary; }
         #status { height: 1; padding: 0 1; color: $text-muted; }
         """
         BINDINGS = [Binding("q", "quit", "close view")]
@@ -45,10 +62,11 @@ def _build_app(reader: CatalogReader, batch_dir: Path) -> Any:
 
         def compose(self) -> ComposeResult:
             yield Static("PySpector · Odoo app catalog", id="heading", markup=False)
-            yield Static("", id="coverage", markup=False)
-            yield Static("", id="findings", markup=False)
-            yield Static("", id="active", markup=False)
-            yield DataTable(id="recent", show_cursor=False)
+            with VerticalScroll(id="body"):
+                yield Static("", id="coverage", markup=False)
+                yield Static("", id="findings", markup=False)
+                yield Static("", id="active", markup=False)
+                yield DataTable(id="recent", show_cursor=False)
             yield Static("", id="status", markup=False)
             yield Footer()
 
@@ -59,7 +77,8 @@ def _build_app(reader: CatalogReader, batch_dir: Path) -> Any:
             self.query_one("#active", Static).border_title = "Active module"
             recent = self.query_one("#recent", DataTable)
             recent.border_title = "Recent results"
-            recent.add_columns("Odoo", "module", "result", "lane", "AI calls", "F/C/V/fix", "reason")
+            recent.add_columns("Odoo", "module", "result", "lane", "AI E/D/F", "I/S",
+                               "F/C/V/fix", "reason")
             self.refresh_view()
             self.set_interval(POLL_SECONDS, self.refresh_view)
 
@@ -80,9 +99,15 @@ def _build_app(reader: CatalogReader, batch_dir: Path) -> Any:
             )
             self.query_one("#findings", Static).update(
                 "%d findings  ·  %d causal  ·  %d verified  ·  %d fixed\n"
-                "%d apps assigned AI lane  ·  %d observed AI calls"
+                "%s\n"
+                "%d apps assigned AI lane  ·  %d logged model calls\n"
+                "Logged calls: %s\n"
+                "Recent: AI E/D/F = exploit/dependency/fix; I/S = inconclusive/startup"
                 % (snapshot.findings, snapshot.causal, snapshot.verified, snapshot.fixed,
-                   snapshot.ai_assigned, snapshot.ai_calls)
+                   _issue_summary(snapshot.inconclusive, snapshot.startup_failures),
+                   snapshot.ai_assigned, snapshot.ai_calls,
+                   _ai_breakdown(snapshot.ai_exploit_calls, snapshot.ai_dependency_calls,
+                                 snapshot.ai_fix_calls))
             )
             active = snapshot.active
             if active is None:
@@ -90,10 +115,16 @@ def _build_app(reader: CatalogReader, batch_dir: Path) -> Any:
             else:
                 active_text = (
                     "%s  ·  Odoo %s  ·  %s\n"
-                    "Phase: %s  ·  lane: %s  ·  observed AI calls: %d"
+                    "Phase: %s  ·  lane: %s  ·  logged model calls: %d\n"
+                    "Logged calls: %s\n"
+                    "%d findings  ·  %d causal  ·  %d verified  ·  %d fixed\n"
+                    "%s"
                     % (_one_line(active.module), _one_line(active.series), _one_line(active.status),
                        _one_line(active.phase) or "pending", _one_line(active.lane) or "pending",
-                       active.ai_calls)
+                       active.ai_calls, _ai_breakdown(active.ai_exploit_calls,
+                                                      active.ai_dependency_calls, active.ai_fix_calls),
+                       active.findings, active.causal, active.verified, active.fixed,
+                       _issue_summary(active.inconclusive, active.startup_failures))
                 )
                 if active.reason:
                     active_text += "\n" + _one_line(active.reason)
@@ -103,16 +134,19 @@ def _build_app(reader: CatalogReader, batch_dir: Path) -> Any:
             for app in snapshot.recent:
                 recent.add_row(
                     _one_line(app.series, 10),
-                    _one_line(app.module, 42),
-                    _one_line(app.outcome or app.status, 24),
-                    _one_line(app.lane, 15) or "—",
-                    str(app.ai_calls),
+                    _one_line(app.module, 24),
+                    _one_line(app.outcome or app.status, 12),
+                    _one_line(app.lane, 8) or "—",
+                    "%d %d/%d/%d" % (app.ai_calls, app.ai_exploit_calls,
+                                     app.ai_dependency_calls, app.ai_fix_calls),
+                    "%d/%d" % (app.inconclusive, app.startup_failures),
                     "%d/%d/%d/%d" % (app.findings, app.causal, app.verified, app.fixed),
                     _one_line(app.reason),
                 )
             self.query_one("#status", Static).update(
                 "%s · %s · q closes this view"
-                % ("Batch running" if snapshot.running else "Batch idle", self.batch_dir)
+                % ("Batch running" if snapshot.running else "Batch idle",
+                   _one_line(self.batch_dir.name, 28))
             )
 
     return OdooCatalogDashboard()

@@ -53,10 +53,12 @@ def _attempt(state_root, module, *, series="20.0", build="abc1234", token="20261
     return attempt
 
 
-def _summary(*, outcome="done", findings=0, causal=0, verified=0, fixed=0, reason=""):
+def _summary(*, outcome="done", findings=0, causal=0, verified=0, fixed=0, reason="",
+             inconclusive=0, startup_failures=0):
     return {"status": "finished", "repos": [{"outcome": outcome, "reason": reason}],
             "metrics": {"findings": findings, "causal": causal, "verified": verified,
-                        "fixes_proven": fixed}}
+                        "fixes_proven": fixed, "inconclusive": inconclusive,
+                        "startup_failures": startup_failures}}
 
 
 def test_counts_completed_apps_once_and_separates_ai_lane_from_observed_calls(tmp_path):
@@ -81,6 +83,7 @@ def test_counts_completed_apps_once_and_separates_ai_lane_from_observed_calls(tm
     assert (snapshot.scanned, snapshot.skipped, snapshot.failed, snapshot.interrupted) == (1, 1, 0, 0)
     assert (snapshot.findings, snapshot.causal, snapshot.verified, snapshot.fixed) == (4, 2, 1, 1)
     assert snapshot.ai_assigned == 2 and snapshot.ai_calls == 4
+    assert (snapshot.ai_exploit_calls, snapshot.ai_dependency_calls, snapshot.ai_fix_calls) == (1, 1, 2)
     assert snapshot.active is None and not snapshot.running
     assert {app.module for app in snapshot.recent} == {"alpha", "beta"}
     assert next(app for app in snapshot.recent if app.module == "beta").command_exit is None
@@ -172,3 +175,36 @@ def test_poll_only_stats_started_apps_when_catalog_is_large(tmp_path, monkeypatc
     checked.clear()
     assert reader.read().attempted == 1
     assert len(checked) < 10
+
+
+def test_done_app_can_have_inconclusive_verification_and_startup_failure(tmp_path):
+    batch = _batch(tmp_path, _url("enterprise_dependency"))
+    state = tmp_path / "online-state"
+    _app(batch, "enterprise_dependency", status="satori_exit=0\ncommand_exit=0\n")
+    _attempt(state, "enterprise_dependency",
+             summary=_summary(outcome="done", findings=1, causal=1, inconclusive=1, startup_failures=1))
+
+    snapshot = catalog.CatalogReader(batch, online_state_root=state).read()
+    assert snapshot.scanned == 1 and snapshot.failed == 0 and snapshot.skipped == 0
+    assert (snapshot.findings, snapshot.causal, snapshot.verified) == (1, 1, 0)
+    assert (snapshot.inconclusive, snapshot.startup_failures) == (1, 1)
+    assert snapshot.recent[0].outcome == "done"
+    assert (snapshot.recent[0].inconclusive, snapshot.recent[0].startup_failures) == (1, 1)
+
+
+def test_dependency_addon_calls_are_not_exploit_plan_calls(tmp_path):
+    batch = _batch(tmp_path, _url("enterprise_dependency"))
+    state = tmp_path / "online-state"
+    _app(batch, "enterprise_dependency", status="0\n")
+    _attempt(state, "enterprise_dependency", summary=_summary(inconclusive=1, startup_failures=1),
+             root_events=[{"event": "repo.start", "lane": "ai"}],
+             verify_events=[{"event": "verify.start.ai_addon", "lane": "alternative"},
+                            {"event": "verify.start.ai_addon.refused"},
+                            {"event": "verify.start.ai_addon", "lane": "rescue"},
+                            {"event": "verify.start.ai_addon.accepted"}])
+
+    snapshot = catalog.CatalogReader(batch, online_state_root=state).read()
+    assert snapshot.ai_assigned == 1 and snapshot.ai_calls == 2
+    assert (snapshot.ai_exploit_calls, snapshot.ai_dependency_calls, snapshot.ai_fix_calls) == (0, 2, 0)
+    assert snapshot.recent[0].ai_exploit_calls == 0
+    assert snapshot.recent[0].ai_dependency_calls == 2
