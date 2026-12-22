@@ -133,6 +133,8 @@ def test_failed_satori_command_and_missing_summary_are_visible(tmp_path):
     batch = _batch(tmp_path, _url("alpha"), _url("beta"))
     state = tmp_path / "online-state"
     _app(batch, "alpha", status="satori_exit=1\ncommand_exit=7\n")
+    (batch / "apps" / "20.0" / "alpha" / "run.log").write_text(
+        "Error: Odoo Apps archive acquisition failed: ZIP addon is missing __init__.py\n")
     _attempt(state, "alpha", summary=_summary(findings=2))
     _app(batch, "beta", status="satori_exit=0\ncommand_exit=missing\n")
     snapshot = catalog.CatalogReader(batch, online_state_root=state).read()
@@ -140,6 +142,7 @@ def test_failed_satori_command_and_missing_summary_are_visible(tmp_path):
     assert snapshot.findings == 2
     by_name = {app.module: app for app in snapshot.recent}
     assert by_name["alpha"].outcome == "failed" and by_name["alpha"].command_exit == 7
+    assert "missing __init__.py" in by_name["alpha"].reason
     assert by_name["beta"].outcome == "unknown" and by_name["beta"].command_exit is None
 
 

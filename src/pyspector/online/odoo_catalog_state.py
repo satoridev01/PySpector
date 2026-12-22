@@ -133,6 +133,18 @@ def _exit_codes(path: Path) -> Tuple[Optional[int], Optional[int]]:
     return integer("satori_exit"), integer("command_exit")
 
 
+def _execution_error(path: Path) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        line = line.strip()
+        if line.startswith(("Error: ", "ERROR: ", "curl: ")):
+            return line[:300]
+    return ""
+
+
 def _identity(url: str) -> Optional[Tuple[str, str]]:
     try:
         listing = parse_download_url(url)
@@ -312,7 +324,8 @@ class CatalogReader:
             status = "complete"
             if satori_exit not in (None, 0) or command_exit not in (None, 0):
                 outcome = "failed"
-                reason = reason or "Satori or playbook command failed"
+                reason = reason or _execution_error(self.batch_dir.joinpath("apps", *key, "run.log")) \
+                    or "Satori or playbook command failed"
             elif not outcome:
                 outcome = "unknown"
             phase = "complete"
