@@ -884,13 +884,16 @@ def package_install_command(package: str) -> List[str]:
     # image ships put a newer copy ahead of the distribution's, which the distribution's other packages do not
     # load with (a newer cryptography under the image's pyOpenSSL: ``module 'lib' has no attribute 'GEN_EMAIL'``,
     # and Odoo itself no longer started)
-    # --ignore-installed: pip cannot uninstall a dependency the distribution installed (``Cannot uninstall
-    # typing_extensions 4.10.0, RECORD file not found``) and gave up on the whole install; the newer one goes to
-    # /usr/local, ahead on the interpreter's path, and the distribution's stays
+    # Resolve against the image's installed distributions first.  Using --ignore-installed for every missing
+    # package also reinstalls its already-present dependencies, and can put a new cryptography ahead of the
+    # image's pyOpenSSL.  If pip cannot uninstall a distribution-owned package (no RECORD), install only the
+    # requested distribution as a fallback; Odoo's startup will still expose any genuinely missing dependency.
     return ["sh", "-c", "%s -c %s %s >/dev/null 2>&1 && echo 'already installed: %s' || "
-            "%s -m pip install --break-system-packages --ignore-installed %s || echo 'not installed: %s'" % (
-                IMAGE_PYTHON, shlex.quote(_ODOO_FINDS), shlex.quote(package), package, IMAGE_PYTHON,
-                shlex.quote(package), package)]
+            "(%s -m pip install --break-system-packages %s || "
+            "%s -m pip install --break-system-packages --ignore-installed --no-deps %s || "
+            "echo 'not installed: %s')" % (
+                IMAGE_PYTHON, shlex.quote(_ODOO_FINDS), shlex.quote(package), package,
+                IMAGE_PYTHON, shlex.quote(package), IMAGE_PYTHON, shlex.quote(package), package)]
 
 
 def start_failure_summary(detail: str) -> Optional[str]:

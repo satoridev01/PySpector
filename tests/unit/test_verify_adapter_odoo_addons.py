@@ -641,7 +641,7 @@ def test_the_python_packages_the_install_declares_are_installed_for_the_images_o
         "'depends'", "'external_dependencies': {'python': ['mcp-types', 'qrcode']},\n    'depends'"))
     app = ADAPTER.discover(root, Detection(adapter="odoo", confidence=0.9, entry="example_extra"))
     commands = [" ".join(c) for c in app.launch.install_commands]
-    assert len(commands) == 2 and all("/usr/bin/python3 -m pip install --break-system-packages --ignore-installed"
+    assert len(commands) == 2 and all("/usr/bin/python3 -m pip install --break-system-packages "
                                       in c for c in commands)
     assert "mcp-types" in commands[0] and "qrcode" in commands[1]
 
@@ -662,7 +662,8 @@ def test_a_package_the_images_odoo_already_finds_is_not_installed_again(tmp_path
         assert check.startswith("/usr/bin/python3 -c ") and "check_python_external_dependency" in check
         assert check.endswith(" %s >/dev/null 2>&1" % package)
         assert install.startswith("echo 'already installed: %s' || " % package)
-        assert "/usr/bin/python3 -m pip install --break-system-packages --ignore-installed %s" % package in install
+        assert install.index("/usr/bin/python3 -m pip install --break-system-packages %s" % package) < install.index(
+            "/usr/bin/python3 -m pip install --break-system-packages --ignore-installed --no-deps %s" % package)
 
 
 # --------------------------------------------------------------------------------------------
